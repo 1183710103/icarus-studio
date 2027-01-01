@@ -45,8 +45,10 @@ make -j"$jobs"
 make install
 
 echo "installed patched Icarus Verilog to ${out}"
+# sed reads the complete stream (head can close the pipe early and trigger
+# SIGPIPE under pipefail on Windows/MSYS2).
 if [ -x "${out}/bin/vvp.exe" ]; then
-  "${out}/bin/vvp.exe" -V 2>&1 | head -n 2
+  "${out}/bin/vvp.exe" -V 2>&1 | sed -n '1,2p'
 else
-  "${out}/bin/vvp" -V 2>&1 | head -n 2
+  "${out}/bin/vvp" -V 2>&1 | sed -n '1,2p'
 fi

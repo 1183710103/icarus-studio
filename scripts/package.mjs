@@ -224,13 +224,25 @@ if (windows) {
   const loaderSrc = path.join(toolchainRoot, 'lib/ld-linux-x86-64.so.2');
   if (await exists(loaderSrc)) libs.add(loaderSrc);
   if (libexecBins.length) {
-    const out = spawnSync('ldd', libexecBins, {
-      encoding: 'utf8',
-      env: { ...process.env, LD_LIBRARY_PATH: path.join(toolchainRoot, 'lib') },
-    });
-    for (const line of `${out.stdout ?? ''}\n${out.stderr ?? ''}`.split('\n')) {
-      const match = /= >?\s*(\/\S+)/.exec(line) ?? /^\s*(\/\S+)\s+\(0x/.exec(line);
-      if (match && match[1].startsWith(toolchainRoot)) libs.add(match[1]);
+    const suiteLib = path.join(toolchainRoot, 'lib');
+    let listing = '';
+    if (await exists(loaderSrc)) {
+      // Query dependencies with the suite's own loader: it works on older
+      // build hosts whose glibc cannot run the (newer) bundled binaries.
+      for (const bin of libexecBins) {
+        const out = spawnSync(loaderSrc, ['--library-path', suiteLib, '--list', bin], {
+          encoding: 'utf8',
+        });
+        listing += `${out.stdout ?? ''}\n${out.stderr ?? ''}\n`;
+      }
+    } else {
+      const out = spawnSync('ldd', libexecBins, {
+        encoding: 'utf8',
+        env: { ...process.env, LD_LIBRARY_PATH: suiteLib },
+      });
+      listing = `${out.stdout ?? ''}\n${out.stderr ?? ''}`;
+    }
+    for (const line of listing.split('\n')) {
       const arrow = /=>\s*(\/\S+)/.exec(line);
       if (arrow && arrow[1].startsWith(toolchainRoot)) libs.add(arrow[1]);
     }
