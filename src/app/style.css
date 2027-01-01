@@ -1460,3 +1460,12 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   cursor: pointer;
 }
 .welcome-recent-item:hover { border-color: #3a506a; background: #162231; color: #f0f7ff; }
+
+/* ---------- waveform signal groups ---------- */
+
+.wave-group-actions { display: flex; gap: 6px; }
+.wave-group-list { max-height: 240px; min-height: 50px; overflow: auto; border: 1px solid var(--border-soft); border-radius: 5px; background: #0f1620; }
+.wave-group-row { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid rgba(126, 150, 180, 0.08); }
+.wave-group-row:last-child { border-bottom: none; }
+.wave-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d8e6f7; font-size: 12px; }
+.wave-group-meta { flex: none; color: var(--muted-2); font-size: 10.5px; }

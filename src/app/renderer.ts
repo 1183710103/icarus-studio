@@ -1408,6 +1408,8 @@ function applyProject(next: ProjectData): void {
   if (regressionDialog?.open) regressionDialog.close();
   const searchDialog = document.getElementById('search-dialog') as HTMLDialogElement | null;
   if (searchDialog?.open) searchDialog.close();
+  const waveGroupsDialog = document.getElementById('wave-groups-dialog') as HTMLDialogElement | null;
+  if (waveGroupsDialog?.open) waveGroupsDialog.close();
   const searchResultsEl = document.getElementById('search-results');
   if (searchResultsEl) searchResultsEl.replaceChildren();
   const searchStatusEl = document.getElementById('search-status');
@@ -2498,6 +2500,102 @@ async function loadReferenceVcdFile(file: File): Promise<void> {
   }
 }
 
+function waveGroupsKey(): string {
+  return `ivstudio.wavegroups.${project?.root ?? ''}`;
+}
+
+function readWaveGroups(): Record<string, string[]> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(waveGroupsKey()) ?? '{}') as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [name, paths] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!name.trim() || !Array.isArray(paths)) continue;
+      const clean = paths.filter((item): item is string => typeof item === 'string' && !!item);
+      if (clean.length) out[name] = clean;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeWaveGroups(groups: Record<string, string[]>): void {
+  try { localStorage.setItem(waveGroupsKey(), JSON.stringify(groups)); } catch { /* ignore quota */ }
+}
+
+function setWaveGroupStatus(text: string, error = true): void {
+  const status = $('wave-group-status');
+  status.textContent = text;
+  status.style.color = error ? '#ffb3bd' : '#9adfcf';
+}
+
+function renderWaveGroupList(): void {
+  const list = $('wave-group-list');
+  list.replaceChildren();
+  const groups = readWaveGroups();
+  const entries = Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) {
+    list.append(el('div', 'search-empty', '尚未保存信号组'));
+    return;
+  }
+  for (const [name, paths] of entries) {
+    const row = el('div', 'wave-group-row');
+    const label = el('span', 'wave-group-name', name);
+    label.title = name;
+    const meta = el('span', 'wave-group-meta', `${paths.length} 个信号`);
+    const load = el('button', 'btn small', '载入') as HTMLButtonElement;
+    load.type = 'button';
+    load.onclick = () => {
+      const result = waveView.setSignalsByPaths(paths);
+      $dialog('wave-groups-dialog').close();
+      if (result.added > 0) {
+        showToast(`已载入信号组「${name}」：${result.added} 个信号` +
+          (result.missing ? `，${result.missing} 个在本次波形中未找到` : ''), result.missing ? 'info' : 'success');
+      } else {
+        showToast(`信号组「${name}」中的信号在当前波形中未找到`, 'error');
+      }
+    };
+    const del = el('button', 'btn small ghost', '删除') as HTMLButtonElement;
+    del.type = 'button';
+    del.onclick = () => {
+      const next = readWaveGroups();
+      delete next[name];
+      writeWaveGroups(next);
+      renderWaveGroupList();
+      showToast(`已删除信号组「${name}」`, 'success');
+    };
+    row.append(label, meta, load, del);
+    list.append(row);
+  }
+}
+
+function saveWaveGroup(): void {
+  if (!project) return;
+  const input = $input('wave-group-name');
+  const name = input.value.trim();
+  if (!name) { setWaveGroupStatus('请输入信号组名称'); return; }
+  const paths = waveView.addedVars().map(v => v.path);
+  if (!paths.length) { setWaveGroupStatus('当前波形区没有已添加的信号，无法保存信号组'); return; }
+  const groups = readWaveGroups();
+  groups[name] = paths;
+  writeWaveGroups(groups);
+  input.value = '';
+  setWaveGroupStatus('', false);
+  renderWaveGroupList();
+  showToast(`已保存信号组「${name}」（${paths.length} 个信号）`, 'success');
+}
+
+function openWaveGroupsDialog(): void {
+  if (!project) { showToast('请先打开项目', 'error'); return; }
+  $input('wave-group-name').value = '';
+  setWaveGroupStatus('', false);
+  renderWaveGroupList();
+  const dialog = $dialog('wave-groups-dialog');
+  if (!dialog.open) dialog.showModal();
+  $input('wave-group-name').focus();
+}
+
 function openWaveAddDialog(): void {
   $input('wave-add-search').value = '';
   renderWaveAddList();
@@ -2541,6 +2639,21 @@ function bindDialogs(): void {
   $('newfile-form').addEventListener('submit', event => { void createNewFile(event); });
 
   $('wave-add-close').addEventListener('click', () => $dialog('wave-add-dialog').close());
+  $('wave-groups-close').addEventListener('click', () => $dialog('wave-groups-dialog').close());
+  $('wave-groups-ok').addEventListener('click', () => $dialog('wave-groups-dialog').close());
+  $('wave-group-save').addEventListener('click', saveWaveGroup);
+  $('wave-group-name').addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); saveWaveGroup(); }
+  });
+  $('wave-group-sort').addEventListener('click', () => {
+    if (!waveView.addedVars().length) {
+      setWaveGroupStatus('当前波形区没有已添加的信号');
+      return;
+    }
+    waveView.sortSignalsByName();
+    setWaveGroupStatus('', false);
+    showToast('已按信号名排序当前波形信号', 'success');
+  });
   $input('wave-add-search').addEventListener('input', renderWaveAddList);
 
   $('wave-ref-close').addEventListener('click', () => $dialog('wave-ref-dialog').close());
@@ -4294,6 +4407,7 @@ async function init(): Promise<void> {
       else void pickReferenceVcd();
     },
     onReferenceVcdFile: file => { void loadReferenceVcdFile(file); },
+    onManageSignalGroups: openWaveGroupsDialog,
     notify: (message, kind) => showToast(message, kind ?? 'success'),
     onDropSignal: (name, added) => {
       if (!added) showToast(`无法添加波形信号：${name}（当前没有波形数据）`, 'error');

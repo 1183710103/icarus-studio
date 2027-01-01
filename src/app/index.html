@@ -559,6 +559,31 @@
     </form>
   </dialog>
 
+  <dialog id="wave-groups-dialog" class="dialog small-dialog">
+    <div class="dialog-form">
+      <div class="dialog-header">
+        <h2>波形信号组</h2>
+        <button type="button" class="icon-btn" id="wave-groups-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-note">把当前波形列表保存为命名信号组（按项目保存在本机）；载入时只保留当前 VCD 中存在的信号。</div>
+        <div class="search-row">
+          <input id="wave-group-name" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="信号组名称，如 控制信号">
+          <button type="button" class="btn primary" id="wave-group-save">保存当前组</button>
+        </div>
+        <div class="wave-group-actions">
+          <button type="button" class="btn small" id="wave-group-sort">按名称排序当前信号</button>
+        </div>
+        <div id="wave-group-list" class="wave-group-list"></div>
+        <div id="wave-group-status" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="wave-groups-ok">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="wave-ref-dialog" class="dialog ref-dialog">
     <div class="dialog-form">
       <div class="dialog-header">

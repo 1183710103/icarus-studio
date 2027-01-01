@@ -24,6 +24,8 @@ export interface WaveformOptions {
   onCompareReference?: () => void;
   /** Called when a VCD file is dropped onto the waveform area. */
   onReferenceVcdFile?: (file: File) => void;
+  /** Called when the user opens the saved signal groups manager. */
+  onManageSignalGroups?: () => void;
   /** Called when a signal name is dropped from the signal panel. */
   onDropSignal?: (name: string, added: boolean) => void;
   /** Show a transient UI notification (e.g. after copying a value). */
@@ -222,6 +224,9 @@ export class WaveformView {
       this.updateValues();
       this.paint();
     };
+    const groupsBtn = button('信号组', 'wave-btn', toolbar);
+    groupsBtn.title = '保存、载入或排序当前波形信号组';
+    groupsBtn.onclick = () => this.options.onManageSignalGroups?.();
     const csvBtn = button('导出 CSV', 'wave-btn', toolbar);
     csvBtn.title = '导出所有已添加信号的变化时刻与值';
     csvBtn.onclick = () => this.options.onExportCsv?.();
@@ -347,6 +352,33 @@ export class WaveformView {
   /** Current simulation VCD data (for reference comparison). */
   getVcdData(): VcdData {
     return this.data;
+  }
+
+  /** Replace the displayed signal list with paths from a saved signal group. */
+  setSignalsByPaths(paths: string[]): { added: number; missing: number } {
+    this.signals = [];
+    this.selected = null;
+    let added = 0;
+    let missing = 0;
+    for (const path of paths) {
+      const v = this.data.varByPath.get(path);
+      if (!v) { missing += 1; continue; }
+      if (this.addSignalInternal(v)) added += 1;
+    }
+    this.renderList();
+    this.updateValues();
+    this.updateEmptyText();
+    this.updateNavButtons();
+    this.paint();
+    return { added, missing };
+  }
+
+  /** Sort the displayed signals by hierarchical name. */
+  sortSignalsByName(): void {
+    this.signals.sort((a, b) => a.var.displayPath.localeCompare(b.var.displayPath));
+    this.renderList();
+    this.updateValues();
+    this.paint();
   }
 
   /** Enable/disable reference waveform overlay; pass null to clear it. */
