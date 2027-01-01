@@ -15,7 +15,7 @@ import {
   renameProjectFile, safeResolve, saveProjectConfig,
 } from '../src/app/project';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
-import { evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
+import { conditionSignals, evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
 import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
 import { buildProjectIndex } from '../src/app/verilog-index';
 import {
@@ -241,6 +241,51 @@ async function main(): Promise<void> {
     assert.ok(log.errors.some(e => e.includes('missing')));
   });
 
+  await test('breakpoint conditions: bit selects, arithmetic, shifts, bitwise ops and system functions', () => {
+    const values: Record<string, { bits: string; width: number; signed?: boolean }> = {
+      count: { bits: '11111111', width: 8 },
+      word: { bits: '0001001000110100', width: 16 }, // 0x1234
+      neg: { bits: '11111100', width: 8, signed: true }, // -4
+      valid: { bits: '1', width: 1 },
+      xval: { bits: '0000000x', width: 8 },
+    };
+    const lookup = (name: string) => values[name] ?? null;
+    const yes = [
+      "count[3:0] == 4'hF",
+      "count[7:4] == 4'hF",
+      "word[11:4] == 8'h23",
+      'word[0] == 0 && word[2] == 1',
+      "(word + 16'h0001) == 16'h1235",
+      "(word >> 4) == 16'h0123",
+      "(word << 4) == 16'h2340",
+      "(word & 16'h00FF) == 8'h34",
+      "(word | 16'h0001) == 16'h1235",
+      "(word ^ 16'h1234) == 0",
+      '(count - 1) / 2 == 127',
+      'word % 16 == 4',
+      '1 + 2 * 3 == 7',
+      '(1 + 2) * 3 == 9',
+      'word ** 2 == 21715600',
+      '$clog2(word) == 13',
+      '$signed(neg) == -4',
+      'neg < 0 && neg + 1 == -3',
+      '$unsigned(neg) == 252',
+      '~4\'h0 == 4\'hF',
+      '!valid || (word ^ 16\'h1234) == 0',
+      "(word[15:12] + word[7:4]) == 4",
+    ];
+    for (const expr of yes) {
+      const result = evaluateBreakpointCondition(expr, lookup);
+      assert.deepEqual(result, { ok: true, value: true }, `${expr}: ${JSON.stringify(result)}`);
+    }
+    assert.deepEqual(evaluateBreakpointCondition('valid && xval[0] == 1', lookup), { ok: true, value: false });
+    assert.deepEqual(evaluateBreakpointCondition('xval[0:0] == 0', lookup), { ok: true, value: false });
+    assert.equal(evaluateBreakpointCondition('count &', lookup).ok, false);
+    assert.equal(evaluateBreakpointCondition('count / 0 == 1', lookup).ok, false);
+    assert.equal(evaluateBreakpointCondition('$unknown(1)', lookup).ok, false);
+    assert.deepEqual(conditionSignals("count[3:0] == 4'hF && $clog2(word) > 2"), ['count', 'word']);
+  });
+
   await test('project model: discovery, top detection, config save/load, path safety', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-project-'));
     try {
@@ -277,10 +322,23 @@ async function main(): Promise<void> {
         ...project.config, standard: '2001', top: 'alu',
         includes: ['rtl'], defines: ['SIM=1'], plusargs: ['+HEX=1'], files: ['rtl/alu.v'], autoVcd: false, vcdDepth: 2,
         timing: { clockPeriodNs: 10, endNs: 250, delaysNs: { '$_XOR_': 0.5 } },
+        debug: {
+          breakpoints: [
+            { file: 'tb/tb_alu.v', line: 3, condition: ' count == 1 ', logMessage: ' c={count} ' },
+            { file: './tb/tb_alu.v', line: 3 },
+            { file: '', line: 1 },
+            { file: 'rtl/alu.v', line: 0 },
+          ],
+          watches: ['tb.dut.a', 'tb.dut.a', ' tb.dut.a ', ''],
+        },
       }, project.verilogFiles, project.modules);
       assert.equal(updated.hasProjectFile, true);
       assert.equal(updated.config.top, 'alu');
       assert.deepEqual(updated.config.timing, { clockPeriodNs: 10, endNs: 250, delaysNs: { '$_XOR_': 0.5 } });
+      assert.deepEqual(updated.config.debug, {
+        breakpoints: [{ file: 'tb/tb_alu.v', line: 3, condition: 'count == 1', logMessage: 'c={count}' }],
+        watches: ['tb.dut.a'],
+      });
       assert.deepEqual(normalizeTiming({ clockPeriodNs: 0, endNs: -5, delaysNs: { ok: 1.25, bad: -1, nan: 'x' } }),
         { clockPeriodNs: 0.05, endNs: 0.05, delaysNs: { ok: 1.25 } });
       const raw = JSON.parse(await readFile(path.join(dir, 'ivstudio.json'), 'utf8'));
@@ -452,7 +510,16 @@ b11111111 "
       await mkdir(path.join(dir, 'rtl'), { recursive: true });
       await writeFile(path.join(dir, 'rtl', 'a.v'), 'module a; endmodule\n');
       await writeFile(path.join(dir, 'rtl', 'b.v'), 'module b; endmodule\n');
-      await writeFile(path.join(dir, 'ivstudio.json'), JSON.stringify({ files: ['rtl/a.v', 'rtl/b.v'] }));
+      await writeFile(path.join(dir, 'ivstudio.json'), JSON.stringify({
+        files: ['rtl/a.v', 'rtl/b.v'],
+        debug: {
+          breakpoints: [
+            { file: 'rtl/a.v', line: 1, condition: 'x == 1' },
+            { file: 'rtl/b.v', line: 2 },
+          ],
+          watches: ['a.x'],
+        },
+      }));
       assert.equal((await loadProject(dir)).config.files.length, 2);
 
       await renameProjectFile(dir, 'rtl/a.v', 'rtl/c.v');
@@ -460,6 +527,7 @@ b11111111 "
       assert.ok(afterRename.verilogFiles.includes('rtl/c.v'));
       assert.ok(!afterRename.verilogFiles.includes('rtl/a.v'));
       assert.deepEqual(afterRename.config.files, ['rtl/c.v', 'rtl/b.v']);
+      assert.deepEqual(afterRename.config.debug.breakpoints.map(b => b.file), ['rtl/c.v', 'rtl/b.v']);
       await assert.rejects(() => renameProjectFile(dir, 'rtl/c.v', 'rtl/b.v'), /目标文件已存在/);
       await assert.rejects(() => renameProjectFile(dir, 'rtl/missing.v', 'rtl/x.v'), /文件不存在/);
       await assert.rejects(() => renameProjectFile(dir, 'rtl/c.v', 'rtl/c.txt'), /只能重命名/);
@@ -468,6 +536,7 @@ b11111111 "
       await deleteProjectFile(dir, 'rtl/c.v');
       const afterDelete = await loadProject(dir);
       assert.deepEqual(afterDelete.verilogFiles, ['rtl/b.v']);
+      assert.deepEqual(afterDelete.config.debug.breakpoints.map(b => b.file), ['rtl/b.v']);
       await assert.rejects(() => deleteProjectFile(dir, 'rtl/c.v'), /文件不存在/);
       await assert.rejects(() => deleteProjectFile(dir, '../outside.v'), /超出项目目录/);
       await assert.rejects(() => deleteProjectFile(dir, 'README.md'), /只能删除/);

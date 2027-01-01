@@ -5,7 +5,7 @@
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings } from './protocol';
+import type { BreakpointInput, DebugSettings, FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings } from './protocol';
 
 export const CONFIG_FILE = 'ivstudio.json';
 const SKIP_DIRS = new Set([
@@ -48,6 +48,7 @@ export function defaultConfig(name = ''): ProjectConfig {
     synthesis: { template: 'rtl-debug', script: '', top: '' },
     lint: { mode: 'full', preset: 'strict', extra: '' },
     timing: { clockPeriodNs: 1, endNs: 100, delaysNs: {} },
+    debug: { breakpoints: [], watches: [] },
   };
 }
 
@@ -84,6 +85,29 @@ function normalizeSynthesis(raw: unknown): SynthesisSettings {
   };
 }
 
+function normalizeDebug(raw: unknown): DebugSettings {
+  const input = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+  const breakpoints: BreakpointInput[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(input.breakpoints)) {
+    for (const item of input.breakpoints) {
+      if (!item || typeof item !== 'object') continue;
+      const bp = item as Record<string, unknown>;
+      if (typeof bp.file !== 'string') continue;
+      const file = toPosix(bp.file).replace(/^\.\//, '').replace(/^\/+/, '');
+      const line = Number(bp.line);
+      if (!file || !Number.isInteger(line) || line <= 0) continue;
+      const key = `${file}:${line}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const condition = typeof bp.condition === 'string' && bp.condition.trim() ? bp.condition.trim() : undefined;
+      const logMessage = typeof bp.logMessage === 'string' && bp.logMessage.trim() ? bp.logMessage.trim() : undefined;
+      breakpoints.push({ file, line, ...(condition ? { condition } : {}), ...(logMessage ? { logMessage } : {}) });
+    }
+  }
+  return { breakpoints, watches: stringArray(input.watches) };
+}
+
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
@@ -115,6 +139,7 @@ function normalizeConfig(raw: unknown, fallbackName: string): ProjectConfig {
     synthesis: normalizeSynthesis(input.synthesis),
     lint: normalizeLint(input.lint),
     timing: normalizeTiming(input.timing),
+    debug: normalizeDebug(input.debug),
   };
 }
 
@@ -303,15 +328,27 @@ export async function renameProjectFile(root: string, oldInput: string, newInput
   const configPath = path.join(root, CONFIG_FILE);
   try {
     const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+    let changed = false;
     if (Array.isArray(raw.files)) {
-      let changed = false;
       raw.files = raw.files.map(item => {
         if (typeof item !== 'string') return item;
         if (normalizeProjectRel(item) === oldRel) { changed = true; return newRel; }
         return item;
       });
-      if (changed) await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
     }
+    const debug = raw.debug && typeof raw.debug === 'object' ? raw.debug as Record<string, unknown> : undefined;
+    if (debug && Array.isArray(debug.breakpoints)) {
+      debug.breakpoints = debug.breakpoints.map(item => {
+        if (!item || typeof item !== 'object') return item;
+        const bp = item as Record<string, unknown>;
+        if (typeof bp.file === 'string' && normalizeProjectRel(bp.file) === oldRel) {
+          changed = true;
+          return { ...bp, file: newRel };
+        }
+        return item;
+      });
+    }
+    if (changed) await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
   } catch { /* optional config update */ }
 }
 
@@ -322,6 +359,22 @@ export async function deleteProjectFile(root: string, input: string): Promise<vo
   const st = await fs.stat(abs).catch(() => null);
   if (!st || !st.isFile()) throw new Error(`文件不存在：${rel}`);
   await fs.unlink(abs);
+  const configPath = path.join(root, CONFIG_FILE);
+  try {
+    const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+    const debug = raw.debug && typeof raw.debug === 'object' ? raw.debug as Record<string, unknown> : undefined;
+    if (debug && Array.isArray(debug.breakpoints)) {
+      const next = debug.breakpoints.filter(item => {
+        if (!item || typeof item !== 'object') return false;
+        const bp = item as Record<string, unknown>;
+        return !(typeof bp.file === 'string' && normalizeProjectRel(bp.file) === rel);
+      });
+      if (next.length !== debug.breakpoints.length) {
+        debug.breakpoints = next;
+        await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+      }
+    }
+  } catch { /* optional config update */ }
 }
 
 /** Compile inputs: explicit config.files, else all discovered .v files sorted. */

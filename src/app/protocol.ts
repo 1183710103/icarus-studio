@@ -30,6 +30,11 @@ export interface SynthesisSettings {
   top: string;
 }
 
+export interface DebugSettings {
+  breakpoints: BreakpointInput[];
+  watches: string[];
+}
+
 export interface ProjectConfig {
   name: string;
   standard: Standard;
@@ -48,6 +53,7 @@ export interface ProjectConfig {
   synthesis: SynthesisSettings;
   lint: LintSettings;
   timing: TimingSettings;
+  debug: DebugSettings;
 }
 
 export interface FileNode {

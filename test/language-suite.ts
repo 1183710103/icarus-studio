@@ -378,6 +378,12 @@ module cfg; endmodule
     end
     nested_x = 2;
   end
+  initial fork : fork_blk
+    reg [3:0] fork_x;
+    begin
+      fork_x = 3;
+    end
+  join
   assign tmp = shared;
 endmodule
 `;
@@ -425,6 +431,11 @@ endmodule
     assert.notEqual(innerRef[0].targetKey, outerRef[0].targetKey);
     assert.ok(idx.symbols.has(innerRef[0]!.targetKey!));
     assert.ok(idx.symbols.has(outerRef[0]!.targetKey!));
+
+    // Named fork/join block locals are scoped too.
+    const forkDecl = occs('fork_x').find(o => o.role === 'decl');
+    assert.ok(forkDecl?.targetKey?.includes('::block:fork_blk:'));
+    assert.ok(refsOnLine('fork_x', lineOf('fork_x = 3')).every(o => o.targetKey === forkDecl!.targetKey));
 
     // findOccurrenceAt resolves a block-local use via its scoped target.
     const col = text.split('\n')[lineOf('tmp = local_cnt[0]') - 1].indexOf('local_cnt') + 2;

@@ -866,15 +866,16 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
         const tok = tokens[k];
         const skipTo = blockDeclSkip.get(k);
         if (skipTo !== undefined) { k = skipTo + 1; continue; }
-        if (tok.kind === 'keyword' && tok.text === 'begin'
+        if (tok.kind === 'keyword' && (tok.text === 'begin' || tok.text === 'fork')
             && tokens[k + 1]?.text === ':' && tokens[k + 2]?.kind === 'ident') {
           const blockNameTok = tokens[k + 2];
           let depth = 0;
           let blockEnd = k + 1;
           for (; blockEnd < modEnd; blockEnd += 1) {
             const t = tokens[blockEnd];
-            if (t.kind === 'keyword' && t.text === 'begin') depth += 1;
-            else if (t.kind === 'keyword' && t.text === 'end') {
+            if (t.kind === 'keyword' && (t.text === 'begin' || t.text === 'fork')) depth += 1;
+            else if (t.kind === 'keyword' && (t.text === 'end' || t.text === 'join'
+              || t.text === 'join_any' || t.text === 'join_none')) {
               if (depth === 0) break;
               depth -= 1;
             }

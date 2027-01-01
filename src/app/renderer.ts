@@ -858,10 +858,27 @@ function renderBreakpointList(): void {
   }
 }
 
+let debugSaveTimer: number | undefined;
+
+function scheduleDebugPersist(): void {
+  if (!project) return;
+  if (debugSaveTimer !== undefined) window.clearTimeout(debugSaveTimer);
+  const root = project.root;
+  debugSaveTimer = window.setTimeout(() => {
+    debugSaveTimer = undefined;
+    if (!project || project.root !== root) return;
+    void api.saveConfig({
+      ...project.config,
+      debug: { breakpoints: allBreakpoints(), watches: [...watchNames] },
+    }).catch(() => undefined);
+  }, 180);
+}
+
 function persistBreakpoints(): void {
   refreshBpDecorations();
   renderBreakpointList();
   void api.setBreakpoints(allBreakpoints()).catch(() => undefined);
+  scheduleDebugPersist();
 }
 
 function openBreakpointDialog(file: string, line: number): void {
@@ -896,7 +913,7 @@ async function submitBreakpointDialog(event: Event): Promise<void> {
   const condition = $input('bp-condition').value.trim();
   const logMessage = $input('bp-log').value.trim();
   if (condition) {
-    const check = evaluateBreakpointCondition(condition, () => ({ bits: '0', width: 1 }));
+    const check = evaluateBreakpointCondition(condition, () => ({ bits: '0'.repeat(256), width: 256 }));
     if (!check.ok) {
       err.textContent = `条件表达式错误：${check.error ?? '语法无效'}`;
       return;
@@ -1105,13 +1122,20 @@ function applyProject(next: ProjectData): void {
   editor.setModel(null);
   diagnostics = [];
   breakpoints = new Map();
+  for (const bp of next.config.debug?.breakpoints ?? []) {
+    const lines = breakpoints.get(bp.file) ?? new Map<number, BreakpointMeta>();
+    const meta: BreakpointMeta = {};
+    if (bp.condition) meta.condition = bp.condition;
+    if (bp.logMessage) meta.logMessage = bp.logMessage;
+    lines.set(bp.line, meta);
+    breakpoints.set(bp.file, lines);
+  }
   editingBreakpoint = null;
   renderBreakpointList();
   referenceVcd = null;
   referenceComparison = null;
   waveView?.setReferenceData(null);
-  // watchNames are kept only within the same project; clear on switch.
-  watchNames = [];
+  watchNames = [...(next.config.debug?.watches ?? [])];
   collapsedDirs.clear();
   $('welcome').hidden = false;
   resetRuntimeUi();
@@ -1226,6 +1250,7 @@ async function saveSettingsDialog(event: Event): Promise<void> {
         : $select('set-lint-preset').value === 'all' ? 'all' : 'strict',
       extra: $input('set-lint-extra').value.trim(),
     },
+    debug: project.config.debug,
   };
   try {
     const updated = await api.saveConfig(config);
@@ -1331,8 +1356,7 @@ async function submitRenameDialog(event: Event): Promise<void> {
     $dialog('rename-dialog').close();
     renamingFile = null;
     renderProject();
-    renderBreakpointList();
-    refreshBpDecorations();
+    persistBreakpoints();
     refreshExecDecoration();
     renderProblems();
     void refreshProjectIndex();
@@ -1357,8 +1381,7 @@ async function deleteTreeFile(relPath: string): Promise<void> {
     projectModules = [...updated.modules];
     collapsedDirs.clear();
     renderProject();
-    renderBreakpointList();
-    refreshBpDecorations();
+    persistBreakpoints();
     refreshExecDecoration();
     renderProblems();
     renderTabs();
@@ -1896,6 +1919,7 @@ function toggleWatch(name: string): void {
   renderWatches();
   if (simState === 'stopped') void refreshSignalValues();
   updateDetailButtons();
+  scheduleDebugPersist();
 }
 
 function selectSignal(node: VarNode): void {
