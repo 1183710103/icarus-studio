@@ -769,7 +769,7 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .wave-delta-label { color: var(--warn); font-family: var(--font-mono); font-size: 11.5px; white-space: nowrap; margin-left: 8px; }
 .wave-view.drag-over { outline: 1px dashed var(--accent); outline-offset: -3px; }
 .wave-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; align-items: flex-start; background: #101823; }
-.wave-list { width: 270px; flex: none; position: sticky; left: 0; z-index: 2; background: #111923; border-right: 1px solid var(--border-soft); }
+.wave-list { width: 270px; min-width: 200px; max-width: calc(100% - 160px); flex: none; position: sticky; left: 0; z-index: 2; background: #111923; border-right: 1px solid var(--border-soft); }
 .wave-list-header {
   display: flex;
   align-items: center;

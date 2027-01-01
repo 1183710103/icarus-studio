@@ -122,7 +122,10 @@ export class WaveformView {
     this.host = host;
     this.options = options;
     this.build();
-    new ResizeObserver(() => this.paint()).observe(this.canvasWrap);
+    new ResizeObserver(() => {
+      this.fitListWidth();
+      this.paint();
+    }).observe(this.canvasWrap);
     this.host.addEventListener('dragover', event => {
       if (!event.dataTransfer || ![...event.dataTransfer.types].includes('text/plain')) return;
       event.preventDefault();
@@ -328,6 +331,38 @@ export class WaveformView {
     });
   }
 
+  private fitListWidth(): void {
+    if (this.host.clientWidth <= 0) return;
+    const rows = [...this.listEl.querySelectorAll<HTMLElement>('.wave-row')];
+    if (!rows.length) {
+      this.listEl.style.width = '';
+      return;
+    }
+    let desired = 0;
+    const range = document.createRange();
+    for (const row of rows) {
+      const name = row.querySelector<HTMLElement>('.wave-name');
+      if (!name || row.clientWidth <= 0 || name.clientWidth <= 0) continue;
+      // Measure the text itself: name.scrollWidth equals clientWidth once the
+      // flex item is wide enough, which would otherwise grow the column forever.
+      range.selectNodeContents(name);
+      const textWidth = Math.ceil(range.getBoundingClientRect().width);
+      // Include swatch, radix button, value, remove button and gaps so the
+      // complete hierarchical signal name is visible without ellipsis.
+      const otherWidth = row.clientWidth - name.clientWidth;
+      desired = Math.max(desired, otherWidth + textWidth + 2);
+    }
+    if (!desired) return;
+    const hostWidth = this.host.clientWidth;
+    const minWidth = 250;
+    // Keep at least 180px for the waveform plot; very long names can still be
+    // inspected via the row tooltip.
+    const maxWidth = Math.max(minWidth, Math.min(720, hostWidth - 180));
+    const width = Math.round(Math.min(maxWidth, Math.max(minWidth, desired)));
+    const next = `${width}px`;
+    if (this.listEl.style.width !== next) this.listEl.style.width = next;
+  }
+
   private renderList(): void {
     this.listEl.innerHTML = '';
     const header = div('wave-list-header', this.listEl);
@@ -383,6 +418,7 @@ export class WaveformView {
         this.paint();
       });
     }
+    this.fitListWidth();
   }
 
   private selectSignal(sig: WaveSignal): void {
