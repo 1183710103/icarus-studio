@@ -19,6 +19,8 @@ export interface WaveformOptions {
   onExportPng?: () => void;
   /** Called when a signal name is dropped from the signal panel. */
   onDropSignal?: (name: string, added: boolean) => void;
+  /** Show a transient UI notification (e.g. after copying a value). */
+  notify?: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
 interface Segment {
@@ -105,6 +107,8 @@ export class WaveformView {
   private selected: WaveSignal | null = null;
   private prevBtn!: HTMLButtonElement;
   private nextBtn!: HTMLButtonElement;
+  private copyBtn!: HTMLButtonElement;
+  private rowMenu?: HTMLDivElement;
   private dragShift = false;
   private follow = true;
   private autoAdded = false;
@@ -167,6 +171,12 @@ export class WaveformView {
     this.nextBtn.title = '光标跳到选中信号的下一个变化点';
     this.nextBtn.disabled = true;
     this.nextBtn.onclick = () => this.jumpTransition(1);
+    this.copyBtn = button('复制值', 'wave-btn', toolbar);
+    this.copyBtn.title = '复制选中信号在当前光标处的完整值（未设置光标时取视图起点）';
+    this.copyBtn.disabled = true;
+    this.copyBtn.onclick = () => {
+      if (this.selected) void this.copySignalValue(this.selected);
+    };
     const exportBtn = button('导出 PNG', 'wave-btn', toolbar);
     exportBtn.title = '把当前波形视图导出为 PNG 图片';
     exportBtn.onclick = () => this.options.onExportPng?.();
@@ -211,6 +221,7 @@ export class WaveformView {
   }
 
   reset(): void {
+    this.closeRowMenu();
     this.parser = new VcdParser();
     this.signals = [];
     this.viewStart = 0;
@@ -364,6 +375,7 @@ export class WaveformView {
   }
 
   private renderList(): void {
+    this.closeRowMenu();
     this.listEl.innerHTML = '';
     const header = div('wave-list-header', this.listEl);
     header.style.height = `${HEADER_HEIGHT}px`;
@@ -417,8 +429,115 @@ export class WaveformView {
         this.updateValues();
         this.paint();
       });
+      row.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        this.selectSignal(sig);
+        this.showRowMenu(event.clientX, event.clientY, sig);
+      });
     }
     this.fitListWidth();
+    this.updateNavButtons();
+  }
+
+  private closeRowMenu(): void {
+    this.rowMenu?.remove();
+    this.rowMenu = undefined;
+  }
+
+  private async copyText(text: string): Promise<boolean> {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch { /* fall back below */ }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.left = '-9999px';
+    area.style.top = '0';
+    document.body.append(area);
+    area.focus();
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  private signalValueAt(sig: WaveSignal, time: number): string {
+    const bits = valueAtTime(this.data, sig.var, time);
+    return formatValue(bits, sig.var.width, sig.radix);
+  }
+
+  private async copySignalValue(sig: WaveSignal): Promise<void> {
+    const time = this.cursor ?? this.viewStart;
+    const text = this.signalValueAt(sig, time);
+    const ok = await this.copyText(text);
+    if (ok) {
+      this.options.notify?.(
+        `已复制 ${sig.var.displayPath} @ ${formatTicks(time, this.data.timescalePs)} = ${text}`,
+        'success',
+      );
+    } else {
+      this.options.notify?.('复制失败：无法访问剪贴板', 'error');
+    }
+  }
+
+  private async copySignalAssignment(sig: WaveSignal): Promise<void> {
+    const time = this.cursor ?? this.viewStart;
+    const text = `${sig.var.displayPath} = ${this.signalValueAt(sig, time)}`;
+    const ok = await this.copyText(text);
+    if (ok) this.options.notify?.(`已复制：${text}`, 'success');
+    else this.options.notify?.('复制失败：无法访问剪贴板', 'error');
+  }
+
+  private async copyAllValues(): Promise<void> {
+    if (!this.signals.length) return;
+    const time = this.cursor ?? this.viewStart;
+    const text = this.signals
+      .map(sig => `${sig.var.displayPath} = ${this.signalValueAt(sig, time)}`)
+      .join('\n');
+    const ok = await this.copyText(text);
+    if (ok) {
+      this.options.notify?.(`已复制 ${this.signals.length} 个信号在 ${formatTicks(time, this.data.timescalePs)} 的值`, 'success');
+    } else {
+      this.options.notify?.('复制失败：无法访问剪贴板', 'error');
+    }
+  }
+
+  private showRowMenu(clientX: number, clientY: number, sig: WaveSignal): void {
+    this.closeRowMenu();
+    const menu = div('wave-context-menu');
+    const addItem = (label: string, action: () => void) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'wave-context-item';
+      item.textContent = label;
+      item.onclick = (event) => {
+        event.stopPropagation();
+        this.closeRowMenu();
+        action();
+      };
+      menu.append(item);
+    };
+    addItem('复制值', () => { void this.copySignalValue(sig); });
+    addItem('复制「信号名 = 值」', () => { void this.copySignalAssignment(sig); });
+    addItem('复制全部信号值', () => { void this.copyAllValues(); });
+    document.body.append(menu);
+    this.rowMenu = menu;
+    const rect = menu.getBoundingClientRect();
+    const left = Math.max(4, Math.min(clientX, window.innerWidth - rect.width - 4));
+    const top = Math.max(4, Math.min(clientY, window.innerHeight - rect.height - 4));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    const close = () => {
+      this.closeRowMenu();
+      document.removeEventListener('pointerdown', close, true);
+    };
+    setTimeout(() => {
+      if (this.rowMenu === menu) document.addEventListener('pointerdown', close, true);
+    }, 0);
   }
 
   private selectSignal(sig: WaveSignal): void {
@@ -433,6 +552,7 @@ export class WaveformView {
     const enabled = !!this.selected && this.signals.length > 0 && this.data.headerDone;
     if (this.prevBtn) this.prevBtn.disabled = !enabled;
     if (this.nextBtn) this.nextBtn.disabled = !enabled;
+    if (this.copyBtn) this.copyBtn.disabled = !enabled;
   }
 
   private jumpTransition(direction: -1 | 1): void {
@@ -513,11 +633,12 @@ export class WaveformView {
       const valueEl = row.querySelector<HTMLElement>('.wave-value');
       if (!valueEl) return;
       const bits = valueAtTime(this.data, sig.var, time);
-      let text = formatValue(bits, sig.var.width, sig.radix);
+      const fullText = formatValue(bits, sig.var.width, sig.radix);
+      let text = fullText;
       if (text.length > 24) text = text.slice(0, 23) + '…';
       valueEl.textContent = text;
       valueEl.classList.toggle('unknown', isUnknown(bits));
-      valueEl.title = text;
+      valueEl.title = fullText;
     });
   }
 

@@ -3116,6 +3116,7 @@ async function init(): Promise<void> {
   waveView = new WaveformView($('wave-view'), {
     onRequestAddSignal: openWaveAddDialog,
     onExportPng: () => { void exportWaveformPng(); },
+    notify: (message, kind) => showToast(message, kind ?? 'success'),
     onDropSignal: (name, added) => {
       if (!added) showToast(`无法添加波形信号：${name}（当前没有波形数据）`, 'error');
       else setActivePanel('wave');
