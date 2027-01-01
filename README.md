@@ -4,6 +4,7 @@
 [GitHub Releases 离线发行包](https://github.com/1183710103/icarus-studio/releases)
 
 基于 Icarus Verilog 与 Yosys 的离线 Verilog-2001/2005 仿真与网表分析桌面 IDE（Electron）。
+本项目建立在多个优秀开源项目之上，**特别感谢 Verilog-IDE、Icarus Verilog、Yosys、ABC、slang、OSS CAD Suite 等项目的作者与贡献者**；详细说明见 [致谢与借鉴项目](#致谢与借鉴项目)。
 
 当前已完成 **M0 技术验证**、**M1 核心工作台**、**M2 Yosys 综合 / 网表原理图**、**M3 无 TB 激励 / 导出 TB**、**M4 语言服务 / slang 实时检查** 与 **离线发行打包**：
 
@@ -160,7 +161,57 @@ Linux x64 发行目录约 494 MB、`.tar.gz` 约 187 MB（含 Electron、补丁�
 `windows-latest` 上使用 MSYS2 MinGW64 构建补丁版 Icarus、打包并执行打包后工具链冒烟测试。
 详见 [`docs/packaging.md`](docs/packaging.md)。
 
+## 致谢与借鉴项目
+
+本项目的界面、工具链集成、语言服务与验证流程借鉴、复用了以下开源项目，在此向原作者、维护者与贡献者致以感谢。
+
+### 直接借鉴、修改或内置源码的项目
+
+- **[Verilog-IDE](https://github.com/SaraFanzee/Verilog-IDE)**（MIT，Copyright (c) 2026 SrarFanzee）
+  - 本项目初始的 `src/`、`scripts/`、`test/` 结构与大量代码从该项目移植并改造；保留了其网表/QIS 快速仿真
+    （`design.ts`、`simulation.ts`、`critical-path.ts` 等）、原理图与符号/布局/布线
+    （`schematic.ts`、`schematic-nets.ts`、`symbols.ts`、`routing.ts`、`optimize-layout.ts` 等）、
+    lint 规则中文释义与诊断映射（`lint-config.ts`、`lint-rules.ts`、`diagnostic-zh.ts`、
+    `diagnostic-message.ts` 等）以及原有测试基线；并在此基础上重写了工作台界面、Icarus 编译/仿真/调试、
+    波形查看器、激励与输出期望值比较、综合及离线打包流程。
+  - 参考项目的旧界面与未使用文件已清理，但 MIT 许可证原文与版权声明完整保留在
+    [`LICENSE.Verilog-IDE-MIT`](LICENSE.Verilog-IDE-MIT)。**特别感谢 SaraFanzee 及 Verilog-IDE 贡献者。**
+
+- **[Icarus Verilog](https://github.com/steveicarus/iverilog)**（GPL-2.0-or-later）
+  - 使用上游 **v13_0** 源码（`vendor/iverilog/iverilog-13_0.tar.gz`），并修改 `vvp` 增加 IDE 调试服务器
+    补丁（`vendor/iverilog/patches/0001-vvp-ide-debug-server.patch`），作为编译、仿真与源码级调试后端。
+  - 感谢 **Stephen Williams** 与 Icarus Verilog 全体贡献者；对应源码、补丁与构建脚本随仓库及离线发行包提供。
+
+- **[Yosys](https://github.com/YosysHQ/yosys)**（ISC）
+  - 作为综合、网表 JSON 导出（`write_json`）、资源统计与离线工具链的核心组件；感谢 **YosysHQ** 与贡献者。
+
+- **[ABC](https://github.com/berkeley-abc/abc)**（BSD 类许可；随 Yosys 以 `yosys-abc` 形式分发）
+  - Yosys 调用的逻辑优化与工艺映射（门级/LUT）引擎；感谢 **Berkeley Logic Synthesis and Verification Group**。
+
+- **[slang](https://github.com/MikePopoloski/slang)**（MIT）
+  - 作为严格 Verilog 语法/语义检查（lint）与诊断后端，并复用参考项目的中文诊断规则映射；
+    感谢 **Michael Popoloski** 与 slang 贡献者。
+
+- **[OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build)**（YosysHQ 维护的开源 EDA 工具集合）
+  - 离线发行包中的 Yosys、ABC（`yosys-abc`）、slang 二进制、共享库闭包、`share/yosys` 数据与许可证取自
+    该工具集发布包（仅保留必要子集）；感谢 YosysHQ 以及其中所有上游项目的作者。
+
+### 运行时与开发依赖
+
+- **[Electron](https://github.com/electron/electron)**（MIT）— 桌面应用运行时；
+- **[Monaco Editor](https://github.com/microsoft/monaco-editor)**（MIT）— 代码编辑器；
+- **[elkjs](https://github.com/kieler/elkjs)**（EPL-2.0）— 原理图自动布局；
+- **[esbuild](https://github.com/evanw/esbuild)**（MIT）、**[TypeScript](https://github.com/microsoft/TypeScript)**（Apache-2.0）、
+  **[Node.js](https://nodejs.org/)**（MIT）— 构建、类型检查与运行环境；
+- **[tar-stream](https://github.com/mafintosh/tar-stream)**（MIT）— 打包脚本依赖；
+- 以及 npm 间接依赖，其版权与许可证归各自作者所有。
+
+完整第三方声明、许可证与随发行包分发组件的来源说明见
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)、[`LICENSE.Verilog-IDE-MIT`](LICENSE.Verilog-IDE-MIT)
+以及离线发行包内的许可证文件。
+
 ## 许可证
 
-本项目以 **GPL-3.0-or-later** 发布（见 `LICENSE`）。参考项目代码为 MIT 许可（见
-`LICENSE.Verilog-IDE-MIT`），第三方组件声明见 `THIRD_PARTY_NOTICES.md`。
+本项目以 **GPL-3.0-or-later** 发布（见 `LICENSE`）。参考项目 Verilog-IDE 代码为 MIT 许可（见
+`LICENSE.Verilog-IDE-MIT`），其 MIT 许可与 GPL-3.0-or-later 兼容；Icarus Verilog 补丁与源码遵循
+GPL-2.0-or-later；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
