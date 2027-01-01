@@ -34,6 +34,7 @@ const api: IpcApi = {
   runSynth: (req) => ipcRenderer.invoke('synth:run', req),
   runLint: (buffers) => ipcRenderer.invoke('lint:run', buffers),
   extractPorts: (req) => ipcRenderer.invoke('stimulus:ports', req),
+  runStimulusRegression: () => ipcRenderer.invoke('stimulus:regression'),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
   openReferenceVcd: () => ipcRenderer.invoke('dialog:openReferenceVcd'),
   onSimEvent: (callback: (event: SimEvent) => void) => {

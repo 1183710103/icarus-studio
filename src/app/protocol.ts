@@ -258,6 +258,23 @@ export interface SaveFileRequest {
   text?: string;
 }
 
+export interface RegressionItem {
+  file: string;
+  top: string;
+  ok: boolean;
+  status: 'passed' | 'failed';
+  summary: string;
+  output?: string;
+}
+
+export interface RegressionResult {
+  ok: boolean;
+  items: RegressionItem[];
+  passed: number;
+  failed: number;
+  error?: string;
+}
+
 export interface SignalResult {
   ok: boolean;
   error?: string;
@@ -293,6 +310,7 @@ export interface IpcApi {
   runSynth(req: SynthRequest): Promise<SynthResult>;
   runLint(buffers: BufferInput[]): Promise<LintResult>;
   extractPorts(req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]>;
+  runStimulusRegression(): Promise<RegressionResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;
   onSimEvent(callback: (event: SimEvent) => void): () => void;

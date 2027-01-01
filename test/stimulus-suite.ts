@@ -13,6 +13,7 @@ import {
   formatStimulusBits, isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
 import { extractTopPorts } from '../src/app/ports';
+import { runStimulusRegression } from '../src/app/regression';
 import { loadProject } from '../src/app/project';
 import { SimSession } from '../src/app/sim-session';
 import { VcdParser, valueAtTime } from '../src/app/vcd';
@@ -368,6 +369,41 @@ async function main(): Promise<void> {
       } finally {
         await session.dispose();
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('batch regression runs stimulus/*.ivstim files and summarizes expectation pass/fail', async () => {
+    const inv = 'module inv(input wire a, output wire y);\n  assign y = ~a;\nendmodule\n';
+    const { dir, project } = await makeProject({ 'inv.v': inv });
+    try {
+      await import('node:fs/promises').then(fs => fs.mkdir(path.join(dir, 'stimulus'), { recursive: true }));
+      const base = {
+        version: 1, top: 'inv', stopTime: 10,
+        signals: { a: { kind: 'timeline', events: [{ time: 0, value: '0' }] } },
+      };
+      await writeFile(path.join(dir, 'stimulus', 'a_pass.ivstim'), JSON.stringify({ ...base, expect: { y: '1' } }));
+      await writeFile(path.join(dir, 'stimulus', 'b_fail.ivstim'), JSON.stringify({ ...base, expect: { y: '0' } }));
+      await writeFile(path.join(dir, 'stimulus', 'c_bad.ivstim'), '{ not json');
+      const result = await runStimulusRegression(project, iverilogPath, vvpPath);
+      assert.equal(result.passed, 1, JSON.stringify(result));
+      assert.equal(result.failed, 2, JSON.stringify(result));
+      assert.equal(result.ok, false);
+      assert.equal(result.items.length, 3);
+      const pass = result.items[0];
+      assert.equal(pass.file, 'stimulus/a_pass.ivstim');
+      assert.equal(pass.top, 'inv');
+      assert.equal(pass.ok, true);
+      assert.match(pass.summary, /1 个输出全部匹配/);
+      const fail = result.items[1];
+      assert.equal(fail.file, 'stimulus/b_fail.ivstim');
+      assert.equal(fail.ok, false);
+      assert.match(fail.summary, /y：输出不匹配/);
+      assert.match(fail.output ?? '', /@@STIMEXP FAIL y/);
+      const bad = result.items[2];
+      assert.equal(bad.ok, false);
+      assert.ok(bad.summary.length > 0);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

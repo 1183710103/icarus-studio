@@ -10,8 +10,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
-  LintResult, ReferenceVcdFile, SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult,
-  SynthRequest, SynthResult, VcdChunk,
+  LintResult, ReferenceVcdFile, RegressionResult, SaveFileRequest, SignalResult, SimEvent, SimTree,
+  StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -21,6 +21,7 @@ import { checkProject } from './iverilog';
 import { runSynthesis } from './synthesis-run';
 import { runSlangLint } from './lint';
 import { extractTopPorts } from './ports';
+import { runStimulusRegression } from './regression';
 import { applyToolchainEnv, resolveToolchain } from './toolchain';
 import { SimSession } from './sim-session';
 
@@ -338,6 +339,14 @@ function registerIpc(): void {
       top: req?.top ?? '',
       buffers: req?.buffers ?? [],
     });
+  });
+
+  handle('stimulus:regression', async (): Promise<RegressionResult> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    if (!tc.iverilog || !tc.vvp) throw new Error('未找到 Icarus Verilog，无法运行激励回归');
+    if (!tc.patched) throw new Error('需要带调试补丁的 vvp 才能运行激励回归，请先运行 npm run ivdbg:build');
+    return runStimulusRegression(project, tc.iverilog, tc.vvp);
   });
 
   handle('lint:run', async (event, buffers: BufferInput[]): Promise<LintResult> => {

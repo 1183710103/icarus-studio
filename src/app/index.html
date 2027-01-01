@@ -144,6 +144,7 @@
             <select id="stim-top" class="select stim-top-select" title="要测试的模块（不是 testbench）"></select>
             <button id="stim-refresh" class="btn small" title="重新读取所选模块的端口">读取端口</button>
             <button id="stim-auto" class="btn small" title="按端口名重新生成时钟、复位和默认输入">默认激励</button>
+            <button id="stim-regression" class="btn small" title="批量运行 stimulus/*.ivstim 并汇总输出比较结果" disabled>批量回归</button>
             <span class="stim-sep"></span>
             <label for="stim-stop">结束时间</label>
             <input id="stim-stop" class="text-input stim-num" type="number" min="0.001" step="1" value="100">
@@ -306,6 +307,25 @@
         <button type="submit" class="btn primary" id="settings-save">保存设置</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="regression-dialog" class="dialog regression-dialog">
+    <div class="dialog-form">
+      <div class="dialog-header">
+        <h2>批量激励回归</h2>
+        <button type="button" class="icon-btn" id="regression-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="regression-summary" class="ref-summary"></div>
+        <div id="regression-list" class="regression-list"></div>
+        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口、生成 testbench、仿真并检查期望输出；失败的激励会显示日志尾部。</div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="regression-copy" disabled>复制报告</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn primary" id="regression-ok">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="search-dialog" class="dialog search-dialog">

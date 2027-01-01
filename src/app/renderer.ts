@@ -6,7 +6,7 @@ import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
 import './style.css';
 import type {
   AppInfo, BreakpointInput, BufferInput, Diagnostic, FileNode, PortInfo, ProjectConfig,
-  ProjectData, SimEvent, SimState, SimTree, StopInfo, SynthResult, TimingSettings,
+  ProjectData, RegressionResult, SimEvent, SimState, SimTree, StopInfo, SynthResult, TimingSettings,
 } from './protocol';
 import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
@@ -335,6 +335,8 @@ interface StimCheckResult {
   error?: string;
 }
 const stimCheckResults = new Map<string, StimCheckResult>();
+let regressionResult: RegressionResult | null = null;
+let regressionBusy = false;
 let stimCheckRunning = false;
 let stimCheckBuffer = '';
 let stimInputError = '';
@@ -1400,6 +1402,9 @@ function applyProject(next: ProjectData): void {
   referenceComparison = null;
   waveView?.setReferenceData(null);
   searchMatches = [];
+  regressionResult = null;
+  const regressionDialog = document.getElementById('regression-dialog') as HTMLDialogElement | null;
+  if (regressionDialog?.open) regressionDialog.close();
   const searchDialog = document.getElementById('search-dialog') as HTMLDialogElement | null;
   if (searchDialog?.open) searchDialog.close();
   const searchResultsEl = document.getElementById('search-results');
@@ -2504,6 +2509,14 @@ function openWaveAddDialog(): void {
 /* ------------------------------------------------------------------ */
 
 function bindDialogs(): void {
+  $('regression-close').addEventListener('click', () => $dialog('regression-dialog').close());
+  $('regression-ok').addEventListener('click', () => $dialog('regression-dialog').close());
+  $('regression-copy').addEventListener('click', () => {
+    if (!regressionResult) return;
+    void copyToClipboard(regressionReportText(regressionResult)).then(ok => {
+      showToast(ok ? '已复制回归报告' : '复制失败：无法访问剪贴板', ok ? 'success' : 'error');
+    });
+  });
   $('search-close').addEventListener('click', () => $dialog('search-dialog').close());
   $('search-cancel').addEventListener('click', () => $dialog('search-dialog').close());
   $('search-run').addEventListener('click', () => { void runProjectSearch(); });
@@ -3002,7 +3015,7 @@ function resetStimulusState(): void {
 function updateStimControls(): void {
   const hasProject = !!project;
   const hasModules = hasProject && !!project!.modules.length;
-  const busy = stimBusy;
+  const busy = stimBusy || regressionBusy;
   const ready = !!stimModel && !!stimPorts.length;
   $select('stim-top').disabled = !hasModules || busy;
   $button('stim-refresh').disabled = !hasModules || busy || !stimTop;
@@ -3011,6 +3024,7 @@ function updateStimControls(): void {
   $button('stim-preview').disabled = !ready || busy;
   $button('stim-export').disabled = !ready || busy;
   $button('stim-run').disabled = !ready || busy;
+  $button('stim-regression').disabled = !project || !project.modules.length || busy;
 }
 
 function onStimulusPanelShown(): void {
@@ -3653,6 +3667,79 @@ async function runStimulus(): Promise<void> {
   if (expectedCount > 0) setStimulusStatus('正在仿真并比较输出…');
 }
 
+function regressionReportText(result: RegressionResult): string {
+  const lines: string[] = [];
+  lines.push('批量激励回归报告');
+  if (result.items.length) {
+    lines.push(`通过 ${result.passed}，失败 ${result.failed}，共 ${result.items.length} 个激励`);
+  } else if (result.error) {
+    lines.push(result.error);
+  }
+  for (const item of result.items) {
+    lines.push(`${item.ok ? '[通过]' : '[失败]'} ${item.file}（顶层 ${item.top}）：${item.summary}`);
+    if (!item.ok && item.output) {
+      lines.push('  日志尾部：');
+      for (const line of item.output.split(/\r?\n/)) lines.push(`    ${line}`);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+function renderRegressionDialog(result: RegressionResult): void {
+  regressionResult = result;
+  const summary = $('regression-summary');
+  const hasError = !!result.error && !result.items.length;
+  const ok = result.ok && !hasError;
+  summary.className = `ref-summary ${ok ? 'ok' : 'bad'}`;
+  summary.textContent = result.items.length
+    ? `回归完成：通过 ${result.passed}，失败 ${result.failed}（共 ${result.items.length} 个激励）`
+    : (result.error ?? '没有可运行的激励文件');
+  const list = $('regression-list');
+  list.replaceChildren();
+  if (!result.items.length) {
+    list.append(el('div', 'netlist-empty', result.error ?? '没有可运行的激励文件'));
+    return;
+  }
+  for (const item of result.items) {
+    const row = el('div', `regression-item ${item.ok ? 'passed' : 'failed'}`);
+    const head = el('div', 'regression-head');
+    head.append(el('span', `regression-badge ${item.ok ? 'ok' : 'fail'}`, item.ok ? '通过' : '失败'));
+    head.append(el('span', 'regression-file', item.file));
+    head.append(el('span', 'regression-top', `顶层 ${item.top}`));
+    row.append(head);
+    row.append(el('div', 'regression-summary-text', item.summary));
+    if (!item.ok && item.output) row.append(el('pre', 'regression-log', item.output));
+    list.append(row);
+  }
+  $button('regression-copy').disabled = false;
+}
+
+async function runRegressionSuite(): Promise<void> {
+  if (!project || regressionBusy) return;
+  regressionBusy = true;
+  updateStimControls();
+  const dialog = $dialog('regression-dialog');
+  const summary = $('regression-summary');
+  summary.className = 'ref-summary';
+  summary.textContent = '正在批量运行激励回归…';
+  const list = $('regression-list');
+  list.replaceChildren(el('div', 'netlist-empty', '正在读取端口、编译并运行 stimulus/*.ivstim，请稍候…'));
+  $button('regression-copy').disabled = true;
+  if (!dialog.open) dialog.showModal();
+  try {
+    const result = await api.runStimulusRegression();
+    renderRegressionDialog(result);
+    if (result.ok) showToast(`回归通过：${result.passed} 个激励全部通过`, 'success');
+    else showToast(`回归完成：${result.passed} 通过 / ${result.failed} 失败`, 'error');
+  } catch (error) {
+    renderRegressionDialog({ ok: false, items: [], passed: 0, failed: 0, error: errorText(error) });
+    showToast(`批量回归失败：${errorText(error)}`, 'error');
+  } finally {
+    regressionBusy = false;
+    updateStimControls();
+  }
+}
+
 function bindStimulusPanel(): void {
   $select('stim-top').addEventListener('change', () => {
     if (stimBusy) return;
@@ -3670,6 +3757,7 @@ function bindStimulusPanel(): void {
     if (activePanel === 'stimulus') void loadStimulusPorts();
   });
   $button('stim-refresh').onclick = () => { void loadStimulusPorts(); };
+  $button('stim-regression').onclick = () => { void runRegressionSuite(); };
   $button('stim-auto').onclick = () => {
     if (!project || !stimPorts.length || !stimTop) { showToast('请先读取端口', 'error'); return; }
     const previousExpect = stimModel?.expect ? { ...stimModel.expect } : {};

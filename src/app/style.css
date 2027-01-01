@@ -1412,3 +1412,19 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .search-hit-loc { color: var(--accent-2); font-family: var(--font-mono); font-size: 10.5px; }
 .search-hit-text { font-family: var(--font-mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: #cfdaea; }
 .search-hit-text mark { background: rgba(243, 185, 102, 0.3); color: #ffe2b3; border-radius: 2px; padding: 0 1px; }
+
+/* ---------- stimulus regression dialog ---------- */
+
+.dialog.regression-dialog { width: min(860px, calc(100vw - 48px)); }
+.regression-list { max-height: 380px; min-height: 90px; overflow: auto; border: 1px solid var(--border-soft); border-radius: 5px; background: #0f1620; }
+.regression-item { padding: 8px 10px; border-bottom: 1px solid rgba(126, 150, 180, 0.09); }
+.regression-item:last-child { border-bottom: none; }
+.regression-item.failed { background: rgba(255, 92, 108, 0.055); }
+.regression-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.regression-file { font-family: var(--font-mono); font-size: 11.5px; color: #d8e6f7; word-break: break-all; }
+.regression-top { color: var(--muted-2); font-size: 10.5px; }
+.regression-badge { display: inline-block; padding: 0 5px; line-height: 16px; border-radius: 3px; border: 1px solid var(--border); font-size: 10.5px; }
+.regression-badge.ok { color: #9adfcf; border-color: #2f6f62; }
+.regression-badge.fail { color: #ffb3bd; border-color: #7a4b54; }
+.regression-summary-text { margin-top: 4px; color: #cfdaea; font-size: 11.5px; line-height: 1.5; word-break: break-word; }
+.regression-log { margin: 6px 0 0; padding: 6px 8px; border-radius: 4px; background: #0a1119; color: #c7d4e4; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow: auto; }

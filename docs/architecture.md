@@ -125,6 +125,8 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
     期望/实际/掩码/差异 —— 已完成；
   - 自动生成标准 Verilog-2005 testbench（时钟发生器、时间线事件、$dumpfile/$dumpvars、$finish）——已完成；
   - 通过 SimSession `extraSources`/`topOverride` 在 IDE 内运行生成 TB，复用波形/信号树/调试——已完成；
+  - 批量激励回归（已完成）：`src/app/regression.ts` 顺序读取 `stimulus/*.ivstim`，执行端口提取、TB 生成/仿真与
+    `@@STIMEXP` 结果检查，汇总通过/失败、日志并支持复制报告——已完成；
   - 未包含：图形化拖拽时间线、随机/握手序列/断言检查、参数覆盖、接入 QIS、暂停时实时改激励（见 M3 报告）。
 - **M2/M3 后续打磨**：QIS 波形视图、QIS 读取同一 Stimulus 模型、可配置快速仿真单元延迟/配色、
   波形与源码到原理图的反向交叉探测、综合参数覆盖、大网表按需加载与性能验证、激励图形化时间线与回归测试。
