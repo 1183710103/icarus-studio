@@ -16,6 +16,8 @@ import {
 } from '../src/app/project';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
 import { evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
+import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
+import { buildProjectIndex } from '../src/app/verilog-index';
 
 let passed = 0;
 const failures: string[] = [];
@@ -297,6 +299,48 @@ async function main(): Promise<void> {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  await test('module hierarchy separates testbenches, auto-detects top and expands instances', () => {
+    const index = buildProjectIndex([
+      { path: 'rtl/leaf.v', text: `module leaf(input wire a, output wire y);\n  assign y = a;\nendmodule\n` },
+      { path: 'rtl/mid.v', text: `module mid(input wire a, output wire y);\n  leaf u_leaf(.a(a), .y(y));\nendmodule\n` },
+      { path: 'rtl/top.v', text: `module top(input wire clk, output wire y);\n  mid u_mid(.a(clk), .y(y));\n  ext_cell u_ext(.clk(clk));\nendmodule\n` },
+      { path: 'tb/tb_top.v', text: `module tb_top;\n  reg clk;\n  top dut(.clk(clk));\nendmodule\n` },
+      { path: 'tb/auto_check.v', text: `module auto_check;\n  top dut(.clk(1'b0));\nendmodule\n` },
+    ]);
+    assert.equal(isTbModuleName('tb_uart'), true);
+    assert.equal(isTbModuleName('uart_testbench'), true);
+    assert.equal(isTbModuleName('top'), false);
+
+    const hierarchy = buildModuleHierarchy(index.modules.values(), ['', 'top']);
+    assert.equal(hierarchy.topName, 'top');
+    assert.equal(hierarchy.tbCount, 2);
+    assert.deepEqual(hierarchy.designRoots.map(node => node.moduleName), ['top']);
+    const top = hierarchy.designRoots[0];
+    assert.deepEqual(top.children.map(node => [node.instanceName, node.moduleName, node.known]), [
+      ['u_mid', 'mid', true],
+      ['u_ext', 'ext_cell', false],
+    ]);
+    assert.equal(top.children[0].children[0].moduleName, 'leaf');
+    assert.equal(top.children[0].children[0].instanceName, 'u_leaf');
+    assert.deepEqual(hierarchy.tbRoots.map(node => node.moduleName).sort(), ['auto_check', 'tb_top']);
+    const tbTop = hierarchy.tbRoots.find(node => node.moduleName === 'tb_top')!;
+    assert.equal(tbTop.children[0].moduleName, 'top');
+    assert.equal(tbTop.children[0].instanceName, 'dut');
+
+    // A configured top that is not a root (or is a TB) is ignored.
+    assert.equal(buildModuleHierarchy(index.modules.values(), ['mid']).topName, 'top');
+    assert.equal(buildModuleHierarchy(index.modules.values(), ['tb_top']).topName, 'top');
+
+    // With multiple design roots, the configured root wins; otherwise first root.
+    const multi = buildProjectIndex([
+      { path: 'a.v', text: `module alpha(input a, output y); assign y = a; endmodule\n` },
+      { path: 'b.v', text: `module beta(input a, output y); assign y = a; endmodule\n` },
+    ]);
+    assert.equal(buildModuleHierarchy(multi.modules.values(), []).topName, 'alpha');
+    assert.equal(buildModuleHierarchy(multi.modules.values(), ['beta']).topName, 'beta');
+    assert.deepEqual(buildModuleHierarchy(multi.modules.values(), ['beta']).designRoots.map(node => node.moduleName), ['alpha', 'beta']);
   });
 
   await test('project rename/delete files update disk, config file order and guard paths', async () => {

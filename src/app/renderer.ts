@@ -10,6 +10,7 @@ import type {
 } from './protocol';
 import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
+import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
 import { formatValue } from './vcd';
 import { NetlistController } from './netlist';
 import {
@@ -22,7 +23,7 @@ import {
 } from './stimulus';
 import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
-  modulePortsInOrder, occurrencesForTarget, type ProjectIndex, type SymbolInfo, type SymbolKind,
+  modulePortsInOrder, occurrencesForTarget, type ModuleInfo, type ProjectIndex, type SymbolInfo, type SymbolKind,
 } from './verilog-index';
 
 Object.assign(globalThis, { MonacoEnvironment: { getWorker: () => new Worker('./editor-worker.js') } });
@@ -282,6 +283,8 @@ interface BreakpointMeta {
 let breakpoints = new Map<string, Map<number, BreakpointMeta>>();
 let editingBreakpoint: { file: string; line: number } | null = null;
 const collapsedDirs = new Set<string>();
+const collapsedModules = new Set<string>();
+let sidebarMode: 'files' | 'modules' = 'files';
 
 let simState: SimState = 'idle';
 let simTreeRoots: ScopeNode[] = [];
@@ -432,6 +435,99 @@ function showTreeMenu(clientX: number, clientY: number, items: { label: string; 
   setTimeout(() => {
     if (treeMenu === menu) document.addEventListener('pointerdown', close, true);
   }, 0);
+}
+
+function renderModuleTree(): void {
+  const container = $('module-tree');
+  container.replaceChildren();
+  if (!project) {
+    container.append(el('div', 'mod-hint', '尚未打开项目。打开项目后将自动识别模块层级与 testbench。'));
+    return;
+  }
+  const modules = verilogIndex.modules;
+  if (!modules.size) {
+    container.append(el('div', 'mod-hint', project.modules.length ? '正在解析模块层级…' : '项目中尚未发现 module。'));
+    return;
+  }
+  const hierarchy = buildModuleHierarchy(modules.values(), [project.config.top, project.config.synthesis.top]);
+  const { topName, designRoots: rootModules, tbRoots, tbCount } = hierarchy;
+
+  const renderNodes = (nodes: ModuleTreeNode[], parent: HTMLElement, depth: number, kind: 'design' | 'tb'): void => {
+    for (const node of nodes) {
+      const hasChildren = node.children.length > 0;
+      const collapsed = collapsedModules.has(node.key);
+      const row = el('div', 'mod-row' + (!node.known ? ' external' : '') + (node.cycle ? ' cycle' : ''));
+      row.style.paddingLeft = `${6 + depth * 12}px`;
+      const caret = el('span', 'mod-caret', hasChildren ? (collapsed ? '▸' : '▾') : ' ');
+      if (hasChildren) {
+        caret.title = collapsed ? '展开' : '折叠';
+        caret.onclick = (event) => {
+          event.stopPropagation();
+          if (collapsed) collapsedModules.delete(node.key);
+          else collapsedModules.add(node.key);
+          renderModuleTree();
+        };
+      }
+      row.append(caret);
+      if (node.instanceName) row.append(el('span', 'mod-inst', `${node.instanceName}:`));
+      const suffix = !node.known ? '（未找到）' : node.cycle ? ' ↺' : '';
+      row.append(el('span', 'mod-name', node.moduleName + suffix));
+      if (kind === 'design' && depth === 0 && node.moduleName === topName) {
+        row.append(el('span', 'mod-badge top', '顶层'));
+      }
+      if (kind === 'tb' && depth === 0) row.append(el('span', 'mod-badge tb', 'TB'));
+      row.title = node.known
+        ? `${node.moduleName}${node.instanceName ? ` · 实例 ${node.instanceName}` : ''}\n${node.file ?? ''}:${node.line ?? ''}`
+        : `${node.moduleName}（项目索引中未找到定义）`;
+      row.onclick = () => {
+        if (!node.known || !node.file) return;
+        if (viewMode === 'netlist') setView('code');
+        void openFile(node.file, { line: node.line && node.line > 0 ? node.line : 1 });
+      };
+      parent.append(row);
+      if (hasChildren && !collapsed) renderNodes(node.children, parent, depth + 1, kind);
+    }
+  };
+
+  const designTitle = el('div', 'mod-section-title');
+  designTitle.append(el('span', '', '设计模块'));
+  designTitle.append(el('span', 'mod-top-hint', topName ? `顶层：${topName}` : '未识别到顶层'));
+  container.append(designTitle);
+  if (rootModules.length) {
+    renderNodes(rootModules, container, 0, 'design');
+  } else {
+    container.append(el('div', 'mod-hint', '未识别到设计模块。'));
+  }
+  container.append(el('div', 'mod-divider'));
+  const tbTitle = el('div', 'mod-section-title');
+  tbTitle.append(el('span', '', '测试平台 (TB)'));
+  tbTitle.append(el('span', 'mod-top-hint', tbCount ? `${tbCount} 个` : ''));
+  container.append(tbTitle);
+  if (tbRoots.length) {
+    renderNodes(tbRoots, container, 0, 'tb');
+  } else {
+    container.append(el('div', 'mod-hint', '未识别到 testbench 模块（通常命名为 tb、tb_* 或 *_tb）。'));
+  }
+}
+
+function setSidebarMode(mode: 'files' | 'modules'): void {
+  sidebarMode = mode;
+  try { localStorage.setItem('ivstudio.sidebarMode', mode); } catch { /* ignore */ }
+  $button('btn-tree-files').classList.toggle('active', mode === 'files');
+  $button('btn-tree-modules').classList.toggle('active', mode === 'modules');
+  $('file-tree').hidden = mode !== 'files';
+  $('module-tree').hidden = mode !== 'modules';
+  $button('btn-new-file').hidden = mode !== 'files';
+  if (mode === 'modules') renderModuleTree();
+  else renderFileTree();
+}
+
+function bindSidebarTree(): void {
+  $button('btn-tree-files').onclick = () => setSidebarMode('files');
+  $button('btn-tree-modules').onclick = () => setSidebarMode('modules');
+  let saved: string | null = null;
+  try { saved = localStorage.getItem('ivstudio.sidebarMode'); } catch { /* ignore */ }
+  setSidebarMode(saved === 'modules' ? 'modules' : 'files');
 }
 
 function renderFileTree(): void {
@@ -1004,6 +1100,7 @@ function applyProject(next: ProjectData): void {
   renderProblems();
   renderTabs();
   renderProject();
+  if (sidebarMode === 'modules') renderModuleTree();
   $('project-name').textContent = next.name;
   // Open the first Verilog source file for convenience.
   const first = next.verilogFiles.find(f => f.toLowerCase().endsWith('.v'));
@@ -1058,6 +1155,7 @@ async function changeTop(value: string): Promise<void> {
     project = updated;
     projectModules = [...updated.modules];
     renderProject();
+    if (sidebarMode === 'modules') renderModuleTree();
     showToast(value ? `顶层模块已设为 ${value}` : '已清除顶层模块', 'success');
   } catch (error) {
     showToast(`保存设置失败：${errorText(error)}`, 'error');
@@ -1152,6 +1250,7 @@ async function createNewFile(event: Event): Promise<void> {
     projectModules = [...next.modules];
     collapsedDirs.clear();
     renderProject();
+    void refreshProjectIndex();
     $dialog('newfile-dialog').close();
     await openFile(rel);
     showToast(`已创建 ${rel}`, 'success');
@@ -3236,12 +3335,21 @@ function scheduleIndexRebuild(): void {
 
 function rebuildIndexNow(): void {
   for (const doc of docs.values()) indexTexts.set(doc.relPath, doc.model.getValue());
-  if (!indexTexts.size) { verilogIndex = buildProjectIndex([]); return; }
+  if (!indexTexts.size) {
+    verilogIndex = buildProjectIndex([]);
+    if (sidebarMode === 'modules') renderModuleTree();
+    return;
+  }
   verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })), { defines: project?.config.defines ?? [] });
+  if (sidebarMode === 'modules') renderModuleTree();
 }
 
 async function refreshProjectIndex(): Promise<void> {
-  if (!project) { verilogIndex = buildProjectIndex([]); return; }
+  if (!project) {
+    verilogIndex = buildProjectIndex([]);
+    if (sidebarMode === 'modules') renderModuleTree();
+    return;
+  }
   const projectRef = project;
   const seq = ++indexBuildSeq;
   const entries = await Promise.all(projectRef.verilogFiles.map(async rel => {
@@ -3260,6 +3368,7 @@ async function refreshProjectIndex(): Promise<void> {
   for (const doc of docs.values()) map.set(doc.relPath, doc.model.getValue());
   indexTexts = map;
   verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })), { defines: project.config.defines });
+  if (sidebarMode === 'modules') renderModuleTree();
 }
 
 async function ensureDocLoaded(relPath: string): Promise<boolean> {
@@ -3512,6 +3621,7 @@ async function init(): Promise<void> {
   resetStimulusState();
   bindToolbar();
   bindDialogs();
+  bindSidebarTree();
   bindKeyboard();
   bindResizers();
   updateSimStatus();
