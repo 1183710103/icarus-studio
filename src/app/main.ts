@@ -20,7 +20,7 @@ import { checkProject } from './iverilog';
 import { runSynthesis } from './synthesis-run';
 import { runSlangLint } from './lint';
 import { extractTopPorts } from './ports';
-import { resolveToolchain } from './toolchain';
+import { applyToolchainEnv, resolveToolchain } from './toolchain';
 import { SimSession } from './sim-session';
 
 const CHANNEL = 'sim:event';
@@ -70,7 +70,9 @@ function appRoot(): string {
 }
 
 function toolchain() {
-  return resolveToolchain(appRoot(), process.resourcesPath);
+  const info = resolveToolchain(appRoot(), process.resourcesPath);
+  applyToolchainEnv(info);
+  return info;
 }
 
 async function disposeSession(): Promise<void> {

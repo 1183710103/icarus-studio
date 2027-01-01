@@ -80,6 +80,41 @@ export function resolveToolchain(appRoot: string, resourcesPath?: string): Toolc
   };
 }
 
+/**
+ * Prepare the environment for bundled tool processes. Linux builds are shell
+ * wrappers that set this up themselves; on Windows the executables are native
+ * binaries, so we add their directories to PATH and point Tcl at the bundled
+ * runtime data (needed when Yosys initialises its Tcl interpreter).
+ */
+export function applyToolchainEnv(info: ToolchainInfo): void {
+  if (info.source !== 'bundled') return;
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH';
+  const entries = (process.env[pathKey] ?? '').split(path.delimiter).filter(Boolean);
+  const addFront = (dir: string) => {
+    if (!dir || entries.includes(dir)) return;
+    entries.unshift(dir);
+  };
+  if (info.iverilog) addFront(path.dirname(info.iverilog));
+  if (info.yosys) {
+    const toolRoot = path.dirname(path.dirname(info.yosys));
+    addFront(path.dirname(info.yosys));
+    if (process.platform === 'win32') {
+      const lib = path.join(toolRoot, 'lib');
+      addFront(lib);
+      try {
+        for (const entry of fs.readdirSync(lib)) {
+          if (/^tcl\d/i.test(entry) && !process.env.TCL_LIBRARY) {
+            process.env.TCL_LIBRARY = path.join(lib, entry);
+          } else if (/^tk\d/i.test(entry) && !process.env.TK_LIBRARY) {
+            process.env.TK_LIBRARY = path.join(lib, entry);
+          }
+        }
+      } catch { /* optional runtime data */ }
+    }
+  }
+  process.env[pathKey] = entries.join(path.delimiter);
+}
+
 function findSlang(appRoot: string, resourcesPath?: string): string {
   const exe = process.platform === 'win32' ? 'slang.exe' : 'slang';
   const candidates: string[] = [];

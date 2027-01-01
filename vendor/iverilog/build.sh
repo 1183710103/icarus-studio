@@ -45,4 +45,8 @@ make -j"$jobs"
 make install
 
 echo "installed patched Icarus Verilog to ${out}"
-"${out}/bin/vvp" -V 2>&1 | head -n 2
+if [ -x "${out}/bin/vvp.exe" ]; then
+  "${out}/bin/vvp.exe" -V 2>&1 | head -n 2
+else
+  "${out}/bin/vvp" -V 2>&1 | head -n 2
+fi

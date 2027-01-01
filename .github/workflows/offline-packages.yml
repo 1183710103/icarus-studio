@@ -72,6 +72,48 @@ jobs:
             --electron-zip "runtime/electron-v${ELECTRON_VERSION}-linux-x64.zip"
           ls -lh release
 
+      - name: Smoke test packaged toolchain
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          ROOT="$(pwd)"
+          TC="release/Icarus-Studio-${VERSION}-linux-x64/resources/toolchain"
+          TC_ABS="$ROOT/$TC"
+          test -x "release/Icarus-Studio-${VERSION}-linux-x64/icarus-studio"
+          test -f "release/Icarus-Studio-${VERSION}-linux-x64/resources/app/dist/main.cjs"
+          env -i PATH=/usr/bin:/bin "$TC/iverilog/bin/iverilog" -V
+          env -i PATH=/usr/bin:/bin "$TC/iverilog/bin/vvp" -h 2>&1 | grep -F -- "-d port"
+          env -i PATH=/usr/bin:/bin "$TC/bin/yosys" -V
+          env -i PATH=/usr/bin:/bin "$TC/bin/slang" --version
+          TMP="$(mktemp -d)"
+          cat > "$TMP/tb.v" <<'VERILOG'
+          `timescale 1ns/1ps
+          module tb;
+            reg clk = 0;
+            integer n = 0;
+            always #5 clk = ~clk;
+            initial begin
+              #20;
+              $display("SMOKE_OK %0d", n);
+              $finish;
+            end
+            always @(posedge clk) n <= n + 1;
+          endmodule
+          VERILOG
+          cat > "$TMP/design.v" <<'VERILOG'
+          module top(input wire clk, input wire rst_n, output reg [3:0] q);
+            always @(posedge clk or negedge rst_n)
+              if (!rst_n) q <= 4'd0; else q <= q + 4'd1;
+          endmodule
+          VERILOG
+          (cd "$TMP" && "$TC_ABS/iverilog/bin/iverilog" -B "$TC_ABS/iverilog/lib/ivl" -o smoke.vvp tb.v)
+          OUTPUT="$(cd "$TMP" && "$TC_ABS/iverilog/bin/vvp" smoke.vvp)"
+          echo "$OUTPUT"
+          echo "$OUTPUT" | grep -F "SMOKE_OK 2"
+          (cd "$TMP" && env -i PATH=/usr/bin:/bin HOME=/tmp "$TC_ABS/bin/yosys" -q -p "read_verilog design.v; synth -top top; write_json out.json")
+          test -s "$TMP/out.json"
+          rm -rf "$TMP"
+
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -108,22 +150,33 @@ jobs:
             bison
             gperf
             diffutils
+            patch
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-bzip2
 
       - name: Build patched Icarus Verilog (MinGW64)
         shell: msys2 {0}
         run: |
           cd "$GITHUB_WORKSPACE"
           bash vendor/iverilog/build.sh
-          # Bundle the MinGW runtime DLLs required by the freshly built EXEs.
-          for exe in vendor/iverilog/out/bin/*.exe vendor/iverilog/out/lib/ivl/*.exe; do
-            [ -f "$exe" ] || continue
-            ldd "$exe" 2>/dev/null | awk '/=> \/mingw64\/bin\// {print $3}'
+          # Bundle the MinGW runtime DLLs required by the freshly built EXEs and
+          # by the VPI modules under lib/ivl (including zlib/bzip2 if enabled).
+          for target in vendor/iverilog/out/bin/*.exe \
+                        vendor/iverilog/out/lib/ivl/*.exe \
+                        vendor/iverilog/out/lib/ivl/*.vpi \
+                        vendor/iverilog/out/lib/ivl/*.vpl \
+                        vendor/iverilog/out/lib/ivl/*.dll; do
+            [ -f "$target" ] || continue
+            ldd "$target" 2>/dev/null | awk '/=> \/mingw64\/bin\// {print $3}'
           done | sort -u | while read -r dll; do
             [ -n "$dll" ] && [ -f "$dll" ] || continue
             cp -n "$dll" vendor/iverilog/out/bin/ || true
             cp -n "$dll" vendor/iverilog/out/lib/ivl/ || true
           done
+          echo "Icarus binaries:"
           ls vendor/iverilog/out/bin | head -20
+          echo "VPI modules:"
+          ls vendor/iverilog/out/lib/ivl | head -20
 
       - name: Install npm dependencies
         run: npm ci
@@ -154,6 +207,50 @@ jobs:
             --toolchain tools/oss-cad-suite \
             --electron-zip "runtime/electron-v${ELECTRON_VERSION}-win32-x64.zip"
           ls -lh release
+
+      - name: Smoke test packaged toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          ROOT="$(pwd)"
+          TC="release/Icarus-Studio-${VERSION}-win32-x64/resources/toolchain"
+          TC_ABS="$ROOT/$TC"
+          test -f "release/Icarus-Studio-${VERSION}-win32-x64/Icarus Studio.exe"
+          test -f "release/Icarus-Studio-${VERSION}-win32-x64/resources/app/dist/main.cjs"
+          "$TC/iverilog/bin/iverilog.exe" -V
+          "$TC/iverilog/bin/vvp.exe" -h 2>&1 | grep -F -- "-d port"
+          "$TC/bin/yosys.exe" -V
+          "$TC/bin/slang.exe" --version
+          TMP="$(mktemp -d)"
+          cat > "$TMP/tb.v" <<'VERILOG'
+          `timescale 1ns/1ps
+          module tb;
+            reg clk = 0;
+            integer n = 0;
+            always #5 clk = ~clk;
+            initial begin
+              #20;
+              $display("SMOKE_OK %0d", n);
+              $finish;
+            end
+            always @(posedge clk) n <= n + 1;
+          endmodule
+          VERILOG
+          cat > "$TMP/design.v" <<'VERILOG'
+          module top(input wire clk, input wire rst_n, output reg [3:0] q);
+            always @(posedge clk or negedge rst_n)
+              if (!rst_n) q <= 4'd0; else q <= q + 4'd1;
+          endmodule
+          VERILOG
+          LIBWIN="$(cd "$TC/iverilog/lib/ivl" && pwd -W)"
+          (cd "$TMP" && "$TC_ABS/iverilog/bin/iverilog.exe" -B "$LIBWIN" -o smoke.vvp tb.v)
+          OUTPUT="$(cd "$TMP" && "$TC_ABS/iverilog/bin/vvp.exe" smoke.vvp)"
+          echo "$OUTPUT"
+          echo "$OUTPUT" | grep -F "SMOKE_OK 2"
+          (cd "$TMP" && "$TC_ABS/bin/yosys.exe" -q -p "read_verilog design.v; synth -top top; write_json out.json")
+          test -s "$TMP/out.json"
+          rm -rf "$TMP"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
