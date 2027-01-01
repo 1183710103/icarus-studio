@@ -283,6 +283,7 @@ export interface SignalResult {
 /** API exposed on window.ivstudio by the preload script. */
 export interface IpcApi {
   appInfo(): Promise<AppInfo>;
+  recentProjects(): Promise<string[]>;
   openProjectDialog(): Promise<ProjectData | null>;
   openProject(path: string): Promise<ProjectData>;
   lastProject(): Promise<ProjectData | null>;

@@ -17,6 +17,7 @@
     <div class="project-name" id="project-name">未打开项目</div>
     <div class="toolbar-group">
       <button id="btn-open" class="btn" title="打开项目目录">打开项目</button>
+      <button id="btn-open-recent" class="icon-btn" title="最近打开的项目" disabled>▾</button>
       <button id="btn-settings" class="btn" title="项目设置" disabled>项目设置</button>
       <button id="btn-save" class="btn" title="保存当前文件 (Ctrl+S)" disabled>保存</button>
       <button id="btn-check" class="btn" title="使用 Icarus Verilog 编译检查" disabled>编译检查</button>
@@ -80,6 +81,7 @@
             <div class="welcome-actions">
               <button id="welcome-open" class="btn primary large">打开项目目录</button>
             </div>
+            <div id="welcome-recent" class="welcome-recent" hidden></div>
             <ul class="welcome-hints">
               <li>项目配置保存在目录下的 <code>ivstudio.json</code></li>
               <li>使用随附的补丁版 Icarus Verilog 编译、仿真与调试</li>

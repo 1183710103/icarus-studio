@@ -1437,3 +1437,26 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .param-name { font-family: var(--font-mono); font-size: 11.5px; color: #cfe0f5; overflow: hidden; text-overflow: ellipsis; }
 .param-default { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; }
 .param-input { height: 26px; font-size: 11.5px; min-width: 0; }
+
+/* ---------- recent projects ---------- */
+
+.welcome-recent { margin: 0 0 18px; text-align: left; max-width: 520px; width: 100%; }
+.welcome-recent-title { color: var(--muted); font-size: 11px; letter-spacing: 0.4px; margin-bottom: 6px; }
+.welcome-recent-item {
+  display: block;
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: #101823;
+  color: #cfe0f5;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.welcome-recent-item:hover { border-color: #3a506a; background: #162231; color: #f0f7ff; }

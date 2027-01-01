@@ -7,6 +7,7 @@ import type { IpcApi, SimEvent } from './protocol';
 
 const api: IpcApi = {
   appInfo: () => ipcRenderer.invoke('app:info'),
+  recentProjects: () => ipcRenderer.invoke('app:recentProjects'),
   openProjectDialog: () => ipcRenderer.invoke('project:openDialog'),
   openProject: (root) => ipcRenderer.invoke('project:open', root),
   lastProject: () => ipcRenderer.invoke('project:last'),

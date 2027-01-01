@@ -289,6 +289,7 @@ let waveView!: WaveformView;
 let referenceVcd: { data: VcdData; name: string } | null = null;
 let referenceComparison: ReferenceComparison | null = null;
 let searchMatches: SearchMatch[] = [];
+let recentProjects: string[] = [];
 
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
@@ -1427,6 +1428,7 @@ function applyProject(next: ProjectData): void {
     if (first) await openFile(first);
     if (project && project.root === root) await restoreAutosave(root);
   })();
+  void refreshRecentProjects();
 }
 
 async function openProjectFlow(): Promise<void> {
@@ -2569,8 +2571,59 @@ function bindDialogs(): void {
   $('rename-form').addEventListener('submit', event => { void submitRenameDialog(event); });
 }
 
+function renderRecentProjects(): void {
+  const box = $('welcome-recent');
+  box.replaceChildren();
+  if (!recentProjects.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.append(el('div', 'welcome-recent-title', '最近项目'));
+  for (const root of recentProjects.slice(0, 8)) {
+    const item = el('button', 'welcome-recent-item', root) as HTMLButtonElement;
+    item.type = 'button';
+    item.title = `打开 ${root}`;
+    item.onclick = () => { void openRecentProject(root); };
+    box.append(item);
+  }
+}
+
+async function refreshRecentProjects(): Promise<void> {
+  try {
+    recentProjects = await api.recentProjects();
+  } catch {
+    recentProjects = [];
+  }
+  $button('btn-open-recent').disabled = recentProjects.length === 0;
+  renderRecentProjects();
+}
+
+async function openRecentProject(root: string): Promise<void> {
+  try {
+    const next = await api.openProject(root);
+    applyProject(next);
+  } catch (error) {
+    showToast(`打开最近项目失败：${errorText(error)}`, 'error');
+    void refreshRecentProjects();
+  }
+}
+
+function openRecentMenu(): void {
+  if (!recentProjects.length) {
+    showToast('暂无最近项目', 'info');
+    return;
+  }
+  const rect = $button('btn-open-recent').getBoundingClientRect();
+  showTreeMenu(rect.left, rect.bottom + 2, recentProjects.map(root => ({
+    label: root,
+    action: () => { void openRecentProject(root); },
+  })));
+}
+
 function bindToolbar(): void {
   $button('btn-open').onclick = () => { void openProjectFlow(); };
+  $button('btn-open-recent').onclick = openRecentMenu;
   $button('welcome-open').onclick = () => { void openProjectFlow(); };
   $button('btn-settings').onclick = openSettingsDialog;
   $button('btn-save').onclick = () => { void saveActive(); };
@@ -4289,6 +4342,7 @@ async function init(): Promise<void> {
   } catch {
     // Ignore missing/unreadable last project.
   }
+  await refreshRecentProjects();
 }
 
 void init();

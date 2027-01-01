@@ -38,6 +38,7 @@ let session: SimSession | undefined;
 
 interface AppSettings {
   lastProject?: string;
+  recentProjects?: string[];
 }
 
 function settingsFile(): string {
@@ -94,6 +95,7 @@ async function openProjectPath(target: string): Promise<ProjectData> {
   currentProject = project;
   const settings = readSettings();
   settings.lastProject = project.root;
+  settings.recentProjects = [project.root, ...(settings.recentProjects ?? []).filter(item => item !== project.root)].slice(0, 10);
   writeSettings(settings);
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setTitle(`Icarus Studio — ${project.name}`);
@@ -122,6 +124,8 @@ function registerIpc(): void {
     const tc = toolchain();
     return { version: app.getVersion(), platform: process.platform, toolchain: tc };
   });
+
+  handle('app:recentProjects', (): string[] => readSettings().recentProjects ?? []);
 
   handle('project:openDialog', async (): Promise<ProjectData | null> => {
     const result = await dialog.showOpenDialog(mainWindow ?? undefined as any, {
