@@ -272,6 +272,84 @@ function literal(width: number, value: string): string {
   return `${width}'b${value}`;
 }
 
+/** Convert an MSB-first binary string to uppercase hex (padded to a nibble). */
+export function bitsToHex(bits: string): string {
+  const width = bits.length;
+  const padded = width % 4 === 0 ? bits : '0'.repeat(4 - (width % 4)) + bits;
+  let out = '';
+  for (let i = 0; i < padded.length; i += 4) {
+    const chunk = padded.slice(i, i + 4).toLowerCase();
+    if (/^[01]+$/.test(chunk)) {
+      out += Number.parseInt(chunk, 2).toString(16).toUpperCase();
+    } else if (/^x+$/.test(chunk)) {
+      out += 'X';
+    } else if (/^z+$/.test(chunk)) {
+      out += 'Z';
+    } else {
+      out += '?';
+    }
+  }
+  return out;
+}
+
+/** Format a binary value as grouped hex bytes for display. */
+export function formatBitsDisplay(bits: string): string {
+  const hex = bitsToHex(bits);
+  if (bits.length === 0) return '';
+  const width = bits.length;
+  if (width >= 8 && width % 8 === 0) return hex.replace(/(.{2})(?=.)/g, '$1 ');
+  return hex;
+}
+
+export interface OutputCompareResult {
+  ok: boolean;
+  expected: string;
+  actual: string;
+  diff: string;
+  error?: string;
+}
+
+function normalizeActualBits(actual: string, width: number): string | null {
+  let bits = actual.trim().toLowerCase();
+  if (!bits) return null;
+  if (bits.length < width) bits = '0'.repeat(width - bits.length) + bits;
+  else if (bits.length > width) {
+    const extra = bits.slice(0, bits.length - width);
+    if (!/^0+$/.test(extra)) return null;
+    bits = bits.slice(bits.length - width);
+  }
+  return /^[01xz]+$/.test(bits) ? bits : null;
+}
+
+/** Compare an expected output bit string against an actual output bit string. */
+export function compareOutputBits(expected: string, actualRaw: string): OutputCompareResult {
+  const width = expected.length;
+  const actual = normalizeActualBits(actualRaw, width);
+  if (actual === null) {
+    return {
+      ok: false,
+      expected,
+      actual: actualRaw,
+      diff: '1'.repeat(width),
+      error: `实际值位宽或字符无效（期望 ${width} 位）`,
+    };
+  }
+  let diff = '';
+  let mismatch = false;
+  for (let i = 0; i < width; i += 1) {
+    const exp = expected[i]?.toLowerCase() ?? '0';
+    const act = actual[i];
+    const compare = exp !== 'x' && exp !== 'z';
+    if (compare && act !== exp) {
+      diff += '1';
+      mismatch = true;
+    } else {
+      diff += '0';
+    }
+  }
+  return { ok: !mismatch, expected, actual, diff };
+}
+
 /** Validate and generate a standalone Verilog-2005 testbench for the stimulus. */
 export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options: TbGenOptions = {}): GeneratedTestbench {
   const errors = validateStimulus(stimulus, ports);

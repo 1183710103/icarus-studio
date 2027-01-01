@@ -11,7 +11,6 @@ import { pathToFileURL } from 'node:url';
 import type {
   AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
   LintResult, SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk,
-  VectorRunRequest, VectorRunResult,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -23,7 +22,6 @@ import { runSlangLint } from './lint';
 import { extractTopPorts } from './ports';
 import { applyToolchainEnv, resolveToolchain } from './toolchain';
 import { SimSession } from './sim-session';
-import { runVectorTest } from './vectors-run';
 
 const CHANNEL = 'sim:event';
 
@@ -275,30 +273,6 @@ function registerIpc(): void {
       await writeFile(result.filePath, '');
     }
     return result.filePath;
-  });
-
-  handle('dialog:openFile', async (event, req?: { title?: string; defaultPath?: string; filters?: { name: string; extensions: string[] }[] }): Promise<string | null> => {
-    const options: Electron.OpenDialogOptions = {
-      title: req?.title || '选择文件',
-      defaultPath: req?.defaultPath,
-      filters: Array.isArray(req?.filters) ? req.filters : undefined,
-      properties: ['openFile'],
-    };
-    const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
-    return result.canceled || !result.filePaths.length ? null : result.filePaths[0];
-  });
-
-  handle('vectors:run', async (event, req: VectorRunRequest): Promise<VectorRunResult> => {
-    const project = ensureProject();
-    const tc = toolchain();
-    try {
-      return await runVectorTest(project, tc, {
-        ...req,
-        buffers: req?.buffers ?? [],
-      });
-    } catch (error) {
-      return { ok: false, error: `向量比对失败：${(error as Error).message}` };
-    }
   });
 
   handle('stimulus:ports', async (event, req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]> => {

@@ -230,67 +230,6 @@ export interface SaveFileRequest {
   text?: string;
 }
 
-export interface OpenFileRequest {
-  title?: string;
-  defaultPath?: string;
-  filters?: { name: string; extensions: string[] }[];
-}
-
-export interface VectorRunRequest {
-  /** Design module (not the testbench) to drive with vectors. */
-  top: string;
-  /** Project-relative or absolute path to CSV/TSV/JSON/NIST .rsp vector file. */
-  file: string;
-  radix?: 'hex' | 'bin';
-  /** Optional "port=field,port2=field2" mapping overrides. */
-  mapping?: string;
-  /** "auto" (default), "none", or an input port name. */
-  clockPort?: string;
-  resetPort?: string;
-  resetPolarity?: 'auto' | 'high' | 'low';
-  clockPeriod?: number;
-  resetCycles?: number;
-  latencyCycles?: number;
-  settleNs?: number;
-  buffers?: BufferInput[];
-}
-
-export interface VectorOutputResult {
-  port: string;
-  expected: string;
-  actual: string;
-  mask: string;
-  diff: string;
-  ok: boolean;
-  error?: string;
-}
-
-export interface VectorResultRow {
-  index: number;
-  name: string;
-  status: 'pass' | 'fail' | 'error';
-  inputs: Record<string, string>;
-  outputs: VectorOutputResult[];
-  error?: string;
-}
-
-export interface VectorRunResult {
-  ok: boolean;
-  error?: string;
-  log?: string;
-  diagnostics?: Diagnostic[];
-  top?: string;
-  file?: string;
-  total?: number;
-  passed?: number;
-  failed?: number;
-  checkedPorts?: string[];
-  unmappedOutputs?: string[];
-  warnings?: string[];
-  vectors?: VectorResultRow[];
-  durationMs?: number;
-}
-
 export interface SignalResult {
   ok: boolean;
   error?: string;
@@ -324,8 +263,6 @@ export interface IpcApi {
   runLint(buffers: BufferInput[]): Promise<LintResult>;
   extractPorts(req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
-  openFile(req?: OpenFileRequest): Promise<string | null>;
-  runVectors(req: VectorRunRequest): Promise<VectorRunResult>;
   onSimEvent(callback: (event: SimEvent) => void): () => void;
 }
 

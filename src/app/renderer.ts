@@ -7,7 +7,6 @@ import './style.css';
 import type {
   AppInfo, BreakpointInput, BufferInput, Diagnostic, FileNode, PortInfo, ProjectConfig,
   ProjectData, SimEvent, SimState, SimTree, StopInfo, SynthResult,
-  VectorOutputResult, VectorResultRow, VectorRunResult,
 } from './protocol';
 import { WaveformView } from './waveform';
 import { formatValue } from './vcd';
@@ -17,10 +16,9 @@ import {
   synthesisInputFiles,
 } from './synthesis';
 import {
-  coerceStimulus, defaultStimulus, formatNs, generateTestbench, parseExpectedBits, uniqueTbModuleName,
-  validateStimulus, type Stimulus,
+  coerceStimulus, compareOutputBits, defaultStimulus, formatBitsDisplay, formatNs, generateTestbench,
+  parseExpectedBits, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from './stimulus';
-import { bitsToHex, compareVectorOutput, formatBitsDisplay } from './vectors';
 import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
   modulePortsInOrder, occurrencesForTarget, type ProjectIndex, type SymbolInfo, type SymbolKind,
@@ -313,14 +311,6 @@ const stimCheckResults = new Map<string, StimCheckResult>();
 let stimCheckRunning = false;
 let stimCheckBuffer = '';
 
-let vecTop = '';
-let vecPorts: PortInfo[] = [];
-let vecPortsTop = '';
-let vecBusy = false;
-let vecResult: VectorRunResult | null = null;
-let vecSelectedIndex: number | null = null;
-let vecOnlyFailed = false;
-
 let verilogIndex: ProjectIndex = buildProjectIndex([]);
 let indexTexts = new Map<string, string>();
 let indexBuildSeq = 0;
@@ -350,12 +340,11 @@ function setActivePanel(panel: string): void {
   document.querySelectorAll<HTMLButtonElement>('.panel-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.panel === panel);
   });
-  for (const name of ['wave', 'stimulus', 'vectors', 'console', 'problems']) {
+  for (const name of ['wave', 'stimulus', 'console', 'problems']) {
     const elPanel = $(`panel-${name}`);
     elPanel.hidden = name !== panel;
   }
   if (panel === 'stimulus') onStimulusPanelShown();
-  if (panel === 'vectors') onVectorPanelShown();
 }
 
 function appendConsole(text: string, kind: 'stdout' | 'stderr' | 'sys' = 'stdout'): void {
@@ -825,7 +814,6 @@ function applyProject(next: ProjectData): void {
   verilogIndex = buildProjectIndex([]);
   void refreshProjectIndex();
   resetStimulusState();
-  resetVectorState();
   setView('code');
   for (const doc of docs.values()) doc.model.dispose();
   docs.clear();
@@ -842,7 +830,6 @@ function applyProject(next: ProjectData): void {
   renderTabs();
   renderProject();
   $('project-name').textContent = next.name;
-  if (activePanel === 'vectors') onVectorPanelShown();
   // Open the first Verilog source file for convenience.
   const first = next.verilogFiles.find(f => f.toLowerCase().endsWith('.v'));
   if (first) void openFile(first);
@@ -2643,7 +2630,7 @@ function handleStimCheckLine(line: string): void {
     let expectedBits = '';
     try { expectedBits = parseExpectedBits(raw, port.width); } catch { /* ignore */ }
     if (!expectedBits) return;
-    const cmp = compareVectorOutput(portName, expectedBits, actualBits);
+    const cmp = compareOutputBits(expectedBits, actualBits);
     stimCheckResults.set(portName, {
       ok: cmp.ok,
       expectedBits,
@@ -2654,7 +2641,7 @@ function handleStimCheckLine(line: string): void {
   } else {
     const expectedBits = match[3] ?? '';
     const actualBits = match[4] ?? '';
-    const cmp = compareVectorOutput(portName, expectedBits, actualBits);
+    const cmp = compareOutputBits(expectedBits, actualBits);
     stimCheckResults.set(portName, {
       ok: false,
       expectedBits,
@@ -2797,476 +2784,6 @@ function bindStimulusPanel(): void {
   $('export-tb-close').onclick = () => $dialog('export-tb-dialog').close();
   $('export-tb-cancel').onclick = () => $dialog('export-tb-dialog').close();
   $('export-tb-form').addEventListener('submit', event => { void submitStimulusExport(event); });
-}
-
-/* ------------------------------------------------------------------ */
-/* Standard vector comparator panel                                    */
-/* ------------------------------------------------------------------ */
-
-function vecSetStatus(text: string, kind: '' | 'ok' | 'error' = ''): void {
-  const status = $('vec-status');
-  status.textContent = text;
-  status.className = `vec-status${kind ? ' ' + kind : ''}`;
-}
-
-function syncVecTopOptions(): void {
-  const select = $select('vec-top');
-  const modules = project?.modules ?? [];
-  const previous = vecTop || select.value;
-  select.innerHTML = '';
-  if (!project || !modules.length) {
-    const opt = el('option', '', '（无模块）');
-    opt.value = '';
-    select.append(opt);
-    select.disabled = true;
-    vecTop = '';
-    return;
-  }
-  select.disabled = false;
-  for (const name of modules) {
-    const opt = el('option', '', name);
-    opt.value = name;
-    select.append(opt);
-  }
-  if (modules.includes(previous)) select.value = previous;
-  else select.value = pickSynthesisTop(modules, project.config.top) || modules[0];
-  vecTop = select.value;
-}
-
-function populateVecPortSelects(): void {
-  const inputs = vecPorts.filter(port => port.direction === 'input' && port.width === 1);
-  const rebuild = (select: HTMLSelectElement): void => {
-    const current = select.value || 'auto';
-    select.innerHTML = '';
-    const auto = el('option', '', '自动识别');
-    auto.value = 'auto';
-    select.append(auto);
-    const none = el('option', '', '无');
-    none.value = 'none';
-    select.append(none);
-    for (const port of inputs) {
-      const opt = el('option', '', port.name);
-      opt.value = port.name;
-      select.append(opt);
-    }
-    select.value = [...select.options].some(opt => opt.value === current) ? current : 'auto';
-  };
-  rebuild($select('vec-clock'));
-  rebuild($select('vec-reset'));
-}
-
-function resetVectorState(): void {
-  vecTop = '';
-  vecPorts = [];
-  vecPortsTop = '';
-  vecBusy = false;
-  vecResult = null;
-  vecSelectedIndex = null;
-  vecOnlyFailed = false;
-  $input('vec-file').value = '';
-  $input('vec-map').value = '';
-  $select('vec-radix').value = 'hex';
-  $input('vec-period').value = '10';
-  $input('vec-reset-cycles').value = '2';
-  $input('vec-latency').value = '1';
-  $select('vec-reset-pol').value = 'auto';
-  $input('vec-only-failed').checked = false;
-  const top = $select('vec-top');
-  top.innerHTML = '';
-  const empty = el('option', '', '（请先打开项目）');
-  empty.value = '';
-  top.append(empty);
-  populateVecPortSelects();
-  vecSetStatus('');
-  $('vec-summary').className = 'vec-summary';
-  $('vec-summary').textContent = '选择顶层模块和向量文件，配置端口后点击「运行比对」。支持 CSV/TSV、JSON 与 NIST .rsp 标准向量。';
-  renderVecList();
-  renderVecDetail();
-  updateVecControls();
-}
-
-function updateVecControls(): void {
-  const hasProject = !!project;
-  const hasModules = hasProject && !!project!.modules.length;
-  const busy = vecBusy;
-  $select('vec-top').disabled = !hasModules || busy;
-  $button('vec-ports').disabled = !hasModules || busy || !vecTop;
-  $input('vec-file').disabled = !hasProject || busy;
-  $button('vec-browse').disabled = !hasProject || busy;
-  $select('vec-radix').disabled = busy;
-  $input('vec-map').disabled = !hasProject || busy;
-  $select('vec-clock').disabled = !hasProject || busy || !vecPorts.length;
-  $select('vec-reset').disabled = !hasProject || busy || !vecPorts.length;
-  $select('vec-reset-pol').disabled = !hasProject || busy || !vecPorts.length;
-  $input('vec-period').disabled = busy;
-  $input('vec-reset-cycles').disabled = busy;
-  $input('vec-latency').disabled = busy;
-  $input('vec-only-failed').disabled = !vecResult?.ok || busy;
-  $button('vec-export').disabled = !vecResult?.ok || busy;
-  $button('vec-run').disabled = !hasProject || busy || !vecTop || !$input('vec-file').value.trim();
-}
-
-function onVectorPanelShown(): void {
-  if (!project || !project.modules.length || vecBusy) return;
-  if (!vecTop || !$select('vec-top').options.length) syncVecTopOptions();
-  if (!vecPorts.length && vecTop && vecPortsTop !== vecTop) void loadVectorPorts();
-}
-
-async function loadVectorPorts(): Promise<void> {
-  if (!project || vecBusy) return;
-  const top = $select('vec-top').value || vecTop;
-  if (!top) { showToast('请先选择顶层模块', 'error'); return; }
-  vecBusy = true;
-  vecTop = top;
-  updateVecControls();
-  vecSetStatus('正在读取端口…');
-  try {
-    const ports = await api.extractPorts({ buffers: collectBuffers(), top });
-    if (!project || $select('vec-top').value !== top) return;
-    vecPorts = ports;
-    vecPortsTop = top;
-    populateVecPortSelects();
-    vecSetStatus(`已读取 ${ports.length} 个端口`, 'ok');
-  } catch (error) {
-    const message = errorText(error);
-    vecPorts = [];
-    vecPortsTop = '';
-    populateVecPortSelects();
-    vecSetStatus('读取端口失败', 'error');
-    appendConsole(`[向量] 读取端口失败：\n${message}\n`, 'stderr');
-  } finally {
-    vecBusy = false;
-    updateVecControls();
-  }
-}
-
-function renderVecSummary(): void {
-  const summary = $('vec-summary');
-  summary.className = 'vec-summary';
-  if (!vecResult) {
-    summary.textContent = '选择顶层模块和向量文件，配置端口后点击「运行比对」。支持 CSV/TSV、JSON 与 NIST .rsp 标准向量。';
-    return;
-  }
-  if (!vecResult.ok) {
-    summary.classList.add('error');
-    summary.textContent = `比对失败：${vecResult.error ?? '未知错误'}`;
-    return;
-  }
-  const parts = [
-    `共 ${vecResult.total ?? 0} 条`,
-    `通过 ${vecResult.passed ?? 0}`,
-    `失败 ${vecResult.failed ?? 0}`,
-  ];
-  if (vecResult.checkedPorts?.length) parts.push(`检查端口：${vecResult.checkedPorts.join(', ')}`);
-  if (vecResult.durationMs !== undefined) parts.push(`耗时 ${vecResult.durationMs} ms`);
-  if (vecResult.unmappedOutputs?.length) parts.push(`未映射输出：${vecResult.unmappedOutputs.join(', ')}`);
-  let text = parts.join(' · ');
-  if (vecResult.warnings?.length) text += `\n提示：${vecResult.warnings.join('；')}`;
-  summary.textContent = text;
-  summary.classList.add(vecResult.failed ? 'error' : 'ok');
-}
-
-function vecStatusLabel(status: string): string {
-  return status === 'pass' ? '通过' : status === 'fail' ? '失败' : '错误';
-}
-
-function vecRowDetail(row: VectorResultRow): string {
-  if (row.error) return row.error;
-  const failed = row.outputs.filter(output => !output.ok).map(output => output.port);
-  return failed.length ? `失败端口：${failed.join(', ')}` : '全部输出匹配';
-}
-
-function renderVecList(): void {
-  const list = $('vec-list');
-  list.innerHTML = '';
-  if (!vecResult) {
-    list.append(el('div', 'vec-empty', '运行比对后在此列出每个向量的结果。'));
-    return;
-  }
-  if (!vecResult.ok) {
-    list.append(el('div', 'vec-empty', vecResult.error ?? '比对失败'));
-    return;
-  }
-  let rows = vecResult.vectors ?? [];
-  if (vecOnlyFailed) rows = rows.filter(row => row.status !== 'pass');
-  if (!rows.length) {
-    list.append(el('div', 'vec-empty', vecOnlyFailed ? '没有失败或错误的向量。' : '没有向量结果。'));
-    return;
-  }
-  const shown = rows.slice(0, 3000);
-  for (const row of shown) {
-    const item = el('div', `vec-row ${row.status}${vecSelectedIndex === row.index ? ' selected' : ''}`);
-    item.append(
-      el('span', 'c-index', `#${row.index + 1}`),
-      el('span', 'c-name', row.name),
-      el('span', 'c-status', vecStatusLabel(row.status)),
-      el('span', 'c-detail', vecRowDetail(row)),
-    );
-    item.title = vecRowDetail(row);
-    item.onclick = () => {
-      vecSelectedIndex = row.index;
-      renderVecList();
-      renderVecDetail();
-    };
-    list.append(item);
-  }
-  if (rows.length > shown.length) {
-    list.append(el('div', 'vec-empty', `仅显示前 ${shown.length} 条（共 ${rows.length} 条）；请使用「仅失败」筛选或导出报告。`));
-  }
-}
-
-function appendVecBitLine(container: HTMLElement, label: string, bits: string, classSuffix = '', asBinary = false): void {
-  const line = el('div', 'vec-line');
-  line.append(el('span', 'vec-line-label', label));
-  const value = el('span', `vec-line-value${classSuffix ? ' ' + classSuffix : ''}`, asBinary ? bits : formatBitsDisplay(bits));
-  value.title = bits;
-  line.append(value);
-  container.append(line);
-}
-
-function renderVecDetail(): void {
-  const detail = $('vec-detail');
-  detail.innerHTML = '';
-  if (!vecResult || !vecResult.ok || !vecResult.vectors) {
-    detail.append(el('div', 'panel-hint', '运行后点击左侧向量查看输入、期望输出、实际输出与位差异。'));
-    return;
-  }
-  const row = vecResult.vectors.find(item => item.index === vecSelectedIndex);
-  if (!row) {
-    detail.append(el('div', 'panel-hint', '选择左侧向量查看详情。'));
-    return;
-  }
-  const title = el('div', 'vec-detail-title');
-  title.append(el('span', 'vec-detail-name', `#${row.index + 1} ${row.name}`));
-  title.append(el('span', `vec-badge ${row.status}`, vecStatusLabel(row.status)));
-  detail.append(title);
-  if (row.error) {
-    const field = el('div', 'vec-field fail');
-    field.append(el('div', 'vec-field-hint', row.error));
-    detail.append(field);
-  }
-  const inputEntries = Object.entries(row.inputs);
-  if (inputEntries.length) {
-    const section = el('div', 'vec-detail-section');
-    section.append(el('div', 'vec-detail-section-title', '输入'));
-    for (const [port, bits] of inputEntries) {
-      const field = el('div', 'vec-field');
-      const head = el('div', 'vec-field-head');
-      head.append(el('span', 'vec-field-name', port), el('span', 'vec-field-dir', `输入 · ${bits.length} 位`));
-      field.append(head);
-      appendVecBitLine(field, 'HEX', bits);
-      appendVecBitLine(field, 'BIN', bits, '', true);
-      section.append(field);
-    }
-    detail.append(section);
-  }
-  if (row.outputs.length) {
-    const section = el('div', 'vec-detail-section');
-    section.append(el('div', 'vec-detail-section-title', '输出比对'));
-    for (const output of row.outputs) {
-      const field = el('div', `vec-field${output.ok ? '' : ' fail'}`);
-      const head = el('div', 'vec-field-head');
-      head.append(
-        el('span', 'vec-field-name', output.port),
-        el('span', 'vec-field-dir', `输出 · ${output.expected.length} 位`),
-        el('span', `vec-badge ${output.ok ? 'pass' : 'fail'}`, output.ok ? '匹配' : '不匹配'),
-      );
-      field.append(head);
-      appendVecBitLine(field, '期望', output.expected, 'expected');
-      appendVecBitLine(field, '实际', output.actual);
-      if (!output.ok) {
-        appendVecBitLine(field, '差异', output.diff, 'diff');
-        const diffIndex = output.diff.indexOf('1');
-        if (diffIndex >= 0) {
-          const bitFromLsb = output.expected.length - 1 - diffIndex;
-          field.append(el('div', 'vec-field-hint', `首个差异位：bit ${bitFromLsb}（从 LSB=0 计），共 ${output.diff.split('').filter(ch => ch === '1').length} 位不同。`));
-        }
-        if (!/^1+$/.test(output.mask)) {
-          appendVecBitLine(field, '掩码', output.mask);
-          field.append(el('div', 'vec-field-hint', '掩码为 1 的位参与比较，0 的位忽略。'));
-        }
-        if (output.error) field.append(el('div', 'vec-field-hint', output.error));
-      }
-      section.append(field);
-    }
-    detail.append(section);
-  }
-}
-
-function projectRelativePath(absPath: string): string {
-  if (!project || !path_IsAbsoluteLike(absPath)) return absPath;
-  const root = project.root.replace(/\\/g, '/').replace(/\/+$/, '');
-  const file = absPath.replace(/\\/g, '/');
-  if (file.toLowerCase().startsWith(root.toLowerCase() + '/')) return file.slice(root.length + 1);
-  return absPath;
-}
-
-function path_IsAbsoluteLike(value: string): boolean {
-  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
-}
-
-async function browseVectorFile(): Promise<void> {
-  if (!project) return;
-  try {
-    const selected = await api.openFile({
-      title: '选择标准向量文件',
-      defaultPath: project.root,
-      filters: [
-        { name: '向量文件', extensions: ['rsp', 'csv', 'tsv', 'json', 'vec', 'txt'] },
-        { name: '所有文件', extensions: ['*'] },
-      ],
-    });
-    if (!selected) return;
-    $input('vec-file').value = projectRelativePath(selected);
-    vecResult = null;
-    vecSelectedIndex = null;
-    renderVecSummary();
-    renderVecList();
-    renderVecDetail();
-    updateVecControls();
-  } catch (error) {
-    showToast(`选择向量文件失败：${errorText(error)}`, 'error');
-  }
-}
-
-async function runVectorFlow(): Promise<void> {
-  if (!project || vecBusy) return;
-  if (!appInfo?.toolchain.iverilog || !appInfo.toolchain.patched) {
-    showToast('未找到带调试补丁的 Icarus/vvp，无法读取端口并运行向量比对', 'error');
-    return;
-  }
-  const top = $select('vec-top').value || vecTop;
-  const file = $input('vec-file').value.trim();
-  if (!top) { showToast('请先选择顶层模块', 'error'); return; }
-  if (!file) { showToast('请先选择或填写向量文件', 'error'); return; }
-  const period = Number($input('vec-period').value);
-  const resetCycles = Number.parseInt($input('vec-reset-cycles').value, 10);
-  const latencyCycles = Number.parseInt($input('vec-latency').value, 10);
-  vecBusy = true;
-  vecResult = null;
-  vecSelectedIndex = null;
-  vecSetStatus('正在运行向量仿真…');
-  renderVecSummary();
-  renderVecList();
-  renderVecDetail();
-  updateVecControls();
-  try {
-    const result = await api.runVectors({
-      top,
-      file,
-      radix: $select('vec-radix').value === 'bin' ? 'bin' : 'hex',
-      mapping: $input('vec-map').value.trim(),
-      clockPort: $select('vec-clock').value || 'auto',
-      resetPort: $select('vec-reset').value || 'auto',
-      resetPolarity: $select('vec-reset-pol').value === 'low' ? 'low'
-        : $select('vec-reset-pol').value === 'high' ? 'high' : 'auto',
-      clockPeriod: period,
-      resetCycles,
-      latencyCycles,
-      buffers: collectBuffers(),
-    });
-    if (!project) return;
-    vecResult = result;
-    if (!result.ok) {
-      vecSetStatus('比对失败', 'error');
-      const detail = result.error ?? '向量比对失败';
-      appendConsole(`[向量] ${detail}\n`, 'stderr');
-      if (result.log) appendConsole(`${result.log}\n`, 'stderr');
-      showToast(detail.split('\n')[0], 'error');
-    } else {
-      const failed = result.failed ?? 0;
-      vecSetStatus(`完成：${result.passed ?? 0}/${result.total ?? 0} 通过${failed ? `，${failed} 失败` : ''}`, failed ? 'error' : 'ok');
-      vecSelectedIndex = result.vectors?.find(row => row.status !== 'pass')?.index ?? result.vectors?.[0]?.index ?? null;
-      const summary = `[向量] 顶层 ${result.top ?? top}，共 ${result.total ?? 0} 条，通过 ${result.passed ?? 0}，失败 ${failed}${result.durationMs !== undefined ? `，耗时 ${result.durationMs} ms` : ''}\n`;
-      appendConsole(summary, failed ? 'stderr' : 'sys');
-      if (failed) showToast(`向量比对完成：${result.passed ?? 0} 通过，${failed} 失败`, 'error');
-      else showToast(`向量比对全部通过：${result.passed ?? 0} 条`, 'success');
-    }
-    renderVecSummary();
-    renderVecList();
-    renderVecDetail();
-  } catch (error) {
-    const message = errorText(error);
-    vecSetStatus('运行失败', 'error');
-    appendConsole(`[向量] 运行失败：${message}\n`, 'stderr');
-    showToast(`向量比对失败：${message}`, 'error');
-    renderVecSummary();
-    renderVecList();
-    renderVecDetail();
-  } finally {
-    vecBusy = false;
-    updateVecControls();
-  }
-}
-
-function csvCell(value: string): string {
-  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
-}
-
-async function exportVectorReport(): Promise<void> {
-  if (!project || !vecResult?.ok || !vecResult.vectors) return;
-  try {
-    const checkedPorts = vecResult.checkedPorts ?? [];
-    const inputPorts = [...new Set(vecResult.vectors.flatMap(row => Object.keys(row.inputs)))];
-    const header = [
-      'index', 'name', 'status',
-      ...inputPorts.map(port => `${port}_input_hex`),
-      ...checkedPorts.flatMap(port => [`${port}_expected_hex`, `${port}_actual_hex`, `${port}_diff_hex`]),
-      'error',
-    ];
-    const lines = [header.join(',')];
-    for (const row of vecResult.vectors) {
-      const byPort = new Map(row.outputs.map(output => [output.port, output]));
-      const cells = [
-        String(row.index),
-        row.name,
-        row.status,
-        ...inputPorts.map(port => bitsToHex(row.inputs[port] ?? '')),
-        ...checkedPorts.flatMap(port => {
-          const output = byPort.get(port);
-          if (!output) return ['', '', ''];
-          return [bitsToHex(output.expected), bitsToHex(output.actual), bitsToHex(output.diff)];
-        }),
-        row.error ?? '',
-      ];
-      lines.push(cells.map(csvCell).join(','));
-    }
-    const saved = await api.saveFile({
-      title: '导出向量比对报告',
-      defaultPath: `${project.name}-vectors.csv`,
-      filters: [{ name: 'CSV 文件', extensions: ['csv'] }],
-      text: '\uFEFF' + lines.join('\r\n') + '\r\n',
-    });
-    if (saved) showToast(`已导出向量比对报告：${saved}`, 'success');
-  } catch (error) {
-    showToast(`导出向量报告失败：${errorText(error)}`, 'error');
-  }
-}
-
-function bindVectorPanel(): void {
-  $select('vec-top').addEventListener('change', () => {
-    if (vecBusy) return;
-    vecTop = $select('vec-top').value;
-    vecPorts = [];
-    vecPortsTop = '';
-    vecResult = null;
-    vecSelectedIndex = null;
-    populateVecPortSelects();
-    renderVecSummary();
-    renderVecList();
-    renderVecDetail();
-    updateVecControls();
-    if (activePanel === 'vectors') void loadVectorPorts();
-  });
-  $button('vec-ports').onclick = () => { void loadVectorPorts(); };
-  $button('vec-browse').onclick = () => { void browseVectorFile(); };
-  $input('vec-file').addEventListener('input', updateVecControls);
-  $input('vec-only-failed').addEventListener('change', () => {
-    vecOnlyFailed = $input('vec-only-failed').checked;
-    renderVecList();
-  });
-  $button('vec-run').onclick = () => { void runVectorFlow(); };
-  $button('vec-export').onclick = () => { void exportVectorReport(); };
 }
 
 /* ------------------------------------------------------------------ */
@@ -3620,8 +3137,6 @@ async function init(): Promise<void> {
   bindSynthDialog();
   bindStimulusPanel();
   resetStimulusState();
-  bindVectorPanel();
-  resetVectorState();
   bindToolbar();
   bindDialogs();
   bindKeyboard();

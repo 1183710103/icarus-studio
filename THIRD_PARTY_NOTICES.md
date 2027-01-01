@@ -8,7 +8,7 @@
 - 许可：MIT（原文见 `LICENSE.Verilog-IDE-MIT`，Copyright (c) 2026 SrarFanzee）
 - 使用方式：本项目初始的 `src/`、`scripts/`、`test/` 结构与大量代码从该项目移植并改造，
   保留了网表/QIS 仿真、原理图布局布线、lint 中文诊断映射等模块，并在此基础上重写了现代工作台、
-  Icarus 调试/波形、激励与输出比较、向量比对和离线工具链打包。原项目旧界面与未使用文件已清理。
+  Icarus 调试/波形、激励与输出期望值比较和离线工具链打包。原项目旧界面与未使用文件已清理。
   原项目的 MIT 许可与 GPL-3.0-or-later 兼容；本项目继续以 GPL 发布，并保留 MIT 声明。
 
 ## Icarus Verilog
