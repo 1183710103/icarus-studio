@@ -250,6 +250,96 @@ endmodule
     assert.ok(occ?.targetKey?.includes('f1'));
   });
 
+  await test('index: named block/generate local scopes isolate declarations and nested shadowing', () => {
+    const text = `module scoped(input wire clk, output wire y);
+  wire shared;
+  reg tmp;
+  initial begin : init_blk
+    reg tmp;
+    reg [3:0] local_cnt;
+    integer i;
+    local_cnt = 0;
+    for (i = 0; i < 4; i = i + 1)
+      local_cnt = local_cnt + 1;
+    tmp = local_cnt[0];
+  end
+  always @(posedge clk) begin : clock_blk
+    reg [3:0] local_cnt;
+    local_cnt = local_cnt + 1;
+    if (local_cnt == 4'd1)
+      shared = 1'b1;
+  end
+  generate
+    if (1) begin : gen_blk
+      wire gen_wire;
+      localparam P = 2;
+      assign gen_wire = shared;
+      assign y = gen_wire & (P == 2);
+    end
+  endgenerate
+  initial begin : outer_blk
+    reg [3:0] nested_x;
+    begin : inner_blk
+      reg [3:0] nested_x;
+      nested_x = 1;
+    end
+    nested_x = 2;
+  end
+  assign tmp = shared;
+endmodule
+`;
+    const idx = buildProjectIndex([{ path: 'scoped.v', text }]);
+    const lineOf = (needle: string) => text.split('\n').findIndex(l => l.includes(needle)) + 1;
+    const occs = (name: string) => idx.occurrences.filter(o => o.name === name);
+    const refsOnLine = (name: string, line: number) => occs(name).filter(o => o.line === line && o.role === 'ref');
+
+    // Same local name in two named blocks gets two distinct scoped keys, never the module key.
+    const localCntDecls = occs('local_cnt').filter(o => o.role === 'decl');
+    assert.equal(localCntDecls.length, 2);
+    assert.notEqual(localCntDecls[0].targetKey, localCntDecls[1].targetKey);
+    assert.ok(localCntDecls.every(o => o.targetKey?.includes('::block:')));
+    assert.ok(!occs('local_cnt').some(o => o.targetKey === 'sym:scoped#local_cnt'));
+    const clockLine = lineOf('always @(posedge clk) begin : clock_blk') + 2;
+    assert.ok(refsOnLine('local_cnt', clockLine).length >= 2);
+    assert.ok(refsOnLine('local_cnt', clockLine).every(o => o.targetKey?.includes('::block:clock_blk:')));
+
+    // Block-local reg shadows module reg only inside that block.
+    const initTmp = refsOnLine('tmp', lineOf('tmp = local_cnt[0]'));
+    assert.ok(initTmp.length === 1 && initTmp[0].targetKey?.includes('::block:init_blk:'));
+    const moduleTmp = refsOnLine('tmp', lineOf('assign tmp = shared'));
+    assert.ok(moduleTmp.length === 1 && moduleTmp[0].targetKey === 'sym:scoped#tmp');
+
+    // Loop integer local resolves to the block scope.
+    const forLine = lineOf('for (i = 0; i < 4; i = i + 1)');
+    const iRefs = refsOnLine('i', forLine);
+    assert.equal(iRefs.length, 4);
+    assert.ok(iRefs.every(o => o.targetKey?.includes('::block:init_blk:')));
+
+    // Generate block wire/localparam are locally scoped while module signals still resolve.
+    const genWireDecl = occs('gen_wire').find(o => o.role === 'decl');
+    assert.ok(genWireDecl?.targetKey?.includes('::block:gen_blk:'));
+    assert.ok(refsOnLine('gen_wire', lineOf('assign gen_wire = shared')).every(o => o.targetKey === genWireDecl!.targetKey));
+    const pDecl = occs('P').find(o => o.role === 'decl');
+    assert.ok(pDecl?.targetKey?.includes('::block:gen_blk:'));
+    assert.ok(refsOnLine('P', lineOf('assign y = gen_wire & (P == 2)')).every(o => o.targetKey === pDecl!.targetKey));
+    assert.equal(refsOnLine('shared', lineOf('assign gen_wire = shared'))[0]?.targetKey, 'sym:scoped#shared');
+
+    // Nested named blocks shadow outer locals innermost-first.
+    const innerRef = refsOnLine('nested_x', lineOf('nested_x = 1'));
+    const outerRef = refsOnLine('nested_x', lineOf('nested_x = 2'));
+    assert.ok(innerRef.length === 1 && innerRef[0].targetKey?.includes('::block:inner_blk:'));
+    assert.ok(outerRef.length === 1 && outerRef[0].targetKey?.includes('::block:outer_blk:'));
+    assert.notEqual(innerRef[0].targetKey, outerRef[0].targetKey);
+    assert.ok(idx.symbols.has(innerRef[0]!.targetKey!));
+    assert.ok(idx.symbols.has(outerRef[0]!.targetKey!));
+
+    // findOccurrenceAt resolves a block-local use via its scoped target.
+    const col = text.split('\n')[lineOf('tmp = local_cnt[0]') - 1].indexOf('local_cnt') + 2;
+    const occ = findOccurrenceAt(idx, 'scoped.v', lineOf('tmp = local_cnt[0]'), col);
+    assert.equal(occ?.name, 'local_cnt');
+    assert.ok(occ?.targetKey?.includes('::block:init_blk:'));
+  });
+
   await test('index tolerates incomplete/editing code without throwing', () => {
     const bad = buildProjectIndex([
       { path: 'a.v', text: 'module a(input wire clk, output reg [7:0] q);\n  always @(posedge clk) q <= ' },

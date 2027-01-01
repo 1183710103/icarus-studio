@@ -460,6 +460,7 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       const excluded = new Set<number>();
       excluded.add(nameTok.index);
       const localScopes: { start: number; end: number; keys: Map<string, string> }[] = [];
+      const blockDeclSkip = new Map<number, number>();
       const symbols = moduleInfo.symbols;
       const portNames = moduleInfo.portNames;
 
@@ -522,6 +523,77 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
           addOccurrence(tokenOccurrence(tok, file, moduleName, occurrenceRole, { targetKey: key }));
         }
         return symbol;
+      };
+
+      const defineScopedLocal = (prefix: string, localKeys: Map<string, string>, nt: Token, kind: SymbolKind, extra: Partial<SymbolInfo> = {}): string => {
+        excluded.add(nt.index);
+        const key = prefix + nt.text;
+        const existing = index.symbols.get(key);
+        if (existing) {
+          if (extra.direction) existing.direction = extra.direction;
+          if (extra.detail) existing.detail = extra.detail;
+          existing.rangeText = extra.rangeText ?? existing.rangeText;
+          existing.signed = extra.signed ?? existing.signed;
+          if (existing.kind === 'other' && kind !== 'other') existing.kind = kind;
+        } else {
+          const symbol: SymbolInfo = {
+            key, kind, name: nt.text, moduleName, file,
+            line: nt.line, column: nt.column, endColumn: nt.column + nt.text.length, ...extra,
+          };
+          index.symbols.set(key, symbol);
+          symbols.set(key, symbol);
+        }
+        localKeys.set(nt.text, key);
+        if (canDefine) addOccurrence(tokenOccurrence(nt, file, moduleName, 'decl', { targetKey: key }));
+        return key;
+      };
+
+      const parseBlockDeclarations = (start: number, end: number, prefix: string, localKeys: Map<string, string>) => {
+        let p = start;
+        while (p < end) {
+          const t = tokens[p];
+          if (t.text === ';') { p += 1; continue; }
+          const isDirection = t.kind === 'keyword' && DIRECTION.has(t.text);
+          const isType = t.kind === 'keyword' && NET_TYPES.has(t.text);
+          const isParam = t.kind === 'keyword' && (t.text === 'parameter' || t.text === 'localparam');
+          if (!isDirection && !isType && !isParam) break;
+          const semi = findSemicolon(tokens, p, end);
+          const stmtEnd = semi >= 0 ? semi : end;
+          blockDeclSkip.set(p, stmtEnd);
+          if (isDirection) {
+            const prefixInfo = parsePrefix(tokens, p, stmtEnd);
+            const direction = prefixInfo.direction ?? (t.text as 'input' | 'output' | 'inout');
+            for (const [ds, de] of splitTopLevel(tokens, prefixInfo.next, stmtEnd)) {
+              const eq = findTopLevel(tokens, ds, de, '=');
+              const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+              if (nt) defineScopedLocal(prefix, localKeys, nt, 'port', {
+                direction, rangeText: prefixInfo.rangeText, signed: prefixInfo.signed,
+                detail: prefixInfo.typeText ?? (direction === 'output' ? '' : 'wire'),
+              });
+            }
+          } else if (isParam) {
+            const kind: SymbolKind = t.text === 'localparam' ? 'localparam' : 'parameter';
+            const prefixInfo = parsePrefix(tokens, p + 1, stmtEnd);
+            for (const [ds, de] of splitTopLevel(tokens, prefixInfo.next, stmtEnd)) {
+              const eq = findTopLevel(tokens, ds, de, '=');
+              const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+              if (nt) defineScopedLocal(prefix, localKeys, nt, kind, {
+                rangeText: prefixInfo.rangeText, signed: prefixInfo.signed, detail: '参数',
+              });
+            }
+          } else if (isType) {
+            const prefixInfo = parsePrefix(tokens, p, stmtEnd);
+            const kind = varKind(prefixInfo.typeText ?? t.text);
+            for (const [ds, de] of splitTopLevel(tokens, prefixInfo.next, stmtEnd)) {
+              const eq = findTopLevel(tokens, ds, de, '=');
+              const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+              if (nt) defineScopedLocal(prefix, localKeys, nt, kind, {
+                rangeText: prefixInfo.rangeText, signed: prefixInfo.signed, detail: prefixInfo.typeText ?? t.text,
+              });
+            }
+          }
+          p = semi >= 0 ? semi + 1 : end;
+        }
       };
 
       const addPortName = (name: string) => {
@@ -639,6 +711,31 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       let k = headerSemi + 1;
       while (k < modEnd) {
         const tok = tokens[k];
+        const skipTo = blockDeclSkip.get(k);
+        if (skipTo !== undefined) { k = skipTo + 1; continue; }
+        if (tok.kind === 'keyword' && tok.text === 'begin'
+            && tokens[k + 1]?.text === ':' && tokens[k + 2]?.kind === 'ident') {
+          const blockNameTok = tokens[k + 2];
+          let depth = 0;
+          let blockEnd = k + 1;
+          for (; blockEnd < modEnd; blockEnd += 1) {
+            const t = tokens[blockEnd];
+            if (t.kind === 'keyword' && t.text === 'begin') depth += 1;
+            else if (t.kind === 'keyword' && t.text === 'end') {
+              if (depth === 0) break;
+              depth -= 1;
+            }
+          }
+          if (blockEnd < modEnd) {
+            const localKeys = new Map<string, string>();
+            const prefix = `sym:${moduleName}::block:${blockNameTok.text}:${blockNameTok.line}:${blockNameTok.column}#`;
+            excluded.add(blockNameTok.index);
+            parseBlockDeclarations(k + 3, blockEnd, prefix, localKeys);
+            if (localKeys.size) localScopes.push({ start: k, end: blockEnd, keys: localKeys });
+            k += 3;
+            continue;
+          }
+        }
         if (tok.kind === 'keyword' && DIRECTION.has(tok.text)) {
           const semi = findSemicolon(tokens, k, modEnd);
           const stmtEnd = semi >= 0 ? semi : modEnd;
@@ -862,8 +959,13 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
           const t = tokens[i];
           if (t.kind !== 'ident' || excluded.has(t.index)) continue;
           if (i > 0 && tokens[i - 1].text === '.') continue;
-          const scope = localScopes.find(sc => i >= sc.start && i < sc.end);
-          let targetKey = scope?.keys.get(t.text);
+          let targetKey: string | undefined;
+          for (let s = localScopes.length - 1; s >= 0; s -= 1) {
+            const scope = localScopes[s];
+            if (i < scope.start || i >= scope.end) continue;
+            const scoped = scope.keys.get(t.text);
+            if (scoped) { targetKey = scoped; break; }
+          }
           if (!targetKey) {
             const key = symbolKey(moduleName, t.text);
             targetKey = symbols.has(key) ? key : undefined;
