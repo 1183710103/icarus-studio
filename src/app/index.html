@@ -51,7 +51,7 @@
       <div class="sidebar-header">
         <span class="panel-title">项目文件</span>
         <div class="sidebar-actions">
-          <button id="btn-new-file" class="icon-btn" title="新建 Verilog 文件" disabled>＋</button>
+          <button id="btn-new-file" class="icon-btn" title="新建 Verilog 文件（也可右键项目目录）" disabled>＋</button>
           <button id="btn-refresh" class="icon-btn" title="刷新文件树" disabled>⟳</button>
         </div>
       </div>
@@ -306,6 +306,7 @@
         <button type="button" class="icon-btn" id="newfile-close" title="关闭">×</button>
       </div>
       <div class="dialog-body">
+        <div id="newfile-hint" class="dialog-note"></div>
         <label class="field">
           <span class="field-label">文件路径（相对项目根目录，以 .v 或 .vh 结尾）</span>
           <input id="newfile-path" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="rtl/alu.v">

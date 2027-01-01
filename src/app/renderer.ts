@@ -398,7 +398,43 @@ function updateCursorStatus(): void {
 /* File tree                                                           */
 /* ------------------------------------------------------------------ */
 
+let treeMenu: HTMLDivElement | undefined;
+
+function closeTreeMenu(): void {
+  treeMenu?.remove();
+  treeMenu = undefined;
+}
+
+function showTreeMenu(clientX: number, clientY: number, items: { label: string; action: () => void }[], separatorBefore = -1): void {
+  closeTreeMenu();
+  const menu = el('div', 'tree-context-menu');
+  items.forEach((item, index) => {
+    if (index === separatorBefore) menu.append(el('div', 'tree-context-sep'));
+    const btn = el('button', 'tree-context-item', item.label) as HTMLButtonElement;
+    btn.type = 'button';
+    btn.onclick = (event) => {
+      event.stopPropagation();
+      closeTreeMenu();
+      item.action();
+    };
+    menu.append(btn);
+  });
+  document.body.append(menu);
+  treeMenu = menu;
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(clientX, window.innerWidth - rect.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(clientY, window.innerHeight - rect.height - 4))}px`;
+  const close = () => {
+    closeTreeMenu();
+    document.removeEventListener('pointerdown', close, true);
+  };
+  setTimeout(() => {
+    if (treeMenu === menu) document.addEventListener('pointerdown', close, true);
+  }, 0);
+}
+
 function renderFileTree(): void {
+  closeTreeMenu();
   const treeEl = $('file-tree');
   treeEl.innerHTML = '';
   $('btn-new-file').toggleAttribute('disabled', !project);
@@ -429,6 +465,14 @@ function renderFileTree(): void {
           else collapsedDirs.add(node.relPath);
           renderFileTree();
         };
+        row.addEventListener('contextmenu', event => {
+          event.preventDefault();
+          event.stopPropagation();
+          showTreeMenu(event.clientX, event.clientY, [
+            { label: '在此新建 Verilog 文件…', action: () => openNewFileDialog(node.relPath) },
+            { label: '刷新文件树', action: () => { void refreshProject(); } },
+          ], 1);
+        });
         parent.append(row);
         if (!collapsed && node.children) build(node.children, parent, depth + 1);
       } else {
@@ -442,6 +486,15 @@ function renderFileTree(): void {
         row.append(badge, name);
         if (doc?.dirty) row.append(el('span', 'dirty-mark'));
         row.onclick = () => { void openFile(node.relPath); };
+        row.addEventListener('contextmenu', event => {
+          event.preventDefault();
+          event.stopPropagation();
+          const parentDir = node.relPath.includes('/') ? node.relPath.slice(0, node.relPath.lastIndexOf('/')) : '';
+          showTreeMenu(event.clientX, event.clientY, [
+            { label: '在同目录新建 Verilog 文件…', action: () => openNewFileDialog(parentDir) },
+            { label: '刷新文件树', action: () => { void refreshProject(); } },
+          ], 1);
+        });
         parent.append(row);
       }
     }
@@ -1069,12 +1122,18 @@ async function saveSettingsDialog(event: Event): Promise<void> {
   }
 }
 
-function openNewFileDialog(): void {
+function openNewFileDialog(dir = ''): void {
   if (!project) return;
-  $input('newfile-path').value = '';
+  const normalized = dir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const prefix = normalized ? `${normalized}/` : '';
+  const input = $input('newfile-path');
+  input.value = prefix;
+  input.placeholder = prefix ? `${prefix}new_file.v` : 'rtl/alu.v';
+  $('newfile-hint').textContent = normalized ? `将在目录「${normalized}」下创建文件` : '将在项目根目录下创建文件';
   $('newfile-error').textContent = '';
   $dialog('newfile-dialog').showModal();
-  $input('newfile-path').focus();
+  input.focus();
+  input.setSelectionRange(prefix.length, prefix.length);
 }
 
 async function createNewFile(event: Event): Promise<void> {
@@ -1847,7 +1906,23 @@ function bindToolbar(): void {
   $button('btn-step').onclick = () => { void stepSim(); };
   $button('btn-stop').onclick = () => { void stopSim(); };
   $select('top-select').onchange = () => { void changeTop($select('top-select').value); };
-  $button('btn-new-file').onclick = openNewFileDialog;
+  $button('btn-new-file').onclick = () => openNewFileDialog();
+  $('project-root-label').addEventListener('contextmenu', event => {
+    if (!project) return;
+    event.preventDefault();
+    showTreeMenu(event.clientX, event.clientY, [
+      { label: '在项目根目录新建 Verilog 文件…', action: () => openNewFileDialog('') },
+      { label: '刷新文件树', action: () => { void refreshProject(); } },
+    ], 1);
+  });
+  $('file-tree').addEventListener('contextmenu', event => {
+    if (!project || event.target !== $('file-tree')) return;
+    event.preventDefault();
+    showTreeMenu(event.clientX, event.clientY, [
+      { label: '在项目根目录新建 Verilog 文件…', action: () => openNewFileDialog('') },
+      { label: '刷新文件树', action: () => { void refreshProject(); } },
+    ], 1);
+  });
   $button('btn-refresh').onclick = () => { void refreshProject(); };
   $button('btn-console-clear').onclick = clearConsole;
   $input('console-input').addEventListener('keydown', event => {
@@ -1918,6 +1993,7 @@ function bindEditor(): void {
 function bindKeyboard(): void {
   window.addEventListener('keydown', event => {
     if (event.defaultPrevented) return;
+    if (event.key === 'Escape') closeTreeMenu();
     const ctrl = event.ctrlKey || event.metaKey;
     if (ctrl && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 's') {
       event.preventDefault();

@@ -1192,3 +1192,30 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   line-height: 1;
 }
 .bp-row .bp-icon:hover { color: #eaf4ff; background: rgba(126, 150, 180, 0.16); }
+
+/* ---------- file tree context menu ---------- */
+
+.tree-context-menu {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid #34485f;
+  background: #111923;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.tree-context-item {
+  border: none;
+  background: transparent;
+  color: #dbe6f3;
+  text-align: left;
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.tree-context-item:hover { background: #203247; color: #f2f8ff; }
+.tree-context-sep { height: 1px; margin: 3px 4px; background: var(--border-soft); }
