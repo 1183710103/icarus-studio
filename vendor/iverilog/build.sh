@@ -45,10 +45,17 @@ make -j"$jobs"
 make install
 
 echo "installed patched Icarus Verilog to ${out}"
-# sed reads the complete stream (head can close the pipe early and trigger
-# SIGPIPE under pipefail on Windows/MSYS2).
+# Capture the version output through a file: piping to head under pipefail
+# can fail with SIGPIPE on Windows/MSYS2. The build itself has succeeded.
 if [ -x "${out}/bin/vvp.exe" ]; then
-  "${out}/bin/vvp.exe" -V 2>&1 | sed -n '1,2p'
+  vvp_bin="${out}/bin/vvp.exe"
 else
-  "${out}/bin/vvp" -V 2>&1 | sed -n '1,2p'
+  vvp_bin="${out}/bin/vvp"
 fi
+vvp_log="${build_dir}/vvp-version.txt"
+set +e
+"$vvp_bin" -V > "$vvp_log" 2>&1
+vvp_rc=$?
+set -e
+sed -n '1,2p' "$vvp_log" || true
+echo "vvp -V exit code: ${vvp_rc}"

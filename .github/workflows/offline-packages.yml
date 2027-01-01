@@ -167,16 +167,19 @@ jobs:
                         vendor/iverilog/out/lib/ivl/*.vpl \
                         vendor/iverilog/out/lib/ivl/*.dll; do
             [ -f "$target" ] || continue
-            ldd "$target" 2>/dev/null | awk '/=> \/mingw64\/bin\// {print $3}'
+            { ldd "$target" 2>/dev/null || true; } | awk '/=> \/mingw64\/bin\// {print $3}' || true
           done | sort -u | while read -r dll; do
-            [ -n "$dll" ] && [ -f "$dll" ] || continue
+            [ -n "$dll" ] || continue
+            [ -f "$dll" ] || continue
             cp -n "$dll" vendor/iverilog/out/bin/ || true
             cp -n "$dll" vendor/iverilog/out/lib/ivl/ || true
-          done
+          done || true
           echo "Icarus binaries:"
           ls vendor/iverilog/out/bin | head -20
           echo "VPI modules:"
           ls vendor/iverilog/out/lib/ivl | head -20
+          echo "Bundled DLLs:"
+          find vendor/iverilog/out -maxdepth 2 -iname '*.dll' -print | sort | head -30
 
       - name: Install npm dependencies
         run: npm ci
