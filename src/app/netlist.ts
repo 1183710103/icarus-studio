@@ -16,6 +16,7 @@ import type { Netlist } from '../protocol';
 import type { Deposit, Memory } from '../memory';
 import type { ProjectData, SynthResult, SynthStats, TimingSettings } from './protocol';
 import { defaultDelay } from '../simulation';
+import { coerceStimulus, parseStimulusBits, validateStimulus } from './stimulus';
 import { formatTimePs } from './vcd';
 
 export interface NetlistControllerOptions {
@@ -24,6 +25,7 @@ export interface NetlistControllerOptions {
   setStatus(text: string, kind?: 'ok' | 'error' | ''): void;
   log(text: string, kind?: 'sys' | 'stderr'): void;
   saveTiming(timing: TimingSettings): Promise<void>;
+  loadStimulus(top: string): Promise<unknown | null>;
 }
 
 const STEP_PS = 50;
@@ -135,6 +137,7 @@ export class NetlistController {
       this.refreshCriticalPath();
     };
     byId<HTMLButtonElement>('netlist-timing').onclick = () => { this.openTimingDialog(); };
+    byId<HTMLButtonElement>('netlist-stimulus').onclick = () => { void this.loadStimulusIntoQis(); };
   }
 
   private bindTimingDialog(): void {
@@ -337,6 +340,7 @@ export class NetlistController {
     byId<HTMLInputElement>('netlist-time').disabled = !interactive;
     byId<HTMLButtonElement>('netlist-play').disabled = !interactive;
     byId<HTMLButtonElement>('netlist-timing').disabled = !hasDesign;
+    byId<HTMLButtonElement>('netlist-stimulus').disabled = !hasDesign || !this.interactive;
     byId<HTMLButtonElement>('netlist-fit').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-zoom-in').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-zoom-out').disabled = !hasDesign;
@@ -511,6 +515,71 @@ export class NetlistController {
       this.setNetlistStatus(`快速仿真不可用：${this.simulationError}`, 'error');
     };
     this.worker = worker;
+  }
+
+  private async loadStimulusIntoQis(): Promise<void> {
+    if (!this.design || !this.top || !this.interactive) return;
+    let raw: unknown | null;
+    try {
+      raw = await this.options.loadStimulus(this.top);
+    } catch (error) {
+      this.options.notify(`读取激励失败：${errorText(error)}`, 'error');
+      return;
+    }
+    if (raw === null) {
+      this.options.notify(`未找到 stimulus/${this.top}.ivstim，请先在「激励」页生成并保存`, 'error');
+      return;
+    }
+    const ports = this.design.signals
+      .filter(s => !!s.direction && !s.name.includes('.'))
+      .map(s => ({ name: s.name, direction: s.direction!, width: s.width, msb: s.width - 1, lsb: 0 }));
+    const stimulus = coerceStimulus(raw, this.top, ports);
+    const errors = validateStimulus(stimulus, ports);
+    if (errors.length) {
+      this.options.notify(`激励文件无效：${errors[0]}`, 'error');
+      return;
+    }
+    const endTicks = Math.max(TICKS_PER_NS, Math.round(stimulus.stopTime * TICKS_PER_NS));
+    const timing = { period: this.periodTicks, end: endTicks };
+    const clocks: { id: string; period: number }[] = [];
+    const edits: { id: string; time: number; value: Vector; duration: 'end' }[] = [];
+    for (const signal of this.design.signals) {
+      if (!signal.editable || signal.name.includes('.')) continue;
+      const stim = stimulus.signals[signal.name];
+      if (!stim || !signal.bits) continue;
+      if (stim.kind === 'clock') {
+        if (signal.width === 1) {
+          clocks.push({ id: signal.id, period: Math.max(1, Math.round(stim.period * TICKS_PER_NS)) });
+        }
+        continue;
+      }
+      const events = [...stim.events].sort((a, b) => a.time - b.time);
+      for (const event of events) {
+        if (event.time > stimulus.stopTime + 1e-9) continue;
+        try {
+          edits.push({
+            id: signal.id,
+            time: Math.max(0, Math.min(endTicks, Math.round(event.time * TICKS_PER_NS))),
+            value: parseStimulusBits(event.value, signal.width, false).split('').reverse() as Vector,
+            duration: 'end',
+          });
+        } catch (error) {
+          this.options.notify(`激励值无效：${errorText(error)}`, 'error');
+          return;
+        }
+      }
+    }
+    this.stopPlaying();
+    this.endTicks = endTicks;
+    this.cursor = 0;
+    this.memoryDeposits = [];
+    const timeInput = byId<HTMLInputElement>('netlist-time');
+    timeInput.max = String(this.endTicks);
+    timeInput.value = '0';
+    this.updateTimeLabel();
+    this.updateCriticalMetrics();
+    this.sendRequest({ type: 'stimulus', timing, clocks, edits });
+    this.options.notify(`已载入激励 stimulus/${this.top}.ivstim 到快速仿真`, 'success');
   }
 
   private sendRequest(mutation?: Request['mutation']): void {

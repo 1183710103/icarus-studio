@@ -4430,6 +4430,11 @@ async function init(): Promise<void> {
       project = updated;
       projectModules = [...updated.modules];
     },
+    loadStimulus: async top => {
+      const text = await api.readFileOptional(`stimulus/${top}.ivstim`);
+      if (text === null) return null;
+      return JSON.parse(text);
+    },
   });
   bindEditor();
   registerLanguageProviders();
