@@ -1070,6 +1070,10 @@ await test('critical path traverses hierarchy, stops at storage and follows dela
   const path = analyse(new Map());
   assert.equal(path.ticks, 5, JSON.stringify({ steps: path.steps, types: design.cells.map(c => [c.name, c.type]) }));
   assert(path.parts.has(root.parts.find(p => p.child)!.id));
+  const units = criticalPath(design, root, new Map(), { unitDelays: true });
+  assert('path' in units);
+  assert.equal(units.path.ticks, units.path.levels);
+  assert.equal(units.path.levels, path.levels);
   const leaf = analyse(new Map(), design.scopes[1]);
   assert.equal(leaf.ticks, path.ticks);
   assert.deepEqual(leaf.steps, path.steps);

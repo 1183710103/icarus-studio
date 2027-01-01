@@ -11,14 +11,20 @@ export interface CriticalPath {
   ticks: number;
   links: PathLink[];
   steps: string[];
+  /** Number of combinational stages on the full (cross-hierarchy) path. */
+  levels: number;
   parts: Set<string>;
+}
+export interface CriticalPathOptions {
+  /** Use 0 for registers and 1 for combinational cells to measure logic depth. */
+  unitDelays?: boolean;
 }
 type Analysis = { arrivals: (number | undefined)[] } & ({ path: CriticalPath } | { message: Message; feedback?: { loop: string[]; endpoint: string } });
 interface Edge { to: number; cost: number; contact: Contact }
 
 // A shared input group avoids building a quadratic graph for wide RTL operators.
 // Each input pin enters a group at zero cost; leaving it incurs the cell delay.
-export function criticalPath(design: Design, scope: Scope, delays: Map<string, number>): Analysis {
+export function criticalPath(design: Design, scope: Scope, delays: Map<string, number>, options: CriticalPathOptions = {}): Analysis {
   const scopes = new Map(design.scopes.map(s => [s.id, s]));
   const owner = new Map<Part, Part>();
   const graph: Edge[][] = Array.from({ length: design.bitCount }, () => []);
@@ -64,8 +70,10 @@ export function criticalPath(design: Design, scope: Scope, delays: Map<string, n
       }
       return;
     }
-    const cost = delays.get(part.type) ?? defaultDelay(part.type);
     const kind = symbolKind(part);
+    const cost = options.unitDelays
+      ? (kind === 'register' ? 0 : 1)
+      : (delays.get(part.type) ?? defaultDelay(part.type));
     if (kind === 'register') {
       for (const pin of part.pins) for (const bit of pin.bits) {
         const contact = { part, pin: pin.name };
@@ -132,15 +140,6 @@ export function criticalPath(design: Design, scope: Scope, delays: Map<string, n
     for (const output of outputs) {
       // Higher operand bits cannot affect a lower sum/product bit. Share
       // the lower-bit dependency prefix without adding another cell delay.
-      if (type === '$alu' && output.name === 'X') {
-        const signed = parseInt(params.A_SIGNED, 2) && parseInt(params.B_SIGNED, 2);
-        for (const [i, bit] of output.bits.entries()) {
-          group(inputs.filter(pin => pin.name !== 'CI').map(({ name, bits }) => ({
-            name, bits: [name === 'BI' ? bits[0] : bits[i] ?? (signed ? bits.at(-1) : undefined)],
-          })), output.name, [bit]);
-        }
-        continue;
-      }
       if (['$add', '$sub', '$neg', '$mul', '$alu', '$lcu'].includes(type)) {
         let lower: number | undefined;
         for (const [i, bit] of output.bits.entries()) {
@@ -257,12 +256,14 @@ export function criticalPath(design: Design, scope: Scope, delays: Map<string, n
     bit = input.node;
     to = input.contact;
   }
+  const orderedSteps = steps.reverse();
+  const levels = Math.max(0, orderedSteps.length - 2);
   const visibleLinks = scopeLinks(scopes, scope, links.reverse());
   for (const { from, to } of visibleLinks) {
     parts.add(from.part.id);
     parts.add(to.part.id);
   }
-  return { arrivals, path: { ticks: arrival[best.bit], links: visibleLinks, parts, steps: steps.reverse() } };
+  return { arrivals, path: { ticks: arrival[best.bit], links: visibleLinks, levels, parts, steps: orderedSteps } };
 }
 
 // A canonical bit may fan out to multiple instances or pass through a module

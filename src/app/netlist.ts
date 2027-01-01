@@ -205,7 +205,7 @@ export class NetlistController {
     this.top = result.top;
     this.templateLabel = templateLabel;
     this.stats = result.stats ?? null;
-    this.logicDepth = this.parseLogicDepth(result.log ?? '');
+    this.logicDepth = this.computeLogicDepth(design);
     this.version = 0;
     this.frame = undefined;
     this.pendingFrame = undefined;
@@ -249,14 +249,11 @@ export class NetlistController {
     return true;
   }
 
-  private parseLogicDepth(log: string): number | undefined {
-    const match = /Longest topological path\b[^\n]*?(?:length=(\d+)|Length=(\d+))/.exec(log)
-      ?? /Longest topological path\b[^\n]*?:\s*(\d+)\s*$/.exec(log);
-    if (match) {
-      const value = Number(match[1] ?? match[2]);
-      if (Number.isFinite(value)) return value;
-    }
-    return undefined;
+  private computeLogicDepth(design: Design): number | undefined {
+    const root = design.scopes.find(scope => scope.id === design.root);
+    if (!root) return undefined;
+    const analysis = criticalPath(design, root, new Map(), { unitDelays: true });
+    return 'path' in analysis ? analysis.path.levels : undefined;
   }
 
   private setNetlistStatus(text: string, kind: 'ok' | 'error' | '' = ''): void {
@@ -398,10 +395,16 @@ export class NetlistController {
       return;
     }
     if ('path' in analysis) {
-      const { ticks, steps } = analysis.path;
-      label.textContent = `关键路径 · ${format(ticks)}`;
-      label.title = steps.join(' → ');
-      this.schematic.setCriticalPath(analysis.path);
+      const { ticks, steps, levels, links } = analysis.path;
+      if (!links.length) {
+        label.textContent = `当前层级不在全局关键路径上（全局 ${format(ticks)} · ${levels} 级）`;
+        label.title = steps.join(' → ');
+        this.schematic.setCriticalPath(undefined);
+      } else {
+        label.textContent = `关键路径 · ${format(ticks)} · ${levels} 级`;
+        label.title = steps.join(' → ');
+        this.schematic.setCriticalPath(analysis.path);
+      }
     } else {
       const text = typeof analysis.message === 'string' ? analysis.message : translate(analysis.message as Message);
       label.textContent = text;
