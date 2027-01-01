@@ -17,6 +17,8 @@ export interface WaveformOptions {
   onRequestAddSignal: () => void;
   /** Called when the user asks to export the current waveform view as PNG. */
   onExportPng?: () => void;
+  /** Called when the user asks to export current signal values as CSV. */
+  onExportCsv?: () => void;
   /** Called when a signal name is dropped from the signal panel. */
   onDropSignal?: (name: string, added: boolean) => void;
   /** Show a transient UI notification (e.g. after copying a value). */
@@ -108,7 +110,9 @@ export class WaveformView {
   private prevBtn!: HTMLButtonElement;
   private nextBtn!: HTMLButtonElement;
   private copyBtn!: HTMLButtonElement;
+  private widthBtn!: HTMLButtonElement;
   private rowMenu?: HTMLDivElement;
+  private fullWidth = false;
   private dragShift = false;
   private follow = true;
   private autoAdded = false;
@@ -177,6 +181,19 @@ export class WaveformView {
     this.copyBtn.onclick = () => {
       if (this.selected) void this.copySignalValue(this.selected);
     };
+    this.widthBtn = button('定宽 HEX', 'wave-btn', toolbar);
+    this.widthBtn.title = '十六进制值按端口位宽补前导零，便于对比定宽总线';
+    this.widthBtn.setAttribute('aria-pressed', 'false');
+    this.widthBtn.onclick = () => {
+      this.fullWidth = !this.fullWidth;
+      this.widthBtn.classList.toggle('active', this.fullWidth);
+      this.widthBtn.setAttribute('aria-pressed', String(this.fullWidth));
+      this.updateValues();
+      this.paint();
+    };
+    const csvBtn = button('导出 CSV', 'wave-btn', toolbar);
+    csvBtn.title = '导出所有已添加信号的变化时刻与值';
+    csvBtn.onclick = () => this.options.onExportCsv?.();
     const exportBtn = button('导出 PNG', 'wave-btn', toolbar);
     exportBtn.title = '把当前波形视图导出为 PNG 图片';
     exportBtn.onclick = () => this.options.onExportPng?.();
@@ -465,9 +482,38 @@ export class WaveformView {
     return ok;
   }
 
+  private valueText(sig: WaveSignal, bits: string): string {
+    const text = formatValue(bits, sig.var.width, sig.radix);
+    if (!this.fullWidth || sig.radix !== 'hex') return text;
+    const digits = Math.max(1, Math.ceil(sig.var.width / 4));
+    if (/^[0-9A-F]+$/.test(text)) return text.padStart(digits, '0');
+    return text;
+  }
+
   private signalValueAt(sig: WaveSignal, time: number): string {
     const bits = valueAtTime(this.data, sig.var, time);
-    return formatValue(bits, sig.var.width, sig.radix);
+    return this.valueText(sig, bits);
+  }
+
+  /** Export all added signals at every change time as CSV text. */
+  exportCsv(): string | null {
+    if (!this.signals.length || !this.data.headerDone) return null;
+    const max = this.data.maxTime;
+    const times = new Set<number>([0]);
+    if (max > 0) times.add(max);
+    for (const sig of this.signals) {
+      for (const change of this.data.changes.get(sig.var.id) ?? []) {
+        if (change.time >= 0 && change.time <= max) times.add(change.time);
+      }
+    }
+    const csvField = (value: string) => /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+    const lines = [['time_ns', ...this.signals.map(sig => sig.var.displayPath)].map(csvField).join(',')];
+    for (const time of [...times].sort((a, b) => a - b)) {
+      const timeNs = Number(((time * this.data.timescalePs) / 1000).toFixed(6));
+      const values = this.signals.map(sig => this.valueText(sig, valueAtTime(this.data, sig.var, time)));
+      lines.push([String(timeNs), ...values].map(csvField).join(','));
+    }
+    return '\uFEFF' + lines.join('\r\n') + '\r\n';
   }
 
   private async copySignalValue(sig: WaveSignal): Promise<void> {
@@ -633,7 +679,7 @@ export class WaveformView {
       const valueEl = row.querySelector<HTMLElement>('.wave-value');
       if (!valueEl) return;
       const bits = valueAtTime(this.data, sig.var, time);
-      const fullText = formatValue(bits, sig.var.width, sig.radix);
+      const fullText = this.valueText(sig, bits);
       let text = fullText;
       if (text.length > 24) text = text.slice(0, 23) + '…';
       valueEl.textContent = text;
@@ -802,7 +848,7 @@ export class WaveformView {
     this.hoverRow = row;
     const sig = this.signals[row];
     const bits = valueAtTime(this.data, sig.var, time);
-    const text = formatValue(bits, sig.var.width, sig.radix);
+    const text = this.valueText(sig, bits);
     this.tooltipEl.textContent = `${formatTicks(time, this.data.timescalePs)}  ${sig.var.displayPath} = ${text}`;
     this.tooltipEl.style.display = 'block';
     const wrapRect = this.canvasWrap.getBoundingClientRect();
@@ -1043,7 +1089,7 @@ export class WaveformView {
         ctx.stroke();
       }
       if (segW > 34) {
-        let text = formatValue(raw, v.width, sig.radix);
+        let text = this.valueText(sig, raw);
         ctx.font = '10px "Cascadia Code", "Consolas", "Liberation Mono", monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';

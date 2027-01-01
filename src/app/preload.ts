@@ -12,6 +12,7 @@ const api: IpcApi = {
   lastProject: () => ipcRenderer.invoke('project:last'),
   refreshProject: () => ipcRenderer.invoke('project:refresh'),
   readFile: (relPath) => ipcRenderer.invoke('project:readFile', relPath),
+  readFileOptional: (relPath) => ipcRenderer.invoke('project:readFileOptional', relPath),
   writeFile: (relPath, text) => ipcRenderer.invoke('project:writeFile', relPath, text),
   saveConfig: (config) => ipcRenderer.invoke('project:saveConfig', config),
   createFile: (relPath, text) => ipcRenderer.invoke('project:createFile', relPath, text),

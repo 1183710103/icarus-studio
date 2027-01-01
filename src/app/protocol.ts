@@ -5,6 +5,15 @@
 
 export type Standard = '2001' | '2005';
 
+export interface TimingSettings {
+  /** Quick-simulation clock period in nanoseconds (minimum 0.05 ns). */
+  clockPeriodNs: number;
+  /** Quick-simulation end time in nanoseconds. */
+  endNs: number;
+  /** Optional per-cell-type delay overrides in nanoseconds (50 ps step). */
+  delaysNs: Record<string, number>;
+}
+
 export interface LintSettings {
   mode: 'full' | 'quick';
   preset: 'default' | 'strict' | 'all';
@@ -38,6 +47,7 @@ export interface ProjectConfig {
   vcdDepth: number;
   synthesis: SynthesisSettings;
   lint: LintSettings;
+  timing: TimingSettings;
 }
 
 export interface FileNode {
@@ -243,6 +253,7 @@ export interface IpcApi {
   lastProject(): Promise<ProjectData | null>;
   refreshProject(): Promise<ProjectData>;
   readFile(relPath: string): Promise<string>;
+  readFileOptional(relPath: string): Promise<string | null>;
   writeFile(relPath: string, text: string): Promise<void>;
   saveConfig(config: ProjectConfig): Promise<ProjectData>;
   createFile(relPath: string, text?: string): Promise<ProjectData>;

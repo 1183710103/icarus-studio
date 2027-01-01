@@ -151,6 +151,16 @@ function registerIpc(): void {
     return readProjectFile(project.root, relPath);
   });
 
+  handle('project:readFileOptional', async (event, relPath: string): Promise<string | null> => {
+    const project = ensureProject();
+    try {
+      return await readProjectFile(project.root, relPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  });
+
   handle('project:writeFile', async (event, relPath: string, text: string): Promise<void> => {
     const project = ensureProject();
     await writeProjectFile(project.root, relPath, text);

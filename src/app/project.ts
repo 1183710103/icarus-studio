@@ -5,7 +5,7 @@
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings } from './protocol';
+import type { FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings } from './protocol';
 
 export const CONFIG_FILE = 'ivstudio.json';
 const SKIP_DIRS = new Set([
@@ -47,7 +47,25 @@ export function defaultConfig(name = ''): ProjectConfig {
     vcdDepth: 0,
     synthesis: { template: 'rtl-debug', script: '', top: '' },
     lint: { mode: 'full', preset: 'strict', extra: '' },
+    timing: { clockPeriodNs: 1, endNs: 100, delaysNs: {} },
   };
+}
+
+function normalizeTiming(raw: unknown): TimingSettings {
+  const input = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+  const rawPeriod = Number(input.clockPeriodNs);
+  const period = Number.isFinite(rawPeriod) ? Math.min(1e6, Math.max(0.05, Math.round(rawPeriod * 1000) / 1000)) : 1;
+  const rawEnd = Number(input.endNs);
+  const end = Number.isFinite(rawEnd) ? Math.min(1e7, Math.max(period, Math.round(rawEnd * 1000) / 1000)) : Math.max(period, 100);
+  const delaysNs: Record<string, number> = {};
+  if (input.delaysNs && typeof input.delaysNs === 'object' && !Array.isArray(input.delaysNs)) {
+    for (const [type, rawDelay] of Object.entries(input.delaysNs as Record<string, unknown>)) {
+      const delay = Number(rawDelay);
+      if (!type || !Number.isFinite(delay) || delay < 0 || delay > 1e6) continue;
+      delaysNs[type] = Math.round(delay * 1000) / 1000;
+    }
+  }
+  return { clockPeriodNs: period, endNs: end, delaysNs };
 }
 
 function normalizeLint(raw: unknown): LintSettings {
@@ -96,6 +114,7 @@ function normalizeConfig(raw: unknown, fallbackName: string): ProjectConfig {
     vcdDepth: Number.isInteger(depth) && depth >= 0 ? depth : 0,
     synthesis: normalizeSynthesis(input.synthesis),
     lint: normalizeLint(input.lint),
+    timing: normalizeTiming(input.timing),
   };
 }
 
@@ -268,4 +287,4 @@ export function compileFileList(config: ProjectConfig, verilogFiles: string[]): 
 }
 
 // Exported for tests.
-export { normalizeConfig, readJsonProxy, fsConstants };
+export { normalizeConfig, normalizeTiming, readJsonProxy, fsConstants };

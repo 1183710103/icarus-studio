@@ -165,6 +165,58 @@ export function parseExpectedBits(rawInput: string, width: number): string {
   return bits;
 }
 
+export interface ParsedExpected {
+  /** Concrete expected bits (wildcard bits normalized to 0). */
+  bits: string;
+  /** Compare mask: 1 = compare, 0 = ignore (wildcard). */
+  mask: string;
+}
+
+/**
+ * Parse an expected output value with optional wildcard bits.
+ * Binary values may contain x/z/? for ignored bits; hex wildcards x/z/? ignore
+ * the whole hex nibble. Unprefixed values are hex unless they are 0/1/x/z/?
+ * whose length equals the port width (then binary).
+ */
+export function parseExpectedSpec(rawInput: string, width: number): ParsedExpected {
+  if (!Number.isInteger(width) || width <= 0) throw new Error(`位宽无效：${width}`);
+  let raw = rawInput.trim().replace(/[\s_:]+/g, '');
+  if (!raw) throw new Error('期望值为空');
+  let mode: 'hex' | 'bin';
+  if (/^0x/i.test(raw)) { mode = 'hex'; raw = raw.slice(2); }
+  else if (/^0b/i.test(raw)) { mode = 'bin'; raw = raw.slice(2); }
+  else mode = (/^[01xz?]+$/i.test(raw) && raw.length === width) ? 'bin' : 'hex';
+  if (!raw) throw new Error('期望值为空');
+  let bits = '';
+  let mask = '';
+  if (mode === 'bin') {
+    if (!/^[01xz?]+$/i.test(raw)) throw new Error('二进制期望值只能包含 0/1/x/z/?');
+    for (const ch of raw.toLowerCase()) {
+      if (ch === 'x' || ch === 'z' || ch === '?') { bits += '0'; mask += '0'; }
+      else { bits += ch; mask += '1'; }
+    }
+  } else {
+    if (!/^[0-9a-fxz?]+$/i.test(raw)) throw new Error('十六进制期望值只能包含 0-9/a-f/x/z/?');
+    for (const ch of raw.toLowerCase()) {
+      if (ch === 'x' || ch === 'z' || ch === '?') { bits += '0000'; mask += '0000'; }
+      else { bits += hexToExpectedBits(ch); mask += '1111'; }
+    }
+  }
+  if (bits.length < width) {
+    const pad = width - bits.length;
+    return { bits: '0'.repeat(pad) + bits, mask: '1'.repeat(pad) + mask };
+  }
+  if (bits.length > width) {
+    const extraBits = bits.slice(0, bits.length - width);
+    const extraMask = mask.slice(0, bits.length - width);
+    if (/^0+$/.test(extraBits)) return { bits: bits.slice(bits.length - width), mask: mask.slice(mask.length - width) };
+    // Allow leading wildcard nibbles to be dropped when they only ignore bits.
+    if (/^0+$/.test(extraMask)) return { bits: bits.slice(bits.length - width), mask: mask.slice(mask.length - width) };
+    throw new Error(`期望值超出端口位宽 ${width}`);
+  }
+  return { bits, mask };
+}
+
 export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[] {
   const errors: string[] = [];
   if (!stimulus.top || !/^[A-Za-z_][A-Za-z0-9_$]*$/.test(stimulus.top)) errors.push('顶层模块名无效');
@@ -231,7 +283,7 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
     const raw = expect[port.name];
     if (typeof raw !== 'string' || !raw.trim()) continue;
     try {
-      parseExpectedBits(raw, port.width);
+      parseExpectedSpec(raw, port.width);
     } catch (error) {
       errors.push(`输出端口「${port.name}」期望值无效：${(error as Error).message}`);
     }
@@ -305,6 +357,7 @@ export interface OutputCompareResult {
   ok: boolean;
   expected: string;
   actual: string;
+  mask: string;
   diff: string;
   error?: string;
 }
@@ -322,14 +375,16 @@ function normalizeActualBits(actual: string, width: number): string | null {
 }
 
 /** Compare an expected output bit string against an actual output bit string. */
-export function compareOutputBits(expected: string, actualRaw: string): OutputCompareResult {
+export function compareOutputBits(expected: string, actualRaw: string, mask?: string): OutputCompareResult {
   const width = expected.length;
+  const normalizedMask = (mask && mask.length === width ? mask : '1'.repeat(width)).replace(/[^01]/g, '0');
   const actual = normalizeActualBits(actualRaw, width);
   if (actual === null) {
     return {
       ok: false,
       expected,
       actual: actualRaw,
+      mask: normalizedMask,
       diff: '1'.repeat(width),
       error: `实际值位宽或字符无效（期望 ${width} 位）`,
     };
@@ -339,7 +394,7 @@ export function compareOutputBits(expected: string, actualRaw: string): OutputCo
   for (let i = 0; i < width; i += 1) {
     const exp = expected[i]?.toLowerCase() ?? '0';
     const act = actual[i];
-    const compare = exp !== 'x' && exp !== 'z';
+    const compare = normalizedMask[i] === '1' && exp !== 'x' && exp !== 'z';
     if (compare && act !== exp) {
       diff += '1';
       mismatch = true;
@@ -347,7 +402,7 @@ export function compareOutputBits(expected: string, actualRaw: string): OutputCo
       diff += '0';
     }
   }
-  return { ok: !mismatch, expected, actual, diff };
+  return { ok: !mismatch, expected, actual, mask: normalizedMask, diff };
 }
 
 /** Validate and generate a standalone Verilog-2005 testbench for the stimulus. */
@@ -442,11 +497,19 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
   const expect = stimulus.expect ?? {};
   const checkedOutputs = ports
     .filter(port => port.direction === 'output' && typeof expect[port.name] === 'string' && expect[port.name].trim() !== '')
-    .map(port => ({ port, bits: parseExpectedBits(expect[port.name], port.width) }));
+    .map(port => ({ port, spec: parseExpectedSpec(expect[port.name], port.width) }));
   if (checkedOutputs.length) {
     lines.push(`    #${formatNs(remaining)};`);
-    for (const { port, bits } of checkedOutputs) {
-      lines.push(`    if (${port.name} === ${literal(port.width, bits)})`);
+    for (const { port, spec } of checkedOutputs) {
+      const bits = spec.bits;
+      const allCompare = /^1+$/.test(spec.mask);
+      if (allCompare) {
+        lines.push(`    if (${port.name} === ${literal(port.width, bits)})`);
+      } else {
+        const maskLiteral = literal(port.width, spec.mask);
+        const bitsLiteral = literal(port.width, bits);
+        lines.push(`    if ((${port.name} & ${maskLiteral}) === (${bitsLiteral} & ${maskLiteral}))`);
+      }
       lines.push(`      $display("@@STIMEXP PASS ${port.name} %b", ${port.name});`);
       lines.push('    else');
       lines.push(`      $display("@@STIMEXP FAIL ${port.name} ${bits} %b", ${port.name});`);

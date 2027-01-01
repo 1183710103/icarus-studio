@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   coerceStimulus, defaultStimulus, defaultTbModuleName, formatNs, generateTestbench,
-  isClockPort, parseExpectedBits, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
+  isClockPort, parseExpectedBits, parseExpectedSpec, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
 import { extractTopPorts } from '../src/app/ports';
 import { loadProject } from '../src/app/project';
@@ -206,11 +206,15 @@ async function main(): Promise<void> {
     assert.throws(() => parseExpectedBits('0xzz', 8), /期望值/);
     assert.throws(() => parseExpectedBits('0x1ff', 8), /超出端口位宽/);
     assert.throws(() => parseExpectedBits('0b102', 8), /只能包含 0\/1/);
+    assert.deepEqual(parseExpectedSpec('0b100?', 4), { bits: '1000', mask: '1110' });
+    assert.deepEqual(parseExpectedSpec('0b1x0z', 4), { bits: '1000', mask: '1010' });
+    assert.deepEqual(parseExpectedSpec('0x?f', 8), { bits: '00001111', mask: '00001111' });
+    assert.deepEqual(parseExpectedSpec('0f', 8), { bits: '00001111', mask: '11111111' });
 
     const base = defaultStimulus('adder', PORTS);
     assert.deepEqual(base.expect, {});
     const bad = defaultStimulus('adder', PORTS);
-    bad.expect = { sum: '0xzz' };
+    bad.expect = { sum: '0xgg' };
     assert.ok(validateStimulus(bad, PORTS).some(e => e.includes('输出端口「sum」期望值无效')), validateStimulus(bad, PORTS).join('\n'));
     const merged = coerceStimulus({
       stopTime: 50,
@@ -243,6 +247,26 @@ async function main(): Promise<void> {
       const fail = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
       assert.equal(fail.status, 0, fail.stdout + fail.stderr);
       assert.match(fail.stdout, /@@STIMEXP FAIL sum 111111111 000000000/);
+
+      // Wildcard bits (x/z/?) are ignored in the generated comparison.
+      stimulus.expect = { sum: '0b00000000x' };
+      const tbMaskPass = generateTestbench(stimulus, PORTS);
+      assert.match(tbMaskPass.source, /if \(\(sum & 9'b111111110\) === \(9'b000000000 & 9'b111111110\)\)/);
+      await writeFile(path.join(dir, 'tb.v'), tbMaskPass.source);
+      const compiledMaskPass = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_adder', '-o', 'sim.vvp', 'adder.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiledMaskPass.status, 0, compiledMaskPass.stdout + compiledMaskPass.stderr);
+      const maskPass = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(maskPass.status, 0, maskPass.stdout + maskPass.stderr);
+      assert.match(maskPass.stdout, /@@STIMEXP PASS sum 000000000/);
+
+      stimulus.expect = { sum: '0b00000001x' };
+      const tbMaskFail = generateTestbench(stimulus, PORTS);
+      await writeFile(path.join(dir, 'tb.v'), tbMaskFail.source);
+      const compiledMaskFail = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_adder', '-o', 'sim.vvp', 'adder.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiledMaskFail.status, 0, compiledMaskFail.stdout + compiledMaskFail.stderr);
+      const maskFail = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(maskFail.status, 0, maskFail.stdout + maskFail.stderr);
+      assert.match(maskFail.stdout, /@@STIMEXP FAIL sum 000000010 000000000/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

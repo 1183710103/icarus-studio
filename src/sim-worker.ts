@@ -12,12 +12,13 @@ export interface View {
 }
 type Mutation =
   | { type: 'deposits'; events: import('./memory').Deposit[] }
-  | { type: 'load'; design: Design; timing: Timing }
+  | { type: 'load'; design: Design; timing: Timing; delays?: Record<string, number> }
   | { type: 'edit'; id: string; time: number; value: Vector; duration: Duration }
   | { type: 'delay'; cell: string; delay: number }
   | { type: 'delays'; values: Record<string, number> }
   | { type: 'clock'; id: string; period?: number }
-  | { type: 'timing'; timing: Timing; resetInputs: boolean };
+  | { type: 'timing'; timing: Timing; resetInputs: boolean }
+  | { type: 'config'; timing: Timing; delays: Record<string, number> };
 export type Request = { version: number; view: View; mutation?: Mutation };
 export interface Frame {
   version: number;
@@ -98,6 +99,7 @@ worker.onmessage = ({ data }: MessageEvent<Request>) => {
         simulation = undefined;
         simulation = new Simulation(command.design, command.timing);
         if (previous?.design.root === command.design.root) simulation.reuseInputs(previous);
+        if (command.delays) simulation.setDelays(command.delays);
         break;
       }
       case 'deposits': simulation?.replaceDeposits(command.events); break;
@@ -106,6 +108,12 @@ worker.onmessage = ({ data }: MessageEvent<Request>) => {
       case 'delays': simulation?.setDelays(command.values); break;
       case 'clock': simulation?.setClock(command.id, command.period); break;
       case 'timing': simulation?.setTiming(command.timing, command.resetInputs); break;
+      case 'config':
+        if (simulation) {
+          simulation.setDelays(command.delays);
+          simulation.setTiming(command.timing, false);
+        }
+        break;
     }
     schedule();
   } catch (error) {

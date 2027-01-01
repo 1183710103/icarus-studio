@@ -6,7 +6,7 @@ import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
 import './style.css';
 import type {
   AppInfo, BreakpointInput, BufferInput, Diagnostic, FileNode, PortInfo, ProjectConfig,
-  ProjectData, SimEvent, SimState, SimTree, StopInfo, SynthResult,
+  ProjectData, SimEvent, SimState, SimTree, StopInfo, SynthResult, TimingSettings,
 } from './protocol';
 import { WaveformView } from './waveform';
 import { formatValue } from './vcd';
@@ -17,7 +17,7 @@ import {
 } from './synthesis';
 import {
   coerceStimulus, compareOutputBits, defaultStimulus, formatBitsDisplay, formatNs, generateTestbench,
-  parseExpectedBits, uniqueTbModuleName, validateStimulus, type Stimulus,
+  parseExpectedSpec, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from './stimulus';
 import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
@@ -304,6 +304,7 @@ interface StimCheckResult {
   ok: boolean;
   expectedBits: string;
   actualBits: string;
+  maskBits: string;
   diffBits: string;
   error?: string;
 }
@@ -928,6 +929,7 @@ async function saveSettingsDialog(event: Event): Promise<void> {
     autoVcd: $input('set-autovcd').checked,
     vcdDepth: clamp(Number.parseInt($input('set-vcddepth').value, 10) || 0, 0, 32),
     synthesis: project.config.synthesis,
+    timing: project.config.timing,
     lint: {
       mode: $select('set-lint-mode').value === 'quick' ? 'quick' : 'full',
       preset: $select('set-lint-preset').value === 'default' ? 'default'
@@ -1659,6 +1661,22 @@ async function exportWaveformPng(): Promise<void> {
   }
 }
 
+async function exportWaveformCsv(): Promise<void> {
+  const text = waveView.exportCsv();
+  if (!text) { showToast('当前没有可导出的波形信号', 'error'); return; }
+  try {
+    const saved = await api.saveFile({
+      title: '导出波形 CSV',
+      defaultPath: `${project?.name ?? 'waveform'}-waveform.csv`,
+      filters: [{ name: 'CSV 文件', extensions: ['csv'] }],
+      text,
+    });
+    if (saved) showToast(`已导出波形 CSV：${saved}`, 'success');
+  } catch (error) {
+    showToast(`导出波形 CSV 失败：${errorText(error)}`, 'error');
+  }
+}
+
 function openWaveAddDialog(): void {
   $input('wave-add-search').value = '';
   renderWaveAddList();
@@ -2135,9 +2153,11 @@ async function loadStimulusPorts(): Promise<void> {
     let raw: unknown = null;
     let loadedFromFile = false;
     try {
-      const text = await api.readFile(`stimulus/${top}.ivstim`);
-      raw = JSON.parse(text);
-      loadedFromFile = true;
+      const text = await api.readFileOptional(`stimulus/${top}.ivstim`);
+      if (text !== null) {
+        raw = JSON.parse(text);
+        loadedFromFile = true;
+      }
     } catch { raw = null; }
     stimPorts = ports;
     stimLoadedTop = top;
@@ -2176,10 +2196,10 @@ function stimSummaryForPort(port: PortInfo): string {
     const raw = stimModel?.expect?.[port.name]?.trim();
     if (!raw) return '输出观测';
     try {
-      const bits = parseExpectedBits(raw, port.width);
+      const spec = parseExpectedSpec(raw, port.width);
       const check = stimCheckResults.get(port.name);
       if (check) return check.ok ? '通过' : '不匹配';
-      return `期望 ${formatBitsDisplay(bits)}`;
+      return `期望 ${formatBitsDisplay(spec.bits)}`;
     } catch {
       return '期望值无效';
     }
@@ -2319,7 +2339,7 @@ function renderStimEditor(): void {
     input.className = 'text-input mono stim-expect-input';
     input.spellcheck = false;
     input.autocomplete = 'off';
-    input.placeholder = '例如 0x69c4… 或 0b1010…';
+    input.placeholder = '例如 0x69c4… 或 0b1010…（x/?: 忽略位）';
     input.value = stimModel.expect?.[port.name] ?? '';
     input.addEventListener('input', () => {
       if (!stimModel) return;
@@ -2333,13 +2353,14 @@ function renderStimEditor(): void {
     field.append(input);
     row.append(field);
     container.append(row);
-    container.append(el('div', 'stim-hint', '不带前缀默认按十六进制解析；纯 0/1 且长度等于位宽时按二进制解析；也可显式使用 0x / 0b 前缀。比较在结束时间进行，结果会显示在左侧端口列表与下方。'));
+    container.append(el('div', 'stim-hint', '不带前缀默认按十六进制解析；纯 0/1 且长度等于位宽时按二进制解析；也可显式使用 0x / 0b 前缀。二进制中的 x/z/? 或十六进制中的 x/? 表示忽略对应位，比较在结束时间进行，结果会显示在左侧端口列表与下方。'));
     const check = stimCheckResults.get(port.name);
     if (check) {
       const box = el('div', `stim-check-result ${check.ok ? 'ok' : 'fail'}`);
       box.append(el('div', 'stim-check-title', check.ok ? '输出比较通过' : '输出比较不匹配'));
       if (check.error) box.append(el('div', 'stim-check-line', check.error));
       if (check.expectedBits) box.append(el('div', 'stim-check-line', `期望 HEX：${formatBitsDisplay(check.expectedBits)}`));
+      if (check.maskBits && !/^1+$/.test(check.maskBits)) box.append(el('div', 'stim-check-line', `比较掩码 HEX：${formatBitsDisplay(check.maskBits)}`));
       if (check.actualBits) box.append(el('div', 'stim-check-line', `实际 HEX：${formatBitsDisplay(check.actualBits)}`));
       if (!check.ok && check.diffBits) {
         box.append(el('div', 'stim-check-line', `差异 HEX：${formatBitsDisplay(check.diffBits)}`));
@@ -2627,25 +2648,30 @@ function handleStimCheckLine(line: string): void {
   if (status === 'PASS') {
     const actualBits = match[3] ?? '';
     const raw = stimModel?.expect?.[portName]?.trim() ?? '';
-    let expectedBits = '';
-    try { expectedBits = parseExpectedBits(raw, port.width); } catch { /* ignore */ }
-    if (!expectedBits) return;
-    const cmp = compareOutputBits(expectedBits, actualBits);
+    let spec: { bits: string; mask: string } | null = null;
+    try { spec = parseExpectedSpec(raw, port.width); } catch { /* ignore */ }
+    if (!spec) return;
+    const cmp = compareOutputBits(spec.bits, actualBits, spec.mask);
     stimCheckResults.set(portName, {
       ok: cmp.ok,
-      expectedBits,
+      expectedBits: spec.bits,
       actualBits: cmp.actual,
+      maskBits: spec.mask,
       diffBits: cmp.diff,
       error: cmp.error,
     });
   } else {
     const expectedBits = match[3] ?? '';
     const actualBits = match[4] ?? '';
-    const cmp = compareOutputBits(expectedBits, actualBits);
+    const raw = stimModel?.expect?.[portName]?.trim() ?? '';
+    let mask = '1'.repeat(port.width);
+    try { mask = parseExpectedSpec(raw, port.width).mask; } catch { /* default full compare */ }
+    const cmp = compareOutputBits(expectedBits, actualBits, mask);
     stimCheckResults.set(portName, {
       ok: false,
       expectedBits,
       actualBits: cmp.actual,
+      maskBits: cmp.mask,
       diffBits: cmp.diff,
       error: cmp.error,
     });
@@ -2665,11 +2691,17 @@ function finishStimulusChecks(): void {
   for (const port of outputPorts) {
     if (stimCheckResults.has(port.name)) continue;
     let expectedBits = '';
-    try { expectedBits = parseExpectedBits(expect[port.name], port.width); } catch { /* validation handles */ }
+    let maskBits = '1'.repeat(port.width);
+    try {
+      const spec = parseExpectedSpec(expect[port.name], port.width);
+      expectedBits = spec.bits;
+      maskBits = spec.mask;
+    } catch { /* validation handles */ }
     stimCheckResults.set(port.name, {
       ok: false,
       expectedBits,
       actualBits: '',
+      maskBits,
       diffBits: '',
       error: '仿真未输出比较结果（可能编译失败或未运行到结束时间）',
     });
@@ -3116,6 +3148,7 @@ async function init(): Promise<void> {
   waveView = new WaveformView($('wave-view'), {
     onRequestAddSignal: openWaveAddDialog,
     onExportPng: () => { void exportWaveformPng(); },
+    onExportCsv: () => { void exportWaveformCsv(); },
     notify: (message, kind) => showToast(message, kind ?? 'success'),
     onDropSignal: (name, added) => {
       if (!added) showToast(`无法添加波形信号：${name}（当前没有波形数据）`, 'error');
@@ -3132,6 +3165,12 @@ async function init(): Promise<void> {
     notify: (message, kind) => showToast(message, kind),
     setStatus: () => { /* netlist toolbar shows its own status */ },
     log: (text, kind) => appendConsole(text, kind === 'stderr' ? 'stderr' : 'sys'),
+    saveTiming: async (timing: TimingSettings) => {
+      if (!project) throw new Error('尚未打开项目');
+      const updated = await api.saveConfig({ ...project.config, timing });
+      project = updated;
+      projectModules = [...updated.modules];
+    },
   });
   bindEditor();
   registerLanguageProviders();

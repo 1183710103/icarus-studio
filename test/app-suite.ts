@@ -11,7 +11,7 @@ import {
 } from '../src/app/vcd';
 import { parseIcarusDiagnostics } from '../src/app/iverilog';
 import {
-  compileFileList, createProjectFile, defaultConfig, loadProject, pickDefaultTop,
+  compileFileList, createProjectFile, defaultConfig, loadProject, normalizeTiming, pickDefaultTop,
   safeResolve, saveProjectConfig,
 } from '../src/app/project';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
@@ -227,6 +227,7 @@ async function main(): Promise<void> {
       assert.deepEqual(project.modules, ['alu', 'tb_alu']);
       assert.equal(project.config.top, 'tb_alu');
       assert.equal(project.config.standard, '2005');
+      assert.deepEqual(project.config.timing, { clockPeriodNs: 1, endNs: 100, delaysNs: {} });
       assert.equal(pickDefaultTop(['a', 'b']), '');
       assert.equal(pickDefaultTop(['foo', 'tb_foo']), 'tb_foo');
       assert.equal(pickDefaultTop(['tb', 'tb2']), 'tb');
@@ -243,9 +244,13 @@ async function main(): Promise<void> {
       const updated = await saveProjectConfig(dir, {
         ...project.config, standard: '2001', top: 'alu',
         includes: ['rtl'], defines: ['SIM=1'], plusargs: ['+HEX=1'], files: ['rtl/alu.v'], autoVcd: false, vcdDepth: 2,
+        timing: { clockPeriodNs: 10, endNs: 250, delaysNs: { '$_XOR_': 0.5 } },
       }, project.verilogFiles, project.modules);
       assert.equal(updated.hasProjectFile, true);
       assert.equal(updated.config.top, 'alu');
+      assert.deepEqual(updated.config.timing, { clockPeriodNs: 10, endNs: 250, delaysNs: { '$_XOR_': 0.5 } });
+      assert.deepEqual(normalizeTiming({ clockPeriodNs: 0, endNs: -5, delaysNs: { ok: 1.25, bad: -1, nan: 'x' } }),
+        { clockPeriodNs: 0.05, endNs: 0.05, delaysNs: { ok: 1.25 } });
       const raw = JSON.parse(await readFile(path.join(dir, 'ivstudio.json'), 'utf8'));
       assert.equal(raw.standard, '2001');
       assert.deepEqual(raw.plusargs, ['+HEX=1']);

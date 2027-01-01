@@ -13,7 +13,8 @@ import { criticalPath } from '../critical-path';
 import { errorMessage, translate, type Message } from '../i18n';
 import type { Frame, Request } from '../sim-worker';
 import type { Netlist } from '../protocol';
-import type { ProjectData, SynthResult, SynthStats } from './protocol';
+import type { ProjectData, SynthResult, SynthStats, TimingSettings } from './protocol';
+import { defaultDelay } from '../simulation';
 import { formatTimePs } from './vcd';
 
 export interface NetlistControllerOptions {
@@ -21,12 +22,16 @@ export interface NetlistControllerOptions {
   notify(message: string, kind?: 'info' | 'success' | 'error'): void;
   setStatus(text: string, kind?: 'ok' | 'error' | ''): void;
   log(text: string, kind?: 'sys' | 'stderr'): void;
+  saveTiming(timing: TimingSettings): Promise<void>;
 }
 
 const STEP_PS = 50;
-const PERIOD = 20;
-const END = 2000;
+const TICKS_PER_NS = 1000 / STEP_PS;
 const INTERACTIVE_MAX_PARTS = 20000;
+
+function formatDelayNs(ns: number): string {
+  return String(Number(ns.toFixed(3)));
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -75,6 +80,11 @@ export class NetlistController {
   private playTimer: ReturnType<typeof setInterval> | undefined;
   private readonly palette = { ...defaultPalette };
   private cellDelays = new Map<string, number>();
+  private timingConfig: TimingSettings = { clockPeriodNs: 1, endNs: 100, delaysNs: {} };
+  private periodTicks = 20;
+  private endTicks = 2000;
+  private criticalTicks: number | undefined;
+  private criticalLevels: number | undefined;
   private selectedPart: Part | null = null;
   private selectedSignal: Signal | null = null;
   private criticalEnabled = false;
@@ -92,6 +102,7 @@ export class NetlistController {
     );
     this.bindToolbar();
     this.bindSideTabs();
+    this.bindTimingDialog();
   }
 
   hasDesign(): boolean {
@@ -114,6 +125,136 @@ export class NetlistController {
       criticalBtn.setAttribute('aria-pressed', String(this.criticalEnabled));
       this.refreshCriticalPath();
     };
+    byId<HTMLButtonElement>('netlist-timing').onclick = () => { this.openTimingDialog(); };
+  }
+
+  private bindTimingDialog(): void {
+    const dialog = byId<HTMLDialogElement>('timing-dialog');
+    byId('timing-close').onclick = () => dialog.close();
+    byId('timing-cancel').onclick = () => dialog.close();
+    byId('timing-reset').onclick = () => this.resetTimingDialog();
+    byId<HTMLFormElement>('timing-form').onsubmit = event => { void this.applyTimingDialog(event); };
+  }
+
+  private openTimingDialog(): void {
+    if (!this.design) return;
+    const dialog = byId<HTMLDialogElement>('timing-dialog');
+    byId<HTMLInputElement>('timing-period').value = formatDelayNs(this.timingConfig.clockPeriodNs);
+    byId<HTMLInputElement>('timing-end').value = formatDelayNs(this.timingConfig.endNs);
+    byId('timing-error').textContent = '';
+    const list = byId('timing-cell-list');
+    list.replaceChildren();
+    const counts = new Map<string, number>();
+    for (const cell of this.design.cells) counts.set(cell.type, (counts.get(cell.type) ?? 0) + 1);
+    const entries = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    for (const [type, count] of entries) {
+      const defNs = defaultDelay(type) * STEP_PS / 1000;
+      const curTicks = this.cellDelays.get(type) ?? defaultDelay(type);
+      const row = makeEl('div', 'timing-cell-row');
+      row.dataset.type = type;
+      row.dataset.defaultNs = String(defNs);
+      const name = makeEl('span', 'timing-cell-name', type);
+      name.title = type;
+      const countEl = makeEl('span', 'timing-cell-count', `×${count}`);
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.className = 'text-input mono timing-cell-input';
+      input.min = '0';
+      input.max = '1000000';
+      input.step = '0.05';
+      input.value = formatDelayNs(curTicks * STEP_PS / 1000);
+      input.title = `默认 ${formatDelayNs(defNs)} ns`;
+      const def = makeEl('span', 'timing-cell-default', `默认 ${formatDelayNs(defNs)} ns`);
+      row.append(name, countEl, input, def);
+      list.append(row);
+    }
+    if (!entries.length) list.append(makeEl('div', 'netlist-empty', '此网表没有可配置的单元。'));
+    byId('timing-summary').textContent = this.timingSummaryText();
+    dialog.showModal();
+  }
+
+  private timingSummaryText(): string {
+    const format = (ticks: number) => formatTimePs(ticks * STEP_PS);
+    if (this.criticalTicks === undefined) {
+      return `时钟周期 ${format(this.periodTicks)}，结束时间 ${format(this.endTicks)}；当前没有可分析的关键路径。`;
+    }
+    return `当前估算：关键路径 ${format(this.criticalTicks)} · ${this.criticalLevels ?? '—'} 级，` +
+      `时钟周期 ${format(this.periodTicks)}，余量 ${this.slackText(this.criticalTicks)}，` +
+      `最长逻辑级数 ${this.logicDepth ?? '—'}。修改后点击「应用」生效。`;
+  }
+
+  private resetTimingDialog(): void {
+    byId<HTMLInputElement>('timing-period').value = '1';
+    byId<HTMLInputElement>('timing-end').value = '100';
+    byId('timing-error').textContent = '';
+    byId('timing-cell-list').querySelectorAll<HTMLElement>('.timing-cell-row').forEach(row => {
+      const input = row.querySelector<HTMLInputElement>('.timing-cell-input');
+      if (input) input.value = row.dataset.defaultNs ?? '1';
+    });
+  }
+
+  private async applyTimingDialog(event: Event): Promise<void> {
+    event.preventDefault();
+    if (!this.design) return;
+    const errorEl = byId('timing-error');
+    errorEl.textContent = '';
+    const period = Number(byId<HTMLInputElement>('timing-period').value);
+    const end = Number(byId<HTMLInputElement>('timing-end').value);
+    if (!Number.isFinite(period) || period < 0.05 || period > 1e6) {
+      errorEl.textContent = '时钟周期必须在 0.05 ns 到 1000000 ns 之间';
+      return;
+    }
+    if (!Number.isFinite(end) || end < period || end > 1e7) {
+      errorEl.textContent = '结束时间必须不小于时钟周期且不超过 10000000 ns';
+      return;
+    }
+    const delaysNs: Record<string, number> = {};
+    for (const row of byId('timing-cell-list').querySelectorAll<HTMLElement>('.timing-cell-row')) {
+      const type = row.dataset.type;
+      if (!type) continue;
+      const input = row.querySelector<HTMLInputElement>('.timing-cell-input');
+      const raw = input?.value.trim() || row.dataset.defaultNs || '0';
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0 || value > 1e6) {
+        errorEl.textContent = `单元 ${type} 的延时必须在 0 到 1000000 ns 之间`;
+        return;
+      }
+      const ticks = Math.round(value * TICKS_PER_NS);
+      if (ticks !== defaultDelay(type)) delaysNs[type] = Math.round(ticks * STEP_PS) / 1000;
+    }
+    const timing: TimingSettings = {
+      clockPeriodNs: Math.round(period * 1000) / 1000,
+      endNs: Math.round(end * 1000) / 1000,
+      delaysNs,
+    };
+    try {
+      await this.options.saveTiming(timing);
+    } catch (error) {
+      errorEl.textContent = errorText(error);
+      return;
+    }
+    this.applyTimingConfig(timing);
+    this.updateCriticalMetrics();
+    this.renderStats();
+    this.syncRuntimeTiming();
+    byId<HTMLDialogElement>('timing-dialog').close();
+    this.options.notify('时序设置已保存并应用', 'success');
+  }
+
+  private syncRuntimeTiming(): void {
+    const input = byId<HTMLInputElement>('netlist-time');
+    input.max = String(this.endTicks);
+    if (this.cursor > this.endTicks) this.cursor = this.endTicks;
+    input.value = String(this.cursor);
+    this.updateTimeLabel();
+    if (this.interactive && this.worker) {
+      this.sendRequest({
+        type: 'config',
+        timing: { period: this.periodTicks, end: this.endTicks },
+        delays: Object.fromEntries(this.cellDelays),
+      });
+    }
+    this.refreshCriticalPath();
   }
 
   private bindSideTabs(): void {
@@ -147,6 +288,8 @@ export class NetlistController {
     this.signalsById.clear();
     this.interactive = false;
     this.criticalEnabled = false;
+    this.criticalTicks = undefined;
+    this.criticalLevels = undefined;
     const criticalBtn = byId<HTMLButtonElement>('netlist-critical');
     criticalBtn.setAttribute('aria-pressed', 'false');
     criticalBtn.disabled = true;
@@ -166,6 +309,7 @@ export class NetlistController {
     const interactive = hasDesign && this.interactive;
     byId<HTMLInputElement>('netlist-time').disabled = !interactive;
     byId<HTMLButtonElement>('netlist-play').disabled = !interactive;
+    byId<HTMLButtonElement>('netlist-timing').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-fit').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-zoom-in').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-zoom-out').disabled = !hasDesign;
@@ -179,7 +323,7 @@ export class NetlistController {
     }
   }
 
-  loadResult(result: SynthResult, templateLabel: string, _project: ProjectData): boolean {
+  loadResult(result: SynthResult, templateLabel: string, project: ProjectData): boolean {
     if (!result.ok || !result.netlistJson || !result.top) return false;
     let parsed: unknown;
     try {
@@ -205,7 +349,6 @@ export class NetlistController {
     this.top = result.top;
     this.templateLabel = templateLabel;
     this.stats = result.stats ?? null;
-    this.logicDepth = this.computeLogicDepth(design);
     this.version = 0;
     this.frame = undefined;
     this.pendingFrame = undefined;
@@ -219,7 +362,8 @@ export class NetlistController {
     for (const signal of design.signals) this.signalsById.set(signal.id, signal);
     this.totalParts = design.scopes.reduce((sum, scope) => sum + scope.parts.length, 0);
     this.interactive = this.totalParts <= INTERACTIVE_MAX_PARTS;
-    this.cellDelays = new Map();
+    this.applyTimingConfig(project.config.timing ?? { clockPeriodNs: 1, endNs: 100, delaysNs: {} });
+    this.updateCriticalMetrics();
     this.criticalEnabled = false;
     const criticalBtn = byId<HTMLButtonElement>('netlist-critical');
     criticalBtn.setAttribute('aria-pressed', 'false');
@@ -229,7 +373,7 @@ export class NetlistController {
 
     this.setToolbarEnabled(true);
     const timeInput = byId<HTMLInputElement>('netlist-time');
-    timeInput.max = String(END);
+    timeInput.max = String(this.endTicks);
     timeInput.value = '0';
     this.updateTimeLabel();
     byId('netlist-play').textContent = '播放';
@@ -240,7 +384,11 @@ export class NetlistController {
 
     if (this.interactive) {
       this.ensureWorker();
-      this.sendRequest({ type: 'load', design, timing: { period: PERIOD, end: END } });
+      this.sendRequest({
+        type: 'load', design,
+        timing: { period: this.periodTicks, end: this.endTicks },
+        delays: Object.fromEntries(this.cellDelays),
+      });
       this.setNetlistStatus('快速仿真：加载中…');
     } else {
       this.setNetlistStatus(`设计较大（${this.totalParts} 个图元），已关闭交互快速仿真`, '');
@@ -249,11 +397,40 @@ export class NetlistController {
     return true;
   }
 
-  private computeLogicDepth(design: Design): number | undefined {
-    const root = design.scopes.find(scope => scope.id === design.root);
-    if (!root) return undefined;
-    const analysis = criticalPath(design, root, new Map(), { unitDelays: true });
-    return 'path' in analysis ? analysis.path.levels : undefined;
+  private applyTimingConfig(timing: TimingSettings): void {
+    this.timingConfig = {
+      clockPeriodNs: timing.clockPeriodNs,
+      endNs: timing.endNs,
+      delaysNs: { ...timing.delaysNs },
+    };
+    this.periodTicks = Math.max(1, Math.round(timing.clockPeriodNs * TICKS_PER_NS));
+    this.endTicks = Math.max(this.periodTicks, Math.round(timing.endNs * TICKS_PER_NS));
+    this.cellDelays = new Map();
+    for (const [type, ns] of Object.entries(timing.delaysNs)) {
+      const ticks = Math.round(ns * TICKS_PER_NS);
+      if (ticks !== defaultDelay(type)) this.cellDelays.set(type, Math.max(0, ticks));
+    }
+  }
+
+  private updateCriticalMetrics(): void {
+    this.criticalTicks = undefined;
+    this.criticalLevels = undefined;
+    this.logicDepth = undefined;
+    if (!this.design) return;
+    const root = this.design.scopes.find(scope => scope.id === this.design!.root);
+    if (!root) return;
+    const weighted = criticalPath(this.design, root, this.cellDelays);
+    if ('path' in weighted) {
+      this.criticalTicks = weighted.path.ticks;
+      this.criticalLevels = weighted.path.levels;
+    }
+    const units = criticalPath(this.design, root, new Map(), { unitDelays: true });
+    if ('path' in units) this.logicDepth = units.path.levels;
+  }
+
+  private slackText(ticks: number): string {
+    const slack = this.periodTicks - ticks;
+    return `${slack >= 0 ? '+' : '-'}${formatTimePs(Math.abs(slack) * STEP_PS)}`;
   }
 
   private setNetlistStatus(text: string, kind: 'ok' | 'error' | '' = ''): void {
@@ -297,7 +474,7 @@ export class NetlistController {
     const data: Request = {
       version: ++this.version,
       mutation,
-      view: { cursor: this.cursor, start: 0, end: END, watched: [] },
+      view: { cursor: this.cursor, start: 0, end: this.endTicks, watched: [] },
     };
     this.worker.postMessage(data);
   }
@@ -307,7 +484,7 @@ export class NetlistController {
     const values = this.frame?.values ?? [];
     this.schematic.update(values, this.palette, signal => signal.width === 1 ? 'bin' : 'hex', '');
     this.updateSelectedValue();
-    if (this.interactive && this.frame && this.frame.computed >= END) {
+    if (this.interactive && this.frame && this.frame.computed >= this.endTicks) {
       if (!this.simulationError) this.setNetlistStatus('快速仿真就绪', 'ok');
     }
   }
@@ -376,7 +553,7 @@ export class NetlistController {
       label.textContent = '';
       return;
     }
-    button.disabled = !this.interactive && !this.design ? true : false;
+    button.disabled = !this.design;
     let analysis;
     try {
       analysis = criticalPath(this.design, scope, this.cellDelays);
@@ -396,13 +573,14 @@ export class NetlistController {
     }
     if ('path' in analysis) {
       const { ticks, steps, levels, links } = analysis.path;
+      const timingNote = `时钟周期 ${format(this.periodTicks)}，余量 ${this.slackText(ticks)}`;
       if (!links.length) {
         label.textContent = `当前层级不在全局关键路径上（全局 ${format(ticks)} · ${levels} 级）`;
-        label.title = steps.join(' → ');
+        label.title = `${steps.join(' → ')}\n${timingNote}`;
         this.schematic.setCriticalPath(undefined);
       } else {
         label.textContent = `关键路径 · ${format(ticks)} · ${levels} 级`;
-        label.title = steps.join(' → ');
+        label.title = `${steps.join(' → ')}\n${timingNote}`;
         this.schematic.setCriticalPath(analysis.path);
       }
     } else {
@@ -433,6 +611,12 @@ export class NetlistController {
     addRow('查找表/LUT', String(stats.lutCount));
     addRow('存储器位', String(stats.memoryBits));
     addRow('顶层线网位', String(stats.wireBits));
+    addRow('时钟周期', formatTimePs(this.periodTicks * STEP_PS));
+    if (this.criticalTicks !== undefined) {
+      addRow('关键路径延时（估算）', formatTimePs(this.criticalTicks * STEP_PS));
+      if (this.criticalLevels !== undefined) addRow('关键路径级数', String(this.criticalLevels));
+      addRow('时钟余量（估算）', this.slackText(this.criticalTicks));
+    }
     if (this.logicDepth !== undefined) addRow('最长逻辑级数', String(this.logicDepth));
     addRow('图元总数', String(this.totalParts));
     if (!this.interactive) addRow('交互仿真', '已关闭（规模较大）');
@@ -597,7 +781,7 @@ export class NetlistController {
           container.append(makeEl('div', 'netlist-detail-meta', '提示：在电路图中左键点击该输入端口可直接翻转 0/1。'));
         }
       } else if (signal.clock) {
-        container.append(makeEl('div', 'netlist-detail-meta', '时钟信号由快速仿真自动产生（周期 1 ns）。'));
+        container.append(makeEl('div', 'netlist-detail-meta', `时钟信号由快速仿真自动产生（周期 ${formatDelayNs(this.timingConfig.clockPeriodNs)} ns）。`));
       } else if (signal.editable && !this.interactive) {
         container.append(makeEl('div', 'netlist-detail-meta', '设计规模较大，交互修改输入已关闭。'));
       } else if (signal.editable && this.simulationError) {
@@ -670,7 +854,7 @@ export class NetlistController {
   }
 
   private setCursor(cursor: number): void {
-    const next = Math.max(0, Math.min(END, Math.round(cursor)));
+    const next = Math.max(0, Math.min(this.endTicks, Math.round(cursor)));
     if (next === this.cursor && this.frame) return;
     this.cursor = next;
     byId<HTMLInputElement>('netlist-time').value = String(next);
@@ -681,14 +865,14 @@ export class NetlistController {
   private togglePlaying(): void {
     if (this.playing) { this.stopPlaying(); return; }
     if (!this.interactive || this.simulationError) return;
-    if (this.cursor >= END) this.setCursor(0);
+    if (this.cursor >= this.endTicks) this.setCursor(0);
     this.playing = true;
     byId('netlist-play').textContent = '暂停';
     this.playTimer = setInterval(() => {
       if (!this.playing) return;
       const next = this.cursor + 10; // 10 ticks * 50 ps = 0.5 ns per 50 ms = 10 ns/s
-      if (next >= END) {
-        this.setCursor(END);
+      if (next >= this.endTicks) {
+        this.setCursor(this.endTicks);
         this.stopPlaying();
         return;
       }
