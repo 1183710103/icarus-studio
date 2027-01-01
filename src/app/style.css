@@ -821,6 +821,7 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   white-space: nowrap;
 }
 .wave-value.unknown { color: var(--warn); }
+.wave-value.ref-diff { color: #ffb3bd; }
 .wave-remove {
   width: 16px;
   height: 16px;

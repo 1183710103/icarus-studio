@@ -74,7 +74,8 @@ function valueAtPs(data: VcdData, v: VcdVar, timePs: number): string {
   return normalizeBits(raw.toLowerCase(), v.width);
 }
 
-function valuesEqual(a: string, b: string, real: boolean): boolean {
+/** Compare two signal values; real values use numeric tolerance. */
+export function signalValuesEqual(a: string, b: string, real: boolean): boolean {
   if (!real) return a === b;
   const na = Number(a);
   const nb = Number(b);
@@ -170,7 +171,7 @@ export function compareWaveforms(
     for (const t of times) {
       const curValue = valueAtPs(current, curVar, t);
       const refValue = valueAtPs(reference, refVar, t);
-      const differs = !valuesEqual(curValue, refValue, base.real);
+      const differs = !signalValuesEqual(curValue, refValue, base.real);
       if (differs) {
         if (!mismatchActive) {
           mismatchCount += 1;

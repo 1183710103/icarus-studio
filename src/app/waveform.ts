@@ -6,6 +6,7 @@ import {
   VcdParser, formatTicks, formatValue, valueAtTime, firstChangeAfter,
   type Radix, type VcdChange, type VcdData, type VcdVar,
 } from './vcd';
+import { signalValuesEqual } from './waveform-compare';
 
 export interface WaveSignal {
   var: VcdVar;
@@ -116,6 +117,10 @@ export class WaveformView {
   private copyBtn!: HTMLButtonElement;
   private widthBtn!: HTMLButtonElement;
   private rowMenu?: HTMLDivElement;
+  private reference: { data: VcdData; name: string } | null = null;
+  private referenceChangeCache = new Map<string, { scale: number; changes: VcdChange[] }>();
+  private showReference = false;
+  private referenceBtn!: HTMLButtonElement;
   private fullWidth = false;
   private dragShift = false;
   private follow = true;
@@ -206,6 +211,17 @@ export class WaveformView {
     const refBtn = button('参考 VCD', 'wave-btn', toolbar);
     refBtn.title = '选择参考/黄金 VCD，与当前添加的信号按时间对比';
     refBtn.onclick = () => this.options.onCompareReference?.();
+    this.referenceBtn = button('叠加参考', 'wave-btn', toolbar);
+    this.referenceBtn.title = '加载参考 VCD 后，可在波形上以虚线叠加参考波形并标出差异区间';
+    this.referenceBtn.disabled = true;
+    this.referenceBtn.setAttribute('aria-pressed', 'false');
+    this.referenceBtn.onclick = () => {
+      if (!this.reference) return;
+      this.showReference = !this.showReference;
+      this.syncReferenceButton();
+      this.updateValues();
+      this.paint();
+    };
     const csvBtn = button('导出 CSV', 'wave-btn', toolbar);
     csvBtn.title = '导出所有已添加信号的变化时刻与值';
     csvBtn.onclick = () => this.options.onExportCsv?.();
@@ -331,6 +347,82 @@ export class WaveformView {
   /** Current simulation VCD data (for reference comparison). */
   getVcdData(): VcdData {
     return this.data;
+  }
+
+  /** Enable/disable reference waveform overlay; pass null to clear it. */
+  setReferenceData(data: VcdData | null, name = ''): void {
+    this.reference = data ? { data, name } : null;
+    this.referenceChangeCache.clear();
+    this.showReference = !!data;
+    this.syncReferenceButton();
+    this.updateValues();
+    this.paint();
+  }
+
+  private syncReferenceButton(): void {
+    if (!this.referenceBtn) return;
+    const active = !!this.reference && this.showReference;
+    this.referenceBtn.disabled = !this.reference;
+    this.referenceBtn.classList.toggle('active', active);
+    this.referenceBtn.setAttribute('aria-pressed', String(active));
+    this.referenceBtn.title = this.reference
+      ? `参考：${this.reference.name}（点击${active ? '关闭' : '开启'}虚线叠加与差异区间标记）`
+      : '加载参考 VCD 后，可在波形上以虚线叠加参考波形并标出差异区间';
+  }
+
+  private referenceVarFor(sig: WaveSignal): VcdVar | null {
+    if (!this.reference) return null;
+    const refData = this.reference.data;
+    const refVar = refData.varByPath.get(sig.var.path);
+    if (!refVar) return null;
+    const curReal = this.data.realIds.has(sig.var.id);
+    const refReal = refData.realIds.has(refVar.id);
+    if (curReal !== refReal) return null;
+    if (!curReal && sig.var.width !== refVar.width) return null;
+    return refVar;
+  }
+
+  private referenceChangesFor(refVar: VcdVar): VcdChange[] {
+    if (!this.reference) return [];
+    const refData = this.reference.data;
+    const scale = refData.timescalePs / this.data.timescalePs;
+    const cached = this.referenceChangeCache.get(refVar.id);
+    if (cached && Math.abs(cached.scale - scale) < 1e-12) return cached.changes;
+    const changes = (refData.changes.get(refVar.id) ?? [])
+      .map(change => ({ time: change.time * scale, value: change.value }));
+    this.referenceChangeCache.set(refVar.id, { scale, changes });
+    return changes;
+  }
+
+  private referenceValueAt(refVar: VcdVar, timeTicks: number): string {
+    if (!this.reference) return 'x';
+    const refData = this.reference.data;
+    const refTicks = timeTicks * (this.data.timescalePs / refData.timescalePs);
+    return valueAtTime(refData, refVar, refTicks);
+  }
+
+  private referenceMismatchIntervals(sig: WaveSignal, refVar: VcdVar): { t0: number; t1: number }[] {
+    const changes = this.data.changes.get(sig.var.id) ?? [];
+    const refChanges = this.referenceChangesFor(refVar);
+    const times = new Set<number>([this.viewStart, this.viewEnd]);
+    for (const change of changes) {
+      if (change.time > this.viewStart && change.time < this.viewEnd) times.add(change.time);
+    }
+    for (const change of refChanges) {
+      if (change.time > this.viewStart && change.time < this.viewEnd) times.add(change.time);
+    }
+    const sorted = [...times].sort((a, b) => a - b);
+    const real = this.data.realIds.has(sig.var.id);
+    const intervals: { t0: number; t1: number }[] = [];
+    for (let i = 0; i + 1 < sorted.length; i += 1) {
+      const t0 = sorted[i];
+      const t1 = sorted[i + 1];
+      if (t1 <= t0) continue;
+      const cur = valueAtTime(this.data, sig.var, t0);
+      const ref = this.referenceValueAt(refVar, t0);
+      if (!signalValuesEqual(cur, ref, real)) intervals.push({ t0, t1 });
+    }
+    return intervals;
   }
 
   isAdded(v: VcdVar): boolean {
@@ -709,7 +801,16 @@ export class WaveformView {
       if (text.length > 24) text = text.slice(0, 23) + '…';
       valueEl.textContent = text;
       valueEl.classList.toggle('unknown', isUnknown(bits));
-      valueEl.title = fullText;
+      const refVar = this.reference && this.showReference ? this.referenceVarFor(sig) : null;
+      if (refVar) {
+        const refBits = this.referenceValueAt(refVar, time);
+        const differs = !signalValuesEqual(bits, refBits, this.data.realIds.has(sig.var.id));
+        valueEl.classList.toggle('ref-diff', differs);
+        valueEl.title = `${fullText} · 参考 ${this.valueText(sig, refBits)}`;
+      } else {
+        valueEl.classList.remove('ref-diff');
+        valueEl.title = fullText;
+      }
     });
   }
 
@@ -881,7 +982,10 @@ export class WaveformView {
     const sig = this.signals[row];
     const bits = valueAtTime(this.data, sig.var, time);
     const text = this.valueText(sig, bits);
-    this.tooltipEl.textContent = `${formatTicks(time, this.data.timescalePs)}  ${sig.var.displayPath} = ${text}`;
+    let tooltip = `${formatTicks(time, this.data.timescalePs)}  ${sig.var.displayPath} = ${text}`;
+    const refVar = this.reference && this.showReference ? this.referenceVarFor(sig) : null;
+    if (refVar) tooltip += `  参考=${this.valueText(sig, this.referenceValueAt(refVar, time))}`;
+    this.tooltipEl.textContent = tooltip;
     this.tooltipEl.style.display = 'block';
     const wrapRect = this.canvasWrap.getBoundingClientRect();
     let left = clientX - wrapRect.left + 12;
@@ -970,8 +1074,15 @@ export class WaveformView {
       ctx.setLineDash([]);
     }
 
+    if (this.reference && this.showReference) {
+      for (let i = 0; i < this.signals.length; i += 1) this.drawReferenceMismatchBands(ctx, i);
+    }
+
     // Waveforms.
     for (let i = 0; i < this.signals.length; i += 1) this.drawSignal(ctx, i, width);
+    if (this.reference && this.showReference) {
+      for (let i = 0; i < this.signals.length; i += 1) this.drawReferenceOverlay(ctx, i);
+    }
     if (this.hoverTime !== null && this.hoverRow >= 0) {
       ctx.fillStyle = 'rgba(122, 162, 247, 0.07)';
       ctx.fillRect(0, HEADER_HEIGHT + this.hoverRow * ROW_HEIGHT, width, ROW_HEIGHT);
@@ -1136,6 +1247,90 @@ export class WaveformView {
         }
       }
     }
+  }
+
+  private drawReferenceMismatchBands(ctx: CanvasRenderingContext2D, index: number): void {
+    const sig = this.signals[index];
+    const refVar = this.referenceVarFor(sig);
+    if (!refVar) return;
+    const top = HEADER_HEIGHT + index * ROW_HEIGHT;
+    const plotLeft = PAD_LEFT;
+    const plotRight = PAD_LEFT + this.plotWidth;
+    ctx.fillStyle = 'rgba(255, 92, 108, 0.12)';
+    for (const seg of this.referenceMismatchIntervals(sig, refVar)) {
+      const x0 = Math.max(plotLeft, this.xOf(seg.t0));
+      const x1 = Math.min(plotRight, this.xOf(seg.t1));
+      if (x1 > x0) ctx.fillRect(x0, top, x1 - x0, ROW_HEIGHT);
+    }
+  }
+
+  private drawReferenceOverlay(ctx: CanvasRenderingContext2D, index: number): void {
+    if (!this.reference) return;
+    const sig = this.signals[index];
+    const refVar = this.referenceVarFor(sig);
+    if (!refVar) return;
+    if (this.reference.data.realIds.has(refVar.id)) return;
+    const top = HEADER_HEIGHT + index * ROW_HEIGHT;
+    const y1 = top + 6;
+    const y2 = top + ROW_HEIGHT - 6;
+    const mid = (y1 + y2) / 2;
+    const plotLeft = PAD_LEFT;
+    const plotRight = PAD_LEFT + this.plotWidth;
+    const segs = segmentsFor(this.referenceChangesFor(refVar), this.viewStart, this.viewEnd, refVar.width);
+    if (!segs.length || segs.length > 1500) return;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 143, 179, 0.95)';
+    ctx.lineWidth = 1.15;
+    ctx.setLineDash([3, 3]);
+    if (refVar.width <= 1) {
+      let prevY: number | null = null;
+      let prevX = -Infinity;
+      for (const seg of segs) {
+        const x0 = Math.max(plotLeft, this.xOf(seg.t0));
+        const x1 = Math.min(plotRight, this.xOf(seg.t1));
+        if (x1 < plotLeft || x0 > plotRight || x1 < x0) continue;
+        const ch = seg.value[0]?.toLowerCase() ?? 'x';
+        const y = ch === '1' ? y1 : ch === '0' ? y2 : mid;
+        ctx.beginPath();
+        if (prevY !== null && Math.abs(prevY - y) > 0.2 && x0 >= prevX) {
+          ctx.moveTo(x0, prevY);
+          ctx.lineTo(x0, y);
+        }
+        ctx.moveTo(x0, y);
+        ctx.lineTo(Math.max(x0, x1), y);
+        ctx.stroke();
+        prevY = y;
+        prevX = x1;
+      }
+    } else {
+      const yTop = y1 + 2;
+      const yBot = y2 - 2;
+      const m = (yTop + yBot) / 2;
+      const inset = 3;
+      for (const seg of segs) {
+        const x0 = Math.max(plotLeft, this.xOf(seg.t0));
+        const x1 = Math.min(plotRight, this.xOf(seg.t1));
+        if (x1 < plotLeft || x0 > plotRight || x1 < x0) continue;
+        const segW = x1 - x0;
+        if (segW < 0.5) continue;
+        const ins = Math.min(inset, segW / 2);
+        ctx.beginPath();
+        if (segW >= 4) {
+          ctx.moveTo(x0, m);
+          ctx.lineTo(x0 + ins, yTop);
+          ctx.lineTo(x1 - ins, yTop);
+          ctx.lineTo(x1, m);
+          ctx.lineTo(x1 - ins, yBot);
+          ctx.lineTo(x0 + ins, yBot);
+          ctx.closePath();
+        } else {
+          ctx.moveTo(x0, m);
+          ctx.lineTo(x1, m);
+        }
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   private drawDenseScalar(ctx: CanvasRenderingContext2D, sig: WaveSignal, left: number, right: number,

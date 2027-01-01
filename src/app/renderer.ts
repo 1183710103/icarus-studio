@@ -1100,6 +1100,7 @@ function applyProject(next: ProjectData): void {
   renderBreakpointList();
   referenceVcd = null;
   referenceComparison = null;
+  waveView?.setReferenceData(null);
   // watchNames are kept only within the same project; clear on switch.
   watchNames = [];
   collapsedDirs.clear();
@@ -2142,6 +2143,7 @@ function applyReferenceVcdText(name: string, text: string): void {
   const data = parseVcdText(text);
   if (!data.headerDone || !data.vars.length) throw new Error('文件中没有有效的 VCD 信号定义');
   referenceVcd = { data, name };
+  waveView.setReferenceData(data, name);
   showReferenceComparison();
   showToast(`已加载参考 VCD：${name}`, 'success');
 }
