@@ -1,0 +1,382 @@
+/*
+ * Icarus Studio — Electron main process.
+ * Owns the project model, toolchain discovery, compile checks and the
+ * simulation/debug session. Renderer talks to it through typed IPC.
+ */
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol } from 'electron';
+import fs from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type {
+  AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
+  LintResult, SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk,
+} from './protocol';
+import {
+  createProjectFile, loadProject, readProjectFile, saveProjectConfig,
+  scanProjectTree, discoverModules, writeProjectFile, CONFIG_FILE,
+} from './project';
+import { checkProject } from './iverilog';
+import { runSynthesis } from './synthesis-run';
+import { runSlangLint } from './lint';
+import { extractTopPorts } from './ports';
+import { resolveToolchain } from './toolchain';
+import { SimSession } from './sim-session';
+
+const CHANNEL = 'sim:event';
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'ivstudio',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+}]);
+
+let mainWindow: BrowserWindow | undefined;
+let currentProject: ProjectData | null = null;
+let session: SimSession | undefined;
+
+interface AppSettings {
+  lastProject?: string;
+}
+
+function settingsFile(): string {
+  return path.join(app.getPath('userData'), 'settings.json');
+}
+
+function readSettings(): AppSettings {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(settingsFile(), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed as AppSettings : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSettings(settings: AppSettings): void {
+  try {
+    fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
+    fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2) + '\n', 'utf8');
+  } catch {
+    // Settings persistence is best effort.
+  }
+}
+
+function sendSimEvent(event: SimEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(CHANNEL, event);
+}
+
+function appRoot(): string {
+  if (app.isPackaged) return app.getAppPath();
+  return path.resolve(__dirname, '..');
+}
+
+function toolchain() {
+  return resolveToolchain(appRoot(), process.resourcesPath);
+}
+
+async function disposeSession(): Promise<void> {
+  const old = session;
+  session = undefined;
+  if (old) await old.dispose();
+}
+
+function ensureProject(): ProjectData {
+  if (!currentProject) throw new Error('尚未打开项目');
+  return currentProject;
+}
+
+async function openProjectPath(target: string): Promise<ProjectData> {
+  await disposeSession();
+  const project = await loadProject(target);
+  currentProject = project;
+  const settings = readSettings();
+  settings.lastProject = project.root;
+  writeSettings(settings);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setTitle(`Icarus Studio — ${project.name}`);
+  }
+  return project;
+}
+
+async function reloadCurrentProject(): Promise<ProjectData> {
+  const project = ensureProject();
+  const { files, verilogFiles } = await scanProjectTree(project.root);
+  const modules = await discoverModules(project.root, verilogFiles);
+  currentProject = { ...project, files, verilogFiles, modules };
+  return currentProject;
+}
+
+function registerIpc(): void {
+  const handle = (channel: string, fn: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => any) => {
+    ipcMain.handle(channel, (event, ...args) => {
+      const url = event.senderFrame?.url ?? '';
+      if (!url.startsWith('ivstudio://app/')) throw new Error('未授权的 IPC 调用来源');
+      return fn(event, ...args);
+    });
+  };
+
+  handle('app:info', (): AppInfo => {
+    const tc = toolchain();
+    return { version: app.getVersion(), platform: process.platform, toolchain: tc };
+  });
+
+  handle('project:openDialog', async (): Promise<ProjectData | null> => {
+    const result = await dialog.showOpenDialog(mainWindow ?? undefined as any, {
+      title: '打开项目目录',
+      properties: ['openDirectory'],
+    });
+    if (result.canceled || !result.filePaths.length) return null;
+    return openProjectPath(result.filePaths[0]);
+  });
+
+  handle('project:open', (event, target: string): Promise<ProjectData> => openProjectPath(target));
+
+  handle('project:last', async (): Promise<ProjectData | null> => {
+    // IVSTUDIO_PROJECT is a development/testing convenience to open a
+    // project directory on startup without going through the file dialog.
+    const last = process.env.IVSTUDIO_PROJECT || readSettings().lastProject;
+    if (!last) return null;
+    try {
+      return await openProjectPath(last);
+    } catch {
+      return null;
+    }
+  });
+
+  handle('project:refresh', (): Promise<ProjectData> => reloadCurrentProject());
+
+  handle('project:readFile', async (event, relPath: string): Promise<string> => {
+    const project = ensureProject();
+    return readProjectFile(project.root, relPath);
+  });
+
+  handle('project:writeFile', async (event, relPath: string, text: string): Promise<void> => {
+    const project = ensureProject();
+    await writeProjectFile(project.root, relPath, text);
+  });
+
+  handle('project:saveConfig', async (event, config: ProjectConfig): Promise<ProjectData> => {
+    const project = ensureProject();
+    const updated = await saveProjectConfig(project.root, config, project.verilogFiles, project.modules);
+    currentProject = updated;
+    return updated;
+  });
+
+  handle('project:createFile', async (event, relPath: string, text?: string): Promise<ProjectData> => {
+    const project = ensureProject();
+    await createProjectFile(project.root, relPath, text ?? '');
+    return reloadCurrentProject();
+  });
+
+  handle('compile:check', async (event, buffers: BufferInput[]): Promise<CompileResult> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    if (!tc.iverilog) {
+      return { ok: false, diagnostics: [], log: '未找到 iverilog，请先构建补丁版 Icarus Verilog（npm run ivdbg:build）。' };
+    }
+    try {
+      return await checkProject({
+        iverilogPath: tc.iverilog,
+        projectRoot: project.root,
+        config: project.config,
+        verilogFiles: project.verilogFiles,
+        buffers: buffers ?? [],
+      });
+    } catch (error) {
+      return { ok: false, diagnostics: [], log: `编译检查失败：${(error as Error).message}\n` };
+    }
+  });
+
+  handle('sim:start', async (event, req: StartSimRequest): Promise<StartSimResult> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    await disposeSession();
+    let created: SimSession;
+    created = new SimSession(
+      project, tc.iverilog, tc.vvp,
+      (ev) => { if (session === created) sendSimEvent(ev); },
+      req.breakpoints ?? [],
+    );
+    session = created;
+    return created.start({
+      buffers: req.buffers ?? [],
+      breakpoints: req.breakpoints ?? [],
+      extraSources: req.extraSources,
+      topOverride: req.topOverride,
+    });
+  });
+
+  handle('sim:stop', async (): Promise<void> => {
+    if (session) await session.stop();
+  });
+
+  handle('sim:pause', (): void => {
+    session?.pause();
+  });
+
+  handle('sim:continue', async (): Promise<void> => {
+    await session?.continueRun();
+  });
+
+  handle('sim:step', async (): Promise<void> => {
+    await session?.step();
+  });
+
+  handle('sim:setBreakpoints', async (event, breakpoints: BreakpointInput[]): Promise<void> => {
+    if (session) await session.setBreakpoints(breakpoints ?? []);
+  });
+
+  handle('sim:getTree', (): SimTree | null => session?.getTree() ?? null);
+
+  handle('sim:getValues', async (event, names: string[]): Promise<Record<string, string | null>> => {
+    if (!session) {
+      const out: Record<string, string | null> = {};
+      for (const name of names ?? []) out[name] = null;
+      return out;
+    }
+    return session.getValues(names ?? []);
+  });
+
+  handle('sim:setSignal', async (event, mode: 'force' | 'deposit', name: string, bits: string): Promise<SignalResult> => {
+    if (!session) return { ok: false, error: '没有正在进行的仿真' };
+    return session.setSignal(mode, name, bits);
+  });
+
+  handle('sim:releaseSignal', async (event, name: string): Promise<SignalResult> => {
+    if (!session) return { ok: false, error: '没有正在进行的仿真' };
+    return session.releaseSignal(name);
+  });
+
+  handle('sim:readVcd', async (event, offset: number): Promise<VcdChunk> => {
+    if (!session) return { text: '', offset, eof: true };
+    return session.readVcd(Number.isFinite(offset) ? offset : 0);
+  });
+
+  handle('sim:input', (event, text: string): void => {
+    session?.writeInput(typeof text === 'string' ? text : '');
+  });
+
+  handle('dialog:saveFile', async (event, req: SaveFileRequest): Promise<string | null> => {
+    const options: Electron.SaveDialogOptions = {
+      title: req?.title || '保存文件',
+      defaultPath: req?.defaultPath,
+      filters: Array.isArray(req?.filters) ? req.filters : undefined,
+    };
+    const result = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return null;
+    if (typeof req?.dataBase64 === 'string') {
+      await writeFile(result.filePath, Buffer.from(req.dataBase64, 'base64'));
+    } else if (typeof req?.text === 'string') {
+      await writeFile(result.filePath, req.text, 'utf8');
+    } else {
+      await writeFile(result.filePath, '');
+    }
+    return result.filePath;
+  });
+
+  handle('stimulus:ports', async (event, req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    if (!tc.iverilog || !tc.vvp) throw new Error('未找到 Icarus Verilog，无法读取模块端口');
+    if (!tc.patched) throw new Error('需要带调试补丁的 vvp 才能读取模块端口，请先运行 npm run ivdbg:build');
+    return extractTopPorts({
+      iverilogPath: tc.iverilog,
+      vvpPath: tc.vvp,
+      projectRoot: project.root,
+      config: project.config,
+      verilogFiles: project.verilogFiles,
+      top: req?.top ?? '',
+      buffers: req?.buffers ?? [],
+    });
+  });
+
+  handle('lint:run', async (event, buffers: BufferInput[]): Promise<LintResult> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    try {
+      return await runSlangLint(project, tc.slang, buffers ?? []);
+    } catch (error) {
+      return { ok: false, diagnostics: [], log: '', error: `slang 检查失败：${(error as Error).message}` };
+    }
+  });
+
+  handle('synth:run', async (event, req: SynthRequest): Promise<SynthResult> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    try {
+      return await runSynthesis(project, tc.yosys, {
+        buffers: req?.buffers ?? [],
+        template: req?.template ?? project.config.synthesis.template,
+        script: req?.script ?? '',
+        top: req?.top ?? '',
+      });
+    } catch (error) {
+      return { ok: false, log: '', diagnostics: [], error: `综合失败：${(error as Error).message}` };
+    }
+  });
+}
+
+function openWorkbench(): void {
+  Menu.setApplicationMenu(null);
+  protocol.handle('ivstudio', (request) => {
+    try {
+      const url = new URL(request.url);
+      if (url.hostname !== 'app') return new Response('Not found', { status: 404 });
+      const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+      const dist = path.resolve(__dirname);
+      const file = path.resolve(dist, rel || 'index.html');
+      if (file !== dist && !file.startsWith(dist + path.sep)) return new Response('Not found', { status: 404 });
+      return net.fetch(pathToFileURL(file).href);
+    } catch {
+      return new Response('Bad request', { status: 400 });
+    }
+  });
+
+  const window = new BrowserWindow({
+    width: 1500,
+    height: 960,
+    minWidth: 1100,
+    minHeight: 680,
+    backgroundColor: '#0e131a',
+    title: 'Icarus Studio',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+  mainWindow = window;
+  window.on('closed', () => { mainWindow = undefined; });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  registerIpc();
+  void window.loadURL('ivstudio://app/index.html');
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    openWorkbench();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) openWorkbench();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+
+  app.on('before-quit', () => {
+    // Best effort cleanup; vvp children are killed by dispose().
+    if (session) { void session.dispose(); session = undefined; }
+  });
+}

@@ -1,0 +1,2985 @@
+/*
+ * Icarus Studio renderer: project workbench, Monaco editor, simulation
+ * control, waveform viewer, signal debug panel. Chinese-only UI.
+ */
+import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
+import './style.css';
+import type {
+  AppInfo, BreakpointInput, BufferInput, Diagnostic, FileNode, PortInfo, ProjectConfig,
+  ProjectData, SimEvent, SimState, SimTree, StopInfo, SynthResult,
+} from './protocol';
+import { WaveformView } from './waveform';
+import { formatValue } from './vcd';
+import { NetlistController } from './netlist';
+import {
+  SYNTH_TEMPLATES, buildSynthesisScript, pickSynthesisTop, synthTemplate,
+  synthesisInputFiles,
+} from './synthesis';
+import {
+  coerceStimulus, defaultStimulus, formatNs, generateTestbench, uniqueTbModuleName,
+  validateStimulus, type Stimulus,
+} from './stimulus';
+import {
+  buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
+  modulePortsInOrder, occurrencesForTarget, type ProjectIndex, type SymbolInfo, type SymbolKind,
+} from './verilog-index';
+
+Object.assign(globalThis, { MonacoEnvironment: { getWorker: () => new Worker('./editor-worker.js') } });
+
+const api = window.ivstudio;
+
+function $(id: string): HTMLElement {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`缺少界面元素 #${id}`);
+  return el;
+}
+function $input(id: string): HTMLInputElement { return $(id) as HTMLInputElement; }
+function $select(id: string): HTMLSelectElement { return $(id) as HTMLSelectElement; }
+function $textarea(id: string): HTMLTextAreaElement { return $(id) as HTMLTextAreaElement; }
+function $button(id: string): HTMLButtonElement { return $(id) as HTMLButtonElement; }
+function $dialog(id: string): HTMLDialogElement { return $(id) as HTMLDialogElement; }
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function delay(ms: number): Promise<void> { return new Promise(resolve => setTimeout(resolve, ms)); }
+function clamp(v: number, min: number, max: number): number { return Math.min(max, Math.max(min, v)); }
+function basename(p: string): string { return p.split('/').pop() ?? p; }
+function errorText(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/^Error invoking remote method '[^']+':\s*/, '')
+    .replace(/^Error:\s*/, '');
+}
+function linesOf(value: string): string[] {
+  return value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+}
+
+/* ------------------------------------------------------------------ */
+/* Monaco language and editor                                          */
+/* ------------------------------------------------------------------ */
+
+const VERILOG_KEYWORDS = [
+  'always', 'and', 'assign', 'automatic', 'begin', 'buf', 'bufif0', 'bufif1', 'case', 'casex', 'casez',
+  'cell', 'cmos', 'config', 'deassign', 'default', 'defparam', 'design', 'disable', 'edge', 'else', 'end',
+  'endcase', 'endconfig', 'endfunction', 'endgenerate', 'endmodule', 'endprimitive', 'endspecify', 'endtable',
+  'endtask', 'event', 'for', 'force', 'forever', 'fork', 'function', 'generate', 'genvar', 'highz0', 'highz1',
+  'if', 'ifnone', 'incdir', 'include', 'initial', 'inout', 'input', 'instance', 'integer', 'join', 'large',
+  'liblist', 'library', 'localparam', 'macromodule', 'medium', 'module', 'nand', 'negedge', 'nmos', 'nor',
+  'noshowcancelled', 'not', 'notif0', 'notif1', 'or', 'output', 'parameter', 'pmos', 'posedge', 'primitive',
+  'pull0', 'pull1', 'pulldown', 'pullup', 'pulsestyle_onevent', 'pulsestyle_ondetect', 'rcmos', 'real',
+  'realtime', 'reg', 'release', 'repeat', 'rnmos', 'rpmos', 'rtran', 'rtranif0', 'rtranif1', 'scalared',
+  'showcancelled', 'signed', 'small', 'specify', 'specparam', 'strong0', 'strong1', 'supply0', 'supply1',
+  'table', 'task', 'time', 'tran', 'tranif0', 'tranif1', 'tri', 'tri0', 'tri1', 'triand', 'trior', 'trireg',
+  'unsigned', 'use', 'uwire', 'vectored', 'wait', 'wand', 'weak0', 'weak1', 'while', 'wire', 'wor', 'xnor', 'xor',
+];
+const VERILOG_TYPE_KEYWORDS = [
+  'input', 'output', 'inout', 'wire', 'reg', 'integer', 'real', 'realtime', 'time', 'tri', 'tri0', 'tri1',
+  'triand', 'trior', 'trireg', 'wand', 'wor', 'supply0', 'supply1', 'signed', 'unsigned', 'genvar', 'event',
+  'parameter', 'localparam', 'defparam',
+];
+const VERILOG_DIRECTIVES = [
+  '`define', '`undef', '`include', '`ifdef', '`ifndef', '`else', '`elsif', '`endif', '`timescale',
+  '`default_nettype', '`resetall', '`celldefine', '`endcelldefine', '`unconnected_drive', '`nounconnected_drive',
+  '`line', '`pragma', '`begin_keywords', '`end_keywords',
+];
+const VERILOG_SYSTEM_TASKS = [
+  '$display', '$write', '$strobe', '$monitor', '$finish', '$stop', '$dumpfile', '$dumpvars', '$dumpflush',
+  '$dumpon', '$dumpoff', '$readmemh', '$readmemb', '$time', '$realtime', '$fopen', '$fclose', '$fdisplay',
+  '$fwrite', '$fgets', '$fscanf', '$sscanf', '$random', '$clog2', '$signed', '$unsigned', '$itor', '$rtoi',
+];
+
+const SNIPPETS: { label: string; detail: string; body: string }[] = [
+  { label: 'module', detail: '模块骨架', body: 'module ${1:name} (\n\t${2:// ports}\n);\n\t$0\nendmodule' },
+  { label: 'always_ff', detail: '时序逻辑块', body: 'always @(posedge ${1:clk} or negedge ${2:rst_n}) begin\n\tif (!${2:rst_n}) ${3:q} <= ${4:0};\n\telse ${3:q} <= ${5:d};\nend' },
+  { label: 'always_comb', detail: '组合逻辑块', body: 'always @(*) begin\n\t$0\nend' },
+  { label: 'initial', detail: 'initial 块', body: 'initial begin\n\t$0\nend' },
+  { label: 'case', detail: 'case 语句', body: 'case (${1:expr})\n\t${2:value}: ${3:statement};\n\tdefault: ${4:statement};\nendcase' },
+  { label: 'for', detail: 'for 循环', body: 'for (${1:i} = 0; ${1:i} < ${2:N}; ${1:i} = ${1:i} + 1) begin\n\t$0\nend' },
+  { label: 'assign', detail: '连续赋值', body: 'assign ${1:y} = ${2:expr};' },
+  { label: 'tb_clock', detail: '测试时钟产生', body: 'always #(${1:5}) ${2:clk} = ~${2:clk};' },
+  { label: 'tb_dump', detail: 'VCD 转储', body: '$dumpfile("${1:wave.vcd}");\n$dumpvars(0, ${2:tb});' },
+  { label: 'tb_finish', detail: '延时结束', body: '#${1:100} $finish;' },
+];
+
+function setupMonaco(): void {
+  monaco.languages.register({ id: 'verilog2005', extensions: ['.v', '.vh'] });
+  monaco.languages.setLanguageConfiguration('verilog2005', {
+    comments: { lineComment: '//', blockComment: ['/*', '*/'] },
+    brackets: [['{', '}'], ['[', ']'], ['(', ')']],
+    autoClosingPairs: [
+      { open: '{', close: '}' }, { open: '[', close: ']' }, { open: '(', close: ')' },
+      { open: '"', close: '"', notIn: ['string'] },
+    ],
+    surroundingPairs: [{ open: '{', close: '}' }, { open: '[', close: ']' }, { open: '(', close: ')' }, { open: '"', close: '"' }],
+    indentationRules: {
+      increaseIndentPattern: /^\s*(module|begin|case|casex|casez|function|task|generate|fork|if|else|for|while|repeat|always|initial)\b.*(\b(begin|case|casex|casez|module|function|task|generate|fork)\s*$|[({]\s*$)/,
+      decreaseIndentPattern: /^\s*(end|endmodule|endcase|endfunction|endtask|endgenerate|join|else\b).*/,
+    },
+  });
+  monaco.languages.setMonarchTokensProvider('verilog2005', {
+    defaultToken: '',
+    tokenPostfix: '',
+    keywords: VERILOG_KEYWORDS,
+    typeKeywords: VERILOG_TYPE_KEYWORDS,
+    tokenizer: {
+      root: [
+        [/\/\/.*$/, 'comment'],
+        [/\/\*/, 'comment', '@comment'],
+        [/`[a-zA-Z_][\w$]*/, 'directive'],
+        [/\$[a-zA-Z_][\w$]*/, 'system'],
+        [/[0-9]*'[sS]?[bBdDhHoO][0-9a-fA-FxXzZ_?]+/, 'number'],
+        [/[0-9]*'[sS]?[bBdDhHoO][0-9a-fA-FxXzZ_?]+/, 'number'],
+        [/\d+\.\d+([eE][+-]?\d+)?/, 'number'],
+        [/\d+/, 'number'],
+        [/[a-zA-Z_][\w$]*/, { cases: { '@typeKeywords': 'type', '@keywords': 'keyword', '@default': 'identifier' } }],
+        [/"/, 'string', '@string'],
+        [/[{}()\[\]]/, '@brackets'],
+        [/[;,.]/, 'delimiter'],
+        [/[<>=!+\-*/%&|^~?:]/, 'operator'],
+      ],
+      comment: [
+        [/[^*/]+/, 'comment'],
+        [/\*\//, 'comment', '@pop'],
+        [/[*/]/, 'comment'],
+      ],
+      string: [
+        [/[^"\\]+/, 'string'],
+        [/\\./, 'string.escape'],
+        [/"/, 'string', '@pop'],
+      ],
+    },
+  } as any);
+
+  monaco.languages.registerCompletionItemProvider('verilog2005', {
+    triggerCharacters: ['`', '$', '.'],
+    provideCompletionItems(model, position) {
+      const word = model.getWordUntilPosition(position);
+      const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
+      const suggestions: monaco.languages.CompletionItem[] = [];
+      for (const keyword of VERILOG_KEYWORDS) {
+        suggestions.push({ label: keyword, kind: monaco.languages.CompletionItemKind.Keyword, insertText: keyword, range });
+      }
+      for (const directive of VERILOG_DIRECTIVES) {
+        suggestions.push({ label: directive, kind: monaco.languages.CompletionItemKind.Keyword, insertText: directive, range, detail: '编译指令' });
+      }
+      for (const task of VERILOG_SYSTEM_TASKS) {
+        suggestions.push({ label: task, kind: monaco.languages.CompletionItemKind.Function, insertText: task, range, detail: '系统任务/函数' });
+      }
+      for (const snippet of SNIPPETS) {
+        suggestions.push({
+          label: snippet.label, kind: monaco.languages.CompletionItemKind.Snippet,
+          insertText: snippet.body, insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          detail: snippet.detail, range,
+        });
+      }
+      for (const moduleName of projectModules) {
+        suggestions.push({
+          label: moduleName, kind: monaco.languages.CompletionItemKind.Module, insertText: moduleName,
+          detail: '项目模块', range,
+        });
+      }
+      const rel = model.uri.path.replace(/^\//, '');
+      for (const symbol of fileSymbolsForCompletion(rel, position.lineNumber)) {
+        suggestions.push({
+          label: symbol.name, kind: completionKindForSymbol(symbol), insertText: symbol.name,
+          detail: symbolHoverLabel(symbol), range,
+        });
+      }
+      return { suggestions };
+    },
+  });
+
+  monaco.editor.defineTheme('ivstudio-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [
+      { token: 'keyword', foreground: 'C4A2FF' },
+      { token: 'type', foreground: '89BCFF' },
+      { token: 'directive', foreground: 'E5A3FF' },
+      { token: 'system', foreground: '7DD3FC' },
+      { token: 'number', foreground: 'F7BD83' },
+      { token: 'identifier', foreground: 'E6EDF6' },
+      { token: 'comment', foreground: '7F9A91', fontStyle: 'italic' },
+      { token: 'string', foreground: 'E9C28F' },
+      { token: 'operator', foreground: 'A5B8CC' },
+      { token: 'delimiter', foreground: 'A5B8CC' },
+    ],
+    colors: {
+      'editor.background': '#10161f',
+      'editor.foreground': '#e6edf6',
+      'editorLineNumber.foreground': '#66788e',
+      'editorLineNumber.activeForeground': '#dbe6f3',
+      'editor.lineHighlightBackground': '#162231',
+      'editor.lineHighlightBorder': '#00000000',
+      'editorCursor.foreground': '#54e0be',
+      'editor.selectionBackground': '#274664',
+      'editor.inactiveSelectionBackground': '#1d354d',
+      'editorBracketMatch.background': '#283b5166',
+      'editorBracketMatch.border': '#57708a',
+      'editorGutter.background': '#10161f',
+      'editorGlyphMargin.background': '#10161f',
+      'editorIndentGuide.background1': '#1c2a3a',
+      'editorWhitespace.foreground': '#2c3c4f',
+    },
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Application state                                                   */
+/* ------------------------------------------------------------------ */
+
+interface OpenDoc {
+  relPath: string;
+  model: monaco.editor.ITextModel;
+  savedText: string;
+  dirty: boolean;
+  viewState: monaco.editor.ICodeEditorViewState | null;
+}
+
+interface ScopeNode {
+  type: 'scope';
+  name: string;
+  fullName: string;
+  kind: string;
+  children: TreeNode[];
+  expanded: boolean;
+}
+
+interface VarNode {
+  type: 'var';
+  name: string;
+  fullName: string;
+  kind: string;
+  width: number;
+  msb: number;
+  lsb: number;
+  signed: boolean;
+  direction?: string;
+}
+
+type TreeNode = ScopeNode | VarNode;
+
+let appInfo: AppInfo | null = null;
+let project: ProjectData | null = null;
+let projectModules: string[] = [];
+let editor!: monaco.editor.IStandaloneCodeEditor;
+let bpDecorations!: monaco.editor.IEditorDecorationsCollection;
+let execDecorations!: monaco.editor.IEditorDecorationsCollection;
+let waveView!: WaveformView;
+
+const docs = new Map<string, OpenDoc>();
+let activePath: string | null = null;
+let diagnostics: Diagnostic[] = [];
+let breakpoints = new Map<string, Set<number>>();
+const collapsedDirs = new Set<string>();
+
+let simState: SimState = 'idle';
+let simTreeRoots: ScopeNode[] = [];
+const varByName = new Map<string, VarNode>();
+let treeLoaded = false;
+let signalValues = new Map<string, string | null>();
+let signalFilter = '';
+let selectedVar: VarNode | null = null;
+let watchNames: string[] = [];
+let currentStop: StopInfo | null = null;
+let synthBusy = false;
+let synthDiagnostics: Diagnostic[] = [];
+let lintDiagnostics: Diagnostic[] = [];
+let viewMode: 'code' | 'netlist' = 'code';
+let netlistController: NetlistController | null = null;
+let synthScriptDirty = false;
+
+let stimTop = '';
+let stimPorts: PortInfo[] = [];
+let stimModel: Stimulus | null = null;
+let stimSelected: string | null = null;
+let stimLoadedTop = '';
+let stimBusy = false;
+let stimSaveTimer: ReturnType<typeof setTimeout> | undefined;
+
+let verilogIndex: ProjectIndex = buildProjectIndex([]);
+let indexTexts = new Map<string, string>();
+let indexBuildSeq = 0;
+let indexTimer: ReturnType<typeof setTimeout> | undefined;
+let lastSimTime: number | undefined;
+let vcdGeneration = 0;
+let vcdOffset = 0;
+let refreshSeq = 0;
+let checkSeq = 0;
+let activePanel = 'wave';
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+/* ------------------------------------------------------------------ */
+/* Toast, panels, status                                              */
+/* ------------------------------------------------------------------ */
+
+function showToast(message: string, kind: 'info' | 'success' | 'error' = 'info'): void {
+  const toast = $('toast');
+  toast.textContent = message;
+  toast.className = `toast show ${kind === 'info' ? '' : kind}`;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.className = 'toast'; }, kind === 'error' ? 4200 : 2400);
+}
+
+function setActivePanel(panel: string): void {
+  activePanel = panel;
+  document.querySelectorAll<HTMLButtonElement>('.panel-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.panel === panel);
+  });
+  for (const name of ['wave', 'stimulus', 'console', 'problems']) {
+    const elPanel = $(`panel-${name}`);
+    elPanel.hidden = name !== panel;
+  }
+  if (panel === 'stimulus') onStimulusPanelShown();
+}
+
+function appendConsole(text: string, kind: 'stdout' | 'stderr' | 'sys' = 'stdout'): void {
+  if (!text) return;
+  const consoleEl = $('console');
+  const nearBottom = consoleEl.scrollHeight - consoleEl.scrollTop - consoleEl.clientHeight < 40;
+  const span = el('span', kind === 'stdout' ? '' : kind, text);
+  consoleEl.append(span);
+  if (nearBottom || consoleEl.childElementCount === 1) consoleEl.scrollTop = consoleEl.scrollHeight;
+}
+
+function clearConsole(): void {
+  $('console').textContent = '';
+}
+
+function renderToolchainInfo(): void {
+  const info = $('status-toolchain');
+  if (!appInfo) return;
+  const tc = appInfo.toolchain;
+  if (!tc.iverilog || tc.source === 'missing') {
+    info.textContent = '工具链：未找到 Icarus Verilog（请先构建 vendor/iverilog）';
+    info.className = 'status-item bad';
+    info.title = '运行 npm run ivdbg:build 构建补丁版 Icarus Verilog';
+  } else if (!tc.patched) {
+    info.textContent = '工具链：系统 Icarus Verilog（未打调试补丁）';
+    info.className = 'status-item bad';
+    info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}\n可执行编译检查，但仿真需要带 -d 调试服务器的补丁版 vvp。`;
+  } else {
+    info.textContent = tc.source === 'bundled' ? '工具链：随附补丁版 Icarus Verilog' : '工具链：系统 Icarus Verilog（含调试补丁）';
+    info.className = 'status-item ok';
+    info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}`;
+  }
+}
+
+function updateCursorStatus(): void {
+  const pos = editor?.getPosition();
+  const status = $('status-cursor');
+  if (!pos) { status.textContent = ''; return; }
+  status.textContent = `行 ${pos.lineNumber}，列 ${pos.column}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* File tree                                                           */
+/* ------------------------------------------------------------------ */
+
+function renderFileTree(): void {
+  const treeEl = $('file-tree');
+  treeEl.innerHTML = '';
+  $('btn-new-file').toggleAttribute('disabled', !project);
+  $('btn-refresh').toggleAttribute('disabled', !project);
+  $('project-root-label').textContent = project ? project.root : '';
+  $('project-root-label').title = project ? project.root : '';
+  if (!project) {
+    treeEl.append(el('div', 'panel-hint', '尚未打开项目。点击「打开项目」选择一个目录。'));
+    return;
+  }
+  if (!project.files.length) {
+    treeEl.append(el('div', 'panel-hint', '项目中没有找到 .v / .vh 文件。点击右上角 ＋ 新建文件。'));
+    return;
+  }
+
+  const build = (nodes: FileNode[], parent: HTMLElement, depth: number) => {
+    for (const node of nodes) {
+      if (node.type === 'dir') {
+        const collapsed = collapsedDirs.has(node.relPath);
+        const row = el('div', 'tree-row dir');
+        row.style.paddingLeft = `${6 + depth * 12}px`;
+        const caret = el('span', 'caret', collapsed ? '▸' : '▾');
+        const name = el('span', 'file-name', node.name);
+        name.title = node.relPath;
+        row.append(caret, name);
+        row.onclick = () => {
+          if (collapsedDirs.has(node.relPath)) collapsedDirs.delete(node.relPath);
+          else collapsedDirs.add(node.relPath);
+          renderFileTree();
+        };
+        parent.append(row);
+        if (!collapsed && node.children) build(node.children, parent, depth + 1);
+      } else {
+        const doc = docs.get(node.relPath);
+        const row = el('div', 'tree-row file' + (activePath === node.relPath ? ' active' : ''));
+        row.style.paddingLeft = `${6 + depth * 12 + 14}px`;
+        const isHeader = node.name.toLowerCase().endsWith('.vh');
+        const badge = el('span', 'file-badge' + (isHeader ? ' hdr' : ''), isHeader ? 'VH' : 'V');
+        const name = el('span', 'file-name', node.name);
+        name.title = node.relPath;
+        row.append(badge, name);
+        if (doc?.dirty) row.append(el('span', 'dirty-mark'));
+        row.onclick = () => { void openFile(node.relPath); };
+        parent.append(row);
+      }
+    }
+  };
+  build(project.files, treeEl, 0);
+}
+
+function renderProject(): void {
+  const nameEl = $('project-name');
+  nameEl.textContent = project ? project.name : '未打开项目';
+  nameEl.classList.toggle('has-project', !!project);
+  nameEl.title = project ? project.root : '';
+  $('status-project').textContent = project ? project.root : '';
+  $('status-project').title = project ? project.root : '';
+  const topSelect = $select('top-select');
+  topSelect.innerHTML = '';
+  if (project) {
+    if (!project.modules.length) {
+      const opt = el('option', '', '（无模块）');
+      opt.value = '';
+      topSelect.append(opt);
+    } else {
+      const empty = el('option', '', '（未选择）');
+      empty.value = '';
+      topSelect.append(empty);
+      for (const moduleName of project.modules) {
+        const opt = el('option', '', moduleName);
+        opt.value = moduleName;
+        topSelect.append(opt);
+      }
+      if (project.config.top && !project.modules.includes(project.config.top)) {
+        const opt = el('option', '', `${project.config.top}（未在项目文件中找到）`);
+        opt.value = project.config.top;
+        topSelect.append(opt);
+      }
+      topSelect.value = project.config.top;
+    }
+  }
+  renderFileTree();
+  syncStimTopOptions();
+  updateControls();
+}
+
+function toggleDir(): void { /* handled in renderFileTree */ }
+
+/* ------------------------------------------------------------------ */
+/* Editor, tabs, diagnostics                                           */
+/* ------------------------------------------------------------------ */
+
+function renderTabs(): void {
+  const tabsEl = $('tabs');
+  tabsEl.innerHTML = '';
+  for (const doc of docs.values()) {
+    const tab = el('div', 'tab' + (activePath === doc.relPath ? ' active' : ''));
+    tab.setAttribute('role', 'tab');
+    tab.title = doc.relPath;
+    const name = el('span', 'tab-name', basename(doc.relPath));
+    tab.append(name);
+    if (doc.dirty) tab.append(el('span', 'tab-dirty'));
+    const close = el('button', 'tab-close', '×');
+    close.type = 'button';
+    close.title = '关闭文件';
+    close.onclick = (event) => { event.stopPropagation(); void closeFile(doc.relPath); };
+    tab.append(close);
+    tab.onclick = () => showDoc(doc.relPath);
+    tabsEl.append(tab);
+  }
+  updateControls();
+}
+
+function allDiagnostics(): Diagnostic[] {
+  return [...diagnostics, ...lintDiagnostics, ...synthDiagnostics];
+}
+
+function applyDiagnostics(): void {
+  const all = allDiagnostics();
+  const byFile = new Map<string, Diagnostic[]>();
+  for (const d of all) {
+    if (!d.file) continue;
+    const list = byFile.get(d.file) ?? [];
+    list.push(d);
+    byFile.set(d.file, list);
+  }
+  for (const doc of docs.values()) {
+    const list = byFile.get(doc.relPath) ?? [];
+    const markers: monaco.editor.IMarkerData[] = list.map(d => {
+      const line = clamp(d.line || 1, 1, doc.model.getLineCount());
+      const endColumn = Math.max(1, doc.model.getLineMaxColumn(line));
+      return {
+        startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn,
+        severity: d.severity === 'error' ? monaco.MarkerSeverity.Error
+          : d.severity === 'warning' ? monaco.MarkerSeverity.Warning : monaco.MarkerSeverity.Info,
+        message: d.message,
+        source: d.source ?? 'iverilog',
+      };
+    });
+    monaco.editor.setModelMarkers(doc.model, 'iverilog', markers);
+  }
+  renderProblems();
+}
+
+function renderProblems(): void {
+  const listEl = $('problem-list');
+  listEl.innerHTML = '';
+  const all = allDiagnostics();
+  const errors = all.filter(d => d.severity === 'error').length;
+  const warnings = all.filter(d => d.severity === 'warning').length;
+  const badge = $('problem-count');
+  badge.textContent = String(all.length);
+  badge.className = 'badge' + (errors ? ' has-errors' : warnings ? ' has-warnings' : '');
+  if (!all.length) {
+    listEl.append(el('div', 'problems-empty', '暂无问题。保存文件或点击「编译检查」运行 Icarus Verilog 检查。'));
+    return;
+  }
+  for (const d of all) {
+    const row = el('div', `problem-row ${d.severity}`);
+    const sev = el('span', 'sev', d.severity === 'error' ? '错' : d.severity === 'warning' ? '警' : '注');
+    const loc = el('span', 'loc', d.line > 0 ? `${d.file || '（全局）'}:${d.line}` : (d.file || '（全局）'));
+    loc.title = loc.textContent ?? '';
+    const msg = el('span', 'msg', d.message);
+    row.append(sev, loc, msg);
+    if (d.source) row.append(el('span', 'src-tag', d.source));
+    if (d.file) {
+      row.title = '点击跳转到对应位置';
+      row.onclick = () => { setView('code'); void openFile(d.file, { line: d.line || 1 }); };
+    } else {
+      row.classList.add('no-file');
+    }
+    listEl.append(row);
+  }
+}
+
+async function runCheck(notify = false): Promise<void> {
+  if (!project) return;
+  const seq = ++checkSeq;
+  const buffers = collectBuffers();
+  let res;
+  let lint;
+  try {
+    [res, lint] = await Promise.all([
+      api.check(buffers),
+      api.runLint(buffers).catch(error => ({ ok: false, diagnostics: [], log: '', error: errorText(error) })),
+    ]);
+  } catch (error) {
+    if (notify) showToast(`编译检查失败：${errorText(error)}`, 'error');
+    return;
+  }
+  if (seq !== checkSeq) return;
+  diagnostics = res.diagnostics;
+  lintDiagnostics = lint.diagnostics ?? [];
+  if (lint.error && notify) showToast(lint.error, 'error');
+  applyDiagnostics();
+  if (!res.ok && !res.diagnostics.length && res.log) {
+    appendConsole(`── 编译检查失败 ──\n${res.log}\n`, 'stderr');
+    if (notify) showToast('编译检查失败：没有可解析的诊断信息，详情见控制台', 'error');
+    setActivePanel('console');
+  } else if (notify) {
+    const all = allDiagnostics();
+    const errors = all.filter(d => d.severity === 'error').length;
+    const warnings = all.filter(d => d.severity === 'warning').length;
+    if (errors) showToast(`检查发现 ${errors} 个错误，${warnings} 个警告`, 'error');
+    else if (warnings) showToast(`检查完成：${warnings} 条警告`, 'info');
+    else showToast('编译检查通过', 'success');
+  }
+}
+
+function collectBuffers(): BufferInput[] {
+  return [...docs.values()].map(doc => ({ path: doc.relPath, text: doc.model.getValue() }));
+}
+
+function allBreakpoints(): BreakpointInput[] {
+  const list: BreakpointInput[] = [];
+  for (const [file, lines] of breakpoints) {
+    for (const line of lines) list.push({ file, line });
+  }
+  return list;
+}
+
+function refreshBpDecorations(): void {
+  if (!bpDecorations) return;
+  if (!activePath) { bpDecorations.clear(); return; }
+  const lines = breakpoints.get(activePath);
+  if (!lines || !lines.size) { bpDecorations.clear(); return; }
+  const decorations: monaco.editor.IModelDeltaDecoration[] = [];
+  for (const line of lines) {
+    decorations.push({
+      range: new monaco.Range(line, 1, line, 1),
+      options: {
+        glyphMarginClassName: 'bp-glyph',
+        stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+      },
+    });
+  }
+  bpDecorations.set(decorations);
+}
+
+function refreshExecDecoration(): void {
+  if (!execDecorations) return;
+  if (!currentStop || !currentStop.file || currentStop.file !== activePath || currentStop.line <= 0) {
+    execDecorations.clear();
+    return;
+  }
+  const doc = activePath ? docs.get(activePath) : undefined;
+  if (!doc) { execDecorations.clear(); return; }
+  const line = clamp(currentStop.line, 1, doc.model.getLineCount());
+  execDecorations.set([{
+    range: new monaco.Range(line, 1, line, 1),
+    options: {
+      isWholeLine: true,
+      className: 'exec-line',
+      glyphMarginClassName: 'exec-glyph',
+      stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+    },
+  }]);
+}
+
+function toggleBreakpoint(file: string, line: number): void {
+  if (line <= 0) return;
+  let set = breakpoints.get(file);
+  if (!set) { set = new Set<number>(); breakpoints.set(file, set); }
+  if (set.has(line)) set.delete(line);
+  else set.add(line);
+  if (!set.size) breakpoints.delete(file);
+  refreshBpDecorations();
+  void api.setBreakpoints(allBreakpoints()).catch(() => undefined);
+}
+
+function showDoc(relPath: string): void {
+  const doc = docs.get(relPath);
+  if (!doc) return;
+  if (activePath && activePath !== relPath) {
+    const prev = docs.get(activePath);
+    if (prev && editor.getModel() === prev.model) prev.viewState = editor.saveViewState();
+  }
+  activePath = relPath;
+  if (editor.getModel() !== doc.model) {
+    editor.setModel(doc.model);
+    if (doc.viewState) editor.restoreViewState(doc.viewState);
+  }
+  $('welcome').hidden = true;
+  renderTabs();
+  renderFileTree();
+  refreshBpDecorations();
+  refreshExecDecoration();
+  updateCursorStatus();
+  updateControls();
+}
+
+async function openFile(relPathInput: string, opts: { line?: number } = {}): Promise<void> {
+  if (!project) return;
+  const relPath = relPathInput.replace(/\\/g, '/');
+  if (!project.verilogFiles.includes(relPath)) {
+    showToast(`文件不在项目中：${relPath}`, 'error');
+    return;
+  }
+  let doc = docs.get(relPath);
+  if (!doc) {
+    let text: string;
+    try {
+      text = await api.readFile(relPath);
+    } catch (error) {
+      showToast(`无法读取文件：${errorText(error)}`, 'error');
+      return;
+    }
+    doc = docs.get(relPath);
+    if (!doc) {
+      const uri = monaco.Uri.from({ scheme: 'ivstudio', path: '/' + relPath });
+      const model = monaco.editor.createModel(text, 'verilog2005', uri);
+      const created: OpenDoc = { relPath, model, savedText: text, dirty: false, viewState: null };
+      doc = created;
+      docs.set(relPath, doc);
+      indexTexts.set(relPath, text);
+      scheduleIndexRebuild();
+      model.onDidChangeContent(() => {
+        const dirty = model.getValue() !== created.savedText;
+        if (dirty !== created.dirty) {
+          created.dirty = dirty;
+          renderTabs();
+          renderFileTree();
+        }
+        indexTexts.set(relPath, model.getValue());
+        scheduleIndexRebuild();
+      });
+    }
+  }
+  showDoc(relPath);
+  applyDiagnostics();
+  refreshExecDecoration();
+  if (opts.line && opts.line > 0) {
+    const line = clamp(opts.line, 1, doc.model.getLineCount());
+    editor.setPosition({ lineNumber: line, column: 1 });
+    editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Smooth);
+    if (currentStop && currentStop.file === relPath) refreshExecDecoration();
+  }
+}
+
+async function closeFile(relPath: string): Promise<void> {
+  const doc = docs.get(relPath);
+  if (!doc) return;
+  if (doc.dirty) {
+    if (!window.confirm(`文件 ${relPath} 有未保存的修改，确定关闭吗？`)) return;
+  }
+  docs.delete(relPath);
+  if (editor.getModel() === doc.model) editor.setModel(null);
+  doc.model.dispose();
+  if (activePath === relPath) {
+    activePath = null;
+    const next = docs.keys().next();
+    if (!next.done) showDoc(next.value);
+    else {
+      $('welcome').hidden = false;
+      renderTabs();
+      renderFileTree();
+      refreshBpDecorations();
+      refreshExecDecoration();
+      updateCursorStatus();
+    }
+  } else {
+    renderTabs();
+  }
+}
+
+async function saveActive(): Promise<void> {
+  if (!activePath) return;
+  const doc = docs.get(activePath);
+  if (!doc) return;
+  const text = doc.model.getValue();
+  try {
+    await api.writeFile(doc.relPath, text);
+    doc.savedText = text;
+    doc.dirty = false;
+    renderTabs();
+    renderFileTree();
+    showToast(`已保存 ${doc.relPath}`, 'success');
+    void runCheck(false);
+  } catch (error) {
+    showToast(`保存失败：${errorText(error)}`, 'error');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Project open / settings / new file                                  */
+/* ------------------------------------------------------------------ */
+
+function resetRuntimeUi(): void {
+  vcdGeneration += 1;
+  vcdOffset = 0;
+  currentStop = null;
+  refreshExecDecoration();
+  waveView.reset();
+  simTreeRoots = [];
+  varByName.clear();
+  treeLoaded = false;
+  signalValues.clear();
+  selectedVar = null;
+  updateDetail();
+  renderWatches();
+  renderSignalTree();
+  $input('signal-filter').value = '';
+  $input('signal-filter').disabled = true;
+  $button('btn-signal-refresh').disabled = true;
+  signalFilter = '';
+  lastSimTime = undefined;
+  $('sim-time').textContent = '仿真时间：—';
+  clearConsole();
+  setSimState('idle');
+}
+
+function applyProject(next: ProjectData): void {
+  project = next;
+  projectModules = [...next.modules];
+  synthBusy = false;
+  synthDiagnostics = [];
+  lintDiagnostics = [];
+  netlistController?.clear();
+  if (indexTimer) { clearTimeout(indexTimer); indexTimer = undefined; }
+  indexTexts = new Map();
+  verilogIndex = buildProjectIndex([]);
+  void refreshProjectIndex();
+  resetStimulusState();
+  setView('code');
+  for (const doc of docs.values()) doc.model.dispose();
+  docs.clear();
+  activePath = null;
+  editor.setModel(null);
+  diagnostics = [];
+  breakpoints = new Map();
+  // watchNames are kept only within the same project; clear on switch.
+  watchNames = [];
+  collapsedDirs.clear();
+  $('welcome').hidden = false;
+  resetRuntimeUi();
+  renderProblems();
+  renderTabs();
+  renderProject();
+  $('project-name').textContent = next.name;
+  // Open the first Verilog source file for convenience.
+  const first = next.verilogFiles.find(f => f.toLowerCase().endsWith('.v'));
+  if (first) void openFile(first);
+}
+
+async function openProjectFlow(): Promise<void> {
+  try {
+    const next = await api.openProjectDialog();
+    if (next) applyProject(next);
+  } catch (error) {
+    showToast(`打开项目失败：${errorText(error)}`, 'error');
+  }
+}
+
+async function refreshProject(): Promise<void> {
+  if (!project) return;
+  try {
+    const next = await api.refreshProject();
+    project = next;
+    projectModules = [...next.modules];
+    collapsedDirs.clear();
+    renderProject();
+    void refreshProjectIndex();
+    // Drop open docs whose files disappeared.
+    for (const rel of [...docs.keys()]) {
+      if (!next.verilogFiles.includes(rel)) await closeFileForce(rel);
+    }
+  } catch (error) {
+    showToast(`刷新失败：${errorText(error)}`, 'error');
+  }
+}
+
+async function closeFileForce(relPath: string): Promise<void> {
+  const doc = docs.get(relPath);
+  if (!doc) return;
+  docs.delete(relPath);
+  if (editor.getModel() === doc.model) editor.setModel(null);
+  doc.model.dispose();
+  if (activePath === relPath) {
+    activePath = null;
+    $('welcome').hidden = docs.size > 0;
+  }
+  renderTabs();
+  renderFileTree();
+}
+
+async function changeTop(value: string): Promise<void> {
+  if (!project) return;
+  try {
+    const updated = await api.saveConfig({ ...project.config, top: value });
+    project = updated;
+    projectModules = [...updated.modules];
+    renderProject();
+    showToast(value ? `顶层模块已设为 ${value}` : '已清除顶层模块', 'success');
+  } catch (error) {
+    showToast(`保存设置失败：${errorText(error)}`, 'error');
+  }
+}
+
+function openSettingsDialog(): void {
+  if (!project) return;
+  const config = project.config;
+  $input('set-name').value = config.name;
+  $select('set-standard').value = config.standard;
+  $input('set-top').value = config.top;
+  $textarea('set-files').value = config.files.join('\n');
+  $textarea('set-includes').value = config.includes.join('\n');
+  $textarea('set-defines').value = config.defines.join('\n');
+  $textarea('set-plusargs').value = config.plusargs.join('\n');
+  $input('set-autovcd').checked = config.autoVcd;
+  $input('set-vcddepth').value = String(config.vcdDepth);
+  $select('set-lint-mode').value = config.lint.mode;
+  $select('set-lint-preset').value = config.lint.preset;
+  $input('set-lint-extra').value = config.lint.extra;
+  const datalist = $('module-list');
+  datalist.innerHTML = '';
+  for (const moduleName of project.modules) {
+    const opt = document.createElement('option');
+    opt.value = moduleName;
+    datalist.append(opt);
+  }
+  $dialog('settings-dialog').showModal();
+}
+
+async function saveSettingsDialog(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!project) return;
+  const config: ProjectConfig = {
+    name: $input('set-name').value.trim() || project.name,
+    standard: $select('set-standard').value === '2001' ? '2001' : '2005',
+    top: $input('set-top').value.trim(),
+    files: linesOf($textarea('set-files').value).map(f => f.replace(/\\/g, '/').replace(/^\.\//, '')),
+    includes: linesOf($textarea('set-includes').value).map(f => f.replace(/\\/g, '/').replace(/^\.\//, '')),
+    defines: linesOf($textarea('set-defines').value),
+    plusargs: linesOf($textarea('set-plusargs').value),
+    autoVcd: $input('set-autovcd').checked,
+    vcdDepth: clamp(Number.parseInt($input('set-vcddepth').value, 10) || 0, 0, 32),
+    synthesis: project.config.synthesis,
+    lint: {
+      mode: $select('set-lint-mode').value === 'quick' ? 'quick' : 'full',
+      preset: $select('set-lint-preset').value === 'default' ? 'default'
+        : $select('set-lint-preset').value === 'all' ? 'all' : 'strict',
+      extra: $input('set-lint-extra').value.trim(),
+    },
+  };
+  try {
+    const updated = await api.saveConfig(config);
+    project = updated;
+    projectModules = [...updated.modules];
+    renderProject();
+    $dialog('settings-dialog').close();
+    showToast('项目设置已保存', 'success');
+    void runCheck(false);
+  } catch (error) {
+    showToast(`保存设置失败：${errorText(error)}`, 'error');
+  }
+}
+
+function openNewFileDialog(): void {
+  if (!project) return;
+  $input('newfile-path').value = '';
+  $('newfile-error').textContent = '';
+  $dialog('newfile-dialog').showModal();
+  $input('newfile-path').focus();
+}
+
+async function createNewFile(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!project) return;
+  const rel = $input('newfile-path').value.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const errEl = $('newfile-error');
+  if (!rel) { errEl.textContent = '请输入文件路径'; return; }
+  if (!/\.(v|vh)$/i.test(rel)) { errEl.textContent = '文件必须以 .v 或 .vh 结尾'; return; }
+  try {
+    const next = await api.createFile(rel);
+    project = next;
+    projectModules = [...next.modules];
+    collapsedDirs.clear();
+    renderProject();
+    $dialog('newfile-dialog').close();
+    await openFile(rel);
+    showToast(`已创建 ${rel}`, 'success');
+  } catch (error) {
+    errEl.textContent = errorText(error);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Simulation control                                                  */
+/* ------------------------------------------------------------------ */
+
+const STATE_LABELS: Record<SimState, string> = {
+  idle: '未运行', compiling: '编译中', starting: '启动中', running: '运行中',
+  stopped: '已暂停', exited: '已结束', error: '错误',
+};
+
+function stopReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'breakpoint': return '断点';
+    case 'step': return '单步';
+    case 'pause': return '暂停';
+    case 'stop': return '$stop';
+    default: return reason;
+  }
+}
+
+function updateControls(): void {
+  const hasProject = !!project;
+  const busy = simState === 'compiling' || simState === 'starting';
+  const active = simState === 'running' || simState === 'stopped';
+  $button('btn-settings').disabled = !hasProject;
+  $button('btn-save').disabled = !activePath;
+  $button('btn-check').disabled = !hasProject || busy || active;
+  $button('btn-synth').disabled = !hasProject || synthBusy || busy;
+  $button('btn-synth-settings').disabled = !hasProject || synthBusy || busy;
+  $button('btn-view-netlist').disabled = !netlistController?.hasDesign();
+  $button('btn-run').disabled = !hasProject || busy || active;
+  $button('btn-pause').disabled = simState !== 'running';
+  $button('btn-continue').disabled = simState !== 'stopped';
+  $button('btn-step').disabled = simState !== 'stopped';
+  $button('btn-stop').disabled = !active;
+  $button('btn-new-file').disabled = !hasProject;
+  $button('btn-refresh').disabled = !hasProject;
+  $select('top-select').disabled = !hasProject || busy || active;
+  $button('btn-signal-refresh').disabled = !(hasProject && treeLoaded && simState === 'stopped');
+  $input('signal-filter').disabled = !(hasProject && treeLoaded);
+  $input('console-input').disabled = !(simState === 'running' || simState === 'stopped');
+  updateDetailButtons();
+}
+
+function updateSimTimeLabel(): void {
+  $('sim-time').textContent = lastSimTime === undefined ? '仿真时间：—' : `仿真时间：${waveView.formatTime(lastSimTime)}`;
+}
+
+function updateSimStatus(overrideText?: string): void {
+  const statusEl = $('sim-status');
+  const label = STATE_LABELS[simState] ?? simState;
+  statusEl.textContent = label;
+  const cls = simState === 'idle' ? 'idle'
+    : simState === 'running' || simState === 'compiling' || simState === 'starting' ? 'running'
+      : simState === 'stopped' ? 'stopped'
+        : simState === 'error' ? 'error' : 'exited';
+  statusEl.className = `sim-status ${cls}`;
+  $('status-sim').textContent = overrideText ?? `仿真：${label}`;
+}
+
+function setSimState(state: SimState): void {
+  simState = state;
+  updateSimStatus();
+  updateControls();
+}
+
+function resetRunUi(): void {
+  vcdGeneration += 1;
+  vcdOffset = 0;
+  currentStop = null;
+  refreshExecDecoration();
+  waveView.reset();
+  simTreeRoots = [];
+  varByName.clear();
+  treeLoaded = false;
+  signalValues.clear();
+  selectedVar = null;
+  updateDetail();
+  renderWatches();
+  renderSignalTree();
+  $input('signal-filter').value = '';
+  $input('signal-filter').disabled = true;
+  signalFilter = '';
+  lastSimTime = undefined;
+  $('sim-time').textContent = '仿真时间：—';
+  clearConsole();
+  setActivePanel('console');
+}
+
+async function launchSimulation(
+  overrides: { topOverride?: string; extraSources?: { path: string; text: string }[] } = {},
+  options: { requireConfigTop?: boolean; banner?: string } = {},
+): Promise<void> {
+  if (!project) return;
+  if (!appInfo?.toolchain.iverilog || !appInfo.toolchain.patched) {
+    showToast('未找到带调试补丁的 vvp。请先运行 npm run ivdbg:build 构建随附工具链。', 'error');
+    return;
+  }
+  if (options.requireConfigTop !== false && !project.config.top) {
+    showToast('请先在项目设置中指定顶层模块', 'error');
+    openSettingsDialog();
+    return;
+  }
+  resetRunUi();
+  simState = 'compiling';
+  updateSimStatus('正在编译…');
+  updateControls();
+  if (options.banner) appendConsole(options.banner, 'sys');
+  let res;
+  try {
+    res = await api.startSim({
+      buffers: collectBuffers(), breakpoints: allBreakpoints(),
+      topOverride: overrides.topOverride, extraSources: overrides.extraSources,
+    });
+  } catch (error) {
+    showToast(`启动仿真失败：${errorText(error)}`, 'error');
+    simState = 'error';
+    updateSimStatus();
+    updateControls();
+    return;
+  }
+  if (!res) return;
+  if (!res.ok) {
+    if (res.diagnostics?.length) {
+      diagnostics = res.diagnostics;
+      applyDiagnostics();
+      setActivePanel('problems');
+    }
+    if (res.log) appendConsole(res.log, 'stderr');
+    if (res.error) appendConsole(`[错误] ${res.error}\n`, 'stderr');
+    if (res.error) showToast(res.error, 'error');
+    simState = 'error';
+    updateSimStatus();
+    updateControls();
+    return;
+  }
+  if (res.log && res.log.trim()) appendConsole(`── 编译输出 ──\n${res.log}\n`, 'sys');
+  if (res.note) appendConsole(`[提示] ${res.note}\n`, 'sys');
+  void startVcdPolling(vcdGeneration);
+  void ensureTree().then(() => refreshSignalValues());
+}
+
+async function runSim(): Promise<void> {
+  await launchSimulation({}, { requireConfigTop: true });
+}
+
+async function startVcdPolling(generation: number): Promise<void> {
+  while (generation === vcdGeneration) {
+    let chunk;
+    try {
+      chunk = await api.readVcd(vcdOffset);
+    } catch {
+      break;
+    }
+    if (generation !== vcdGeneration) return;
+    if (chunk.text) {
+      vcdOffset = chunk.offset;
+      waveView.append(chunk.text);
+      updateSimTimeLabel();
+    } else {
+      vcdOffset = chunk.offset;
+    }
+    if (chunk.eof) {
+      waveView.finishInput();
+      updateSimTimeLabel();
+      if (waveView.hasData() && activePanel === 'console') setActivePanel('wave');
+      break;
+    }
+    await delay(simState === 'running' || simState === 'compiling' || simState === 'starting' ? 260 : 140);
+  }
+}
+
+async function pauseSim(): Promise<void> {
+  if (simState !== 'running') return;
+  try { await api.pauseSim(); } catch (error) { showToast(`暂停失败：${errorText(error)}`, 'error'); }
+}
+
+async function continueSim(): Promise<void> {
+  if (simState !== 'stopped') return;
+  try { await api.continueSim(); } catch (error) { showToast(`继续失败：${errorText(error)}`, 'error'); }
+}
+
+async function stepSim(): Promise<void> {
+  if (simState !== 'stopped') return;
+  try { await api.stepSim(); } catch (error) { showToast(`单步失败：${errorText(error)}`, 'error'); }
+}
+
+async function stopSim(): Promise<void> {
+  if (simState !== 'running' && simState !== 'stopped') return;
+  try { await api.stopSim(); } catch (error) { showToast(`停止失败：${errorText(error)}`, 'error'); }
+}
+
+async function handleStopEvent(stop: StopInfo): Promise<void> {
+  currentStop = stop;
+  simState = 'stopped';
+  const where = stop.file ? `${stop.file}:${stop.line}` : '';
+  lastSimTime = stop.time;
+  updateSimStatus(`仿真已暂停（${stopReasonLabel(stop.reason)}）${where ? ' ' + where : ''}`);
+  updateControls();
+  updateSimTimeLabel();
+  if (stop.file) {
+    await openFile(stop.file, { line: stop.line });
+  }
+  refreshExecDecoration();
+  await ensureTree();
+  await refreshSignalValues();
+}
+
+async function handleExitEvent(ev: Extract<SimEvent, { type: 'exit' }>): Promise<void> {
+  if (ev.error) appendConsole(`[错误] ${ev.error}\n`, 'stderr');
+  if (ev.time !== undefined) lastSimTime = ev.time;
+  const timeText = ev.time !== undefined ? `，仿真时间：${waveView.formatTime(ev.time)}` : '';
+  appendConsole(`[仿真结束] 退出码：${ev.code ?? '—'}${timeText}\n`, 'sys');
+  updateSimTimeLabel();
+  if (simState !== 'error') simState = 'exited';
+  currentStop = null;
+  refreshExecDecoration();
+  updateSimStatus();
+  updateControls();
+  await refreshSignalValues();
+}
+
+function handleSimEvent(event: SimEvent): void {
+  switch (event.type) {
+    case 'state': {
+      simState = event.state;
+      if (event.state === 'exited' || event.state === 'error') {
+        currentStop = null;
+        refreshExecDecoration();
+      }
+      updateSimStatus(event.message && (event.state === 'error' || event.state === 'compiling') ? `仿真：${event.message}` : undefined);
+      updateControls();
+      break;
+    }
+    case 'output':
+      appendConsole(event.text, event.stream === 'stderr' ? 'stderr' : 'stdout');
+      break;
+    case 'stop':
+      void handleStopEvent(event.stop);
+      break;
+    case 'exit':
+      void handleExitEvent(event);
+      break;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Signal tree, watches and detail panel                               */
+/* ------------------------------------------------------------------ */
+
+function scopeKindLabel(kind: string): string {
+  switch (kind) {
+    case 'module': return '模块';
+    case 'generate': return '生成块';
+    case 'begin': return '语句块';
+    case 'fork': return '并行块';
+    case 'task': return '任务';
+    case 'function': return '函数';
+    default: return '作用域';
+  }
+}
+
+function varKindLabel(kind: string): string {
+  switch (kind) {
+    case 'net': return 'wire';
+    case 'reg': return 'reg';
+    case 'integer': return 'integer';
+    case 'int': return 'int';
+    case 'time': return 'time';
+    case 'real': return 'real';
+    case 'bit': return 'bit';
+    case 'byte': return 'byte';
+    case 'shortint': return 'shortint';
+    case 'longint': return 'longint';
+    default: return kind;
+  }
+}
+
+function directionLabel(direction: string | undefined): string {
+  switch (direction) {
+    case 'input': return '入';
+    case 'output': return '出';
+    case 'inout': return '双';
+    default: return '';
+  }
+}
+
+function directionTitle(direction: string | undefined): string {
+  switch (direction) {
+    case 'input': return '输入端口';
+    case 'output': return '输出端口';
+    case 'inout': return '双向端口';
+    default: return '';
+  }
+}
+
+function buildSignalTree(raw: SimTree): void {
+  const scopeMap = new Map<string, ScopeNode>();
+  const roots: ScopeNode[] = [];
+  const depthOf = (name: string) => name.split('.').length;
+  const scopes = raw.scopes
+    .filter(s => s.name !== '__ivstudio_vcd_probe' && !s.name.startsWith('__ivstudio_vcd_probe.'))
+    .sort((a, b) => depthOf(a.name) - depthOf(b.name) || a.name.localeCompare(b.name));
+  for (const s of scopes) {
+    const node: ScopeNode = {
+      type: 'scope', name: s.name.split('.').pop() ?? s.name, fullName: s.name, kind: s.kind,
+      children: [], expanded: depthOf(s.name) === 1,
+    };
+    scopeMap.set(s.name, node);
+    const parentName = s.name.includes('.') ? s.name.slice(0, s.name.lastIndexOf('.')) : '';
+    const parent = parentName ? scopeMap.get(parentName) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  const dirMap = new Map<string, string>();
+  for (const p of raw.ports) dirMap.set(`${p.scope}.${p.name}`, p.direction);
+  for (const v of raw.vars) {
+    if (v.name === '__ivstudio_vcd_probe' || v.name.startsWith('__ivstudio_vcd_probe.')) continue;
+    const idx = v.name.lastIndexOf('.');
+    const scopeName = idx > 0 ? v.name.slice(0, idx) : '';
+    const localName = idx > 0 ? v.name.slice(idx + 1) : v.name;
+    let host = scopeName ? scopeMap.get(scopeName) : undefined;
+    if (!host) {
+      host = {
+        type: 'scope', name: scopeName || '（顶层）', fullName: scopeName, kind: 'scope',
+        children: [], expanded: true,
+      };
+      if (scopeName) scopeMap.set(scopeName, host);
+      roots.push(host);
+    }
+    const node: VarNode = {
+      type: 'var', name: localName, fullName: v.name, kind: v.kind,
+      width: v.width, msb: v.msb, lsb: v.lsb, signed: v.signed,
+      direction: dirMap.get(v.name),
+    };
+    host.children.push(node);
+    varByName.set(v.name, node);
+  }
+  simTreeRoots = roots;
+}
+
+async function ensureTree(): Promise<void> {
+  if (treeLoaded || !project) return;
+  let raw: SimTree | null = null;
+  try { raw = await api.getTree(); } catch { raw = null; }
+  if (!raw) return;
+  buildSignalTree(raw);
+  treeLoaded = true;
+  $input('signal-filter').disabled = false;
+  renderSignalTree();
+  updateControls();
+}
+
+function collectAllVars(nodes: TreeNode[], out: VarNode[] = []): VarNode[] {
+  for (const node of nodes) {
+    if (node.type === 'scope') collectAllVars(node.children, out);
+    else out.push(node);
+  }
+  return out;
+}
+
+function displayForVar(node: VarNode): { text: string; unknown: boolean; empty: boolean } {
+  const bits = signalValues.get(node.fullName);
+  if (bits === undefined || bits === null) return { text: '—', unknown: false, empty: true };
+  if (!/^[01xzXZ]+$/.test(bits)) return { text: bits, unknown: false, empty: false };
+  const text = node.width > 1 ? formatValue(bits, node.width, 'hex') : bits.toLowerCase();
+  return { text, unknown: /[xz]/i.test(bits), empty: false };
+}
+
+function renderSignalTree(): void {
+  const treeEl = $('signal-tree');
+  treeEl.innerHTML = '';
+  if (!project) {
+    treeEl.append(el('div', 'panel-hint', '尚未打开项目。'));
+    return;
+  }
+  if (!treeLoaded || !simTreeRoots.length) {
+    treeEl.append(el('div', 'panel-hint', '运行仿真后可在此查看层次信号、读取/强制/写入信号值。'));
+    return;
+  }
+  const filter = signalFilter.trim().toLowerCase();
+  if (filter) {
+    const matches = collectAllVars(simTreeRoots).filter(v => v.fullName.toLowerCase().includes(filter));
+    if (!matches.length) {
+      treeEl.append(el('div', 'panel-hint', '没有匹配的信号。'));
+      return;
+    }
+    for (const v of matches) treeEl.append(createVarRow(v, 0, true));
+    return;
+  }
+  const renderScope = (scope: ScopeNode, depth: number): HTMLElement => {
+    const fragment = document.createDocumentFragment();
+    const row = el('div', 'scope-row');
+    row.style.paddingLeft = `${4 + depth * 12}px`;
+    const caret = el('span', 'caret', scope.expanded ? '▾' : '▸');
+    const name = el('span', 'scope-name', scope.name);
+    name.title = scope.fullName;
+    const kind = el('span', 'scope-kind', scopeKindLabel(scope.kind));
+    row.append(caret, name, kind);
+    row.onclick = () => {
+      scope.expanded = !scope.expanded;
+      renderSignalTree();
+    };
+    fragment.append(row);
+    if (scope.expanded) {
+      for (const child of scope.children) {
+        if (child.type === 'scope') fragment.append(renderScope(child, depth + 1));
+        else fragment.append(createVarRow(child, depth + 1, false));
+      }
+    }
+    const wrapper = document.createElement('div');
+    wrapper.append(fragment);
+    return wrapper;
+  };
+  for (const root of simTreeRoots) treeEl.append(renderScope(root, 0));
+}
+
+function createVarRow(node: VarNode, depth: number, flat: boolean): HTMLElement {
+  const row = el('div', 'var-row' + (flat ? ' flat' : '') + (selectedVar?.fullName === node.fullName ? ' selected' : ''));
+  row.style.paddingLeft = `${4 + depth * 12}px`;
+  row.dataset.name = node.fullName;
+  row.title = `${node.fullName} · ${varKindLabel(node.kind)} · 位宽 ${node.width}`;
+  if (node.direction) {
+    const dir = el('span', `var-dir ${node.direction}`, directionLabel(node.direction));
+    dir.title = directionTitle(node.direction);
+    row.append(dir);
+  } else if (!flat) {
+    const spacer = el('span', 'var-dir');
+    spacer.style.visibility = 'hidden';
+    spacer.textContent = '入';
+    row.append(spacer);
+  }
+  const name = el('span', 'var-name', flat ? node.fullName : node.name);
+  const width = el('span', 'var-width', node.width > 1 ? `[${node.msb}:${node.lsb}]` : '');
+  const value = el('span', 'var-value');
+  value.dataset.name = node.fullName;
+  const display = displayForVar(node);
+  value.textContent = display.text;
+  value.title = display.text;
+  value.classList.toggle('unknown', display.unknown);
+  value.classList.toggle('empty', display.empty);
+  row.append(name, width, value);
+  row.draggable = true;
+  row.ondragstart = (event) => {
+    if (!event.dataTransfer) return;
+    event.dataTransfer.setData('text/plain', node.fullName);
+    event.dataTransfer.effectAllowed = 'copy';
+  };
+  row.onclick = () => selectSignal(node);
+  row.ondblclick = () => { addSignalToWave(node.fullName); };
+  return row;
+}
+
+function applyValuesToDom(): void {
+  for (const valueEl of document.querySelectorAll<HTMLElement>('.var-row .var-value')) {
+    const name = valueEl.dataset.name;
+    if (!name) continue;
+    const node = varByName.get(name);
+    if (!node) continue;
+    const display = displayForVar(node);
+    valueEl.textContent = display.text;
+    valueEl.title = display.text;
+    valueEl.classList.toggle('unknown', display.unknown);
+    valueEl.classList.toggle('empty', display.empty);
+  }
+  renderWatches();
+  updateDetailValue();
+}
+
+async function refreshSignalValues(): Promise<void> {
+  if (simState !== 'stopped') { applyValuesToDom(); return; }
+  const names = new Set<string>();
+  for (const row of document.querySelectorAll<HTMLElement>('.var-row')) {
+    if (row.dataset.name) names.add(row.dataset.name);
+  }
+  for (const name of watchNames) names.add(name);
+  if (selectedVar) names.add(selectedVar.fullName);
+  if (!names.size) return;
+  const seq = ++refreshSeq;
+  let values: Record<string, string | null>;
+  try {
+    values = await api.getValues([...names]);
+  } catch {
+    return;
+  }
+  if (seq !== refreshSeq) return;
+  for (const [name, value] of Object.entries(values)) signalValues.set(name, value);
+  applyValuesToDom();
+}
+
+function renderWatches(): void {
+  const section = $('watch-section');
+  section.innerHTML = '';
+  if (!watchNames.length) { section.hidden = true; return; }
+  section.hidden = false;
+  section.append(el('div', 'watch-title', '观察列表'));
+  for (const name of watchNames) {
+    const row = el('div', 'watch-row');
+    const label = el('span', 'watch-name', name);
+    label.title = name;
+    const value = el('span', 'watch-value');
+    value.dataset.watchName = name;
+    const node = varByName.get(name);
+    if (node && signalValues.has(name)) {
+      const display = displayForVar(node);
+      value.textContent = display.text;
+    } else {
+      value.textContent = signalValues.get(name) ?? '—';
+    }
+    const remove = el('button', 'watch-remove', '×');
+    remove.type = 'button';
+    remove.title = '取消观察';
+    remove.onclick = () => toggleWatch(name);
+    row.append(label, value, remove);
+    section.append(row);
+  }
+}
+
+function toggleWatch(name: string): void {
+  const index = watchNames.indexOf(name);
+  if (index >= 0) watchNames.splice(index, 1);
+  else watchNames.push(name);
+  renderWatches();
+  if (simState === 'stopped') void refreshSignalValues();
+  updateDetailButtons();
+}
+
+function selectSignal(node: VarNode): void {
+  selectedVar = node;
+  for (const row of document.querySelectorAll<HTMLElement>('.var-row')) {
+    row.classList.toggle('selected', row.dataset.name === node.fullName);
+  }
+  $('signal-detail-empty').hidden = true;
+  const body = $('signal-detail-body');
+  body.hidden = false;
+  $('detail-name').textContent = node.fullName;
+  const metaParts = [`类型 ${varKindLabel(node.kind)}`, `位宽 ${node.width}`];
+  if (node.width > 1) metaParts.push(`范围 [${node.msb}:${node.lsb}]`);
+  metaParts.push(node.signed ? '有符号' : '无符号');
+  if (node.direction) metaParts.push(directionTitle(node.direction));
+  $('detail-meta').textContent = metaParts.join(' · ');
+  $('detail-error').textContent = '';
+  const bits = signalValues.get(node.fullName);
+  const input = $input('detail-input');
+  if (bits && /^[01xzXZ]+$/.test(bits)) input.value = bits.toLowerCase();
+  else input.value = 'x'.repeat(Math.min(node.width, 64));
+  updateDetailValue();
+  updateDetailButtons();
+}
+
+function updateDetail(): void {
+  if (!selectedVar) {
+    $('signal-detail-empty').hidden = false;
+    $('signal-detail-body').hidden = true;
+  } else {
+    $('signal-detail-empty').hidden = true;
+    $('signal-detail-body').hidden = false;
+    updateDetailValue();
+    updateDetailButtons();
+  }
+}
+
+function updateDetailValue(): void {
+  if (!selectedVar) return;
+  const bits = signalValues.get(selectedVar.fullName);
+  $('detail-current').textContent = bits ?? '—';
+}
+
+function updateDetailButtons(): void {
+  if (!selectedVar) return;
+  const stopped = simState === 'stopped';
+  $button('btn-deposit').disabled = !stopped;
+  $button('btn-force').disabled = !stopped;
+  $button('btn-release').disabled = !stopped;
+  $button('btn-watch').textContent = watchNames.includes(selectedVar.fullName) ? '取消观察' : '观察';
+  $button('btn-wave').disabled = !waveView?.hasData();
+}
+
+function editedBits(): string | null {
+  if (!selectedVar) return null;
+  const raw = $input('detail-input').value.trim().toLowerCase().replace(/[\s_]+/g, '');
+  if (!raw) { $('detail-error').textContent = '请输入要写入的值'; return null; }
+  if (!/^[01xz]+$/.test(raw)) { $('detail-error').textContent = '值只能包含 0、1、x、z'; return null; }
+  if (raw.length !== selectedVar.width) {
+    $('detail-error').textContent = `位宽不匹配：${selectedVar.fullName} 需要 ${selectedVar.width} 位，当前输入 ${raw.length} 位`;
+    return null;
+  }
+  $('detail-error').textContent = '';
+  return raw;
+}
+
+async function doSetSignal(mode: 'force' | 'deposit'): Promise<void> {
+  if (!selectedVar) return;
+  if (simState !== 'stopped') { showToast('请先暂停仿真再修改信号', 'error'); return; }
+  const bits = editedBits();
+  if (bits === null) return;
+  const result = await api.setSignal(mode, selectedVar.fullName, bits);
+  if (!result.ok) {
+    $('detail-error').textContent = result.error ?? '操作失败';
+    return;
+  }
+  showToast(mode === 'force' ? `已强制 ${selectedVar.fullName} = ${bits}` : `已写入 ${selectedVar.fullName} = ${bits}`, 'success');
+  await refreshSignalValues();
+}
+
+async function doReleaseSignal(): Promise<void> {
+  if (!selectedVar) return;
+  if (simState !== 'stopped') { showToast('请先暂停仿真再释放信号', 'error'); return; }
+  const result = await api.releaseSignal(selectedVar.fullName);
+  if (!result.ok) {
+    $('detail-error').textContent = result.error ?? '操作失败';
+    return;
+  }
+  showToast(`已释放 ${selectedVar.fullName}`, 'success');
+  await refreshSignalValues();
+}
+
+function addSignalToWave(name: string): void {
+  if (!waveView.hasData()) {
+    showToast('当前没有波形数据：请确认顶层模块并开启自动波形后运行仿真', 'error');
+    return;
+  }
+  if (waveView.addSignalByPath(name)) {
+    setActivePanel('wave');
+    waveView.scrollTop(0);
+  } else {
+    showToast(`波形中没有信号 ${name}`, 'error');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Wave add dialog                                                     */
+/* ------------------------------------------------------------------ */
+
+function renderWaveAddList(): void {
+  const listEl = $('wave-add-list');
+  listEl.innerHTML = '';
+  const query = $input('wave-add-search').value.trim().toLowerCase();
+  const vars = waveView.availableVars();
+  const filtered = vars.filter(v => !query || v.displayPath.toLowerCase().includes(query));
+  if (!filtered.length) {
+    listEl.append(el('div', 'wave-add-empty', vars.length ? '没有匹配的信号' : '当前没有波形信号'));
+    return;
+  }
+  for (const v of filtered) {
+    const added = waveView.isAdded(v);
+    const row = el('div', 'wave-add-row' + (added ? ' added' : ''));
+    const name = el('span', 'add-name', v.displayPath);
+    name.title = v.displayPath;
+    const meta = el('span', 'add-meta', `${v.type} · ${v.width} 位`);
+    const state = el('span', 'add-state', added ? '已添加' : '添加');
+    row.append(name, meta, state);
+    if (!added) {
+      row.onclick = () => {
+        waveView.addSignalByVar(v);
+        setActivePanel('wave');
+        renderWaveAddList();
+      };
+    }
+    listEl.append(row);
+  }
+}
+
+async function exportWaveformPng(): Promise<void> {
+  const dataUrl = waveView.exportPng();
+  if (!dataUrl) { showToast('当前没有可导出的波形信号', 'error'); return; }
+  const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+  const defaultName = `${project?.name ?? 'waveform'}-waveform.png`;
+  try {
+    const saved = await api.saveFile({
+      title: '导出波形图片',
+      defaultPath: defaultName,
+      filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+      dataBase64: base64,
+    });
+    if (saved) showToast(`已导出波形图片：${saved}`, 'success');
+  } catch (error) {
+    showToast(`导出波形图片失败：${errorText(error)}`, 'error');
+  }
+}
+
+function openWaveAddDialog(): void {
+  $input('wave-add-search').value = '';
+  renderWaveAddList();
+  const dialog = $dialog('wave-add-dialog');
+  if (!dialog.open) dialog.showModal();
+  $input('wave-add-search').focus();
+}
+
+/* ------------------------------------------------------------------ */
+/* DOM bindings                                                        */
+/* ------------------------------------------------------------------ */
+
+function bindDialogs(): void {
+  $('settings-close').addEventListener('click', () => $dialog('settings-dialog').close());
+  $('settings-cancel').addEventListener('click', () => $dialog('settings-dialog').close());
+  $('settings-form').addEventListener('submit', event => { void saveSettingsDialog(event); });
+
+  $('newfile-close').addEventListener('click', () => $dialog('newfile-dialog').close());
+  $('newfile-cancel').addEventListener('click', () => $dialog('newfile-dialog').close());
+  $('newfile-form').addEventListener('submit', event => { void createNewFile(event); });
+
+  $('wave-add-close').addEventListener('click', () => $dialog('wave-add-dialog').close());
+  $input('wave-add-search').addEventListener('input', renderWaveAddList);
+}
+
+function bindToolbar(): void {
+  $button('btn-open').onclick = () => { void openProjectFlow(); };
+  $button('welcome-open').onclick = () => { void openProjectFlow(); };
+  $button('btn-settings').onclick = openSettingsDialog;
+  $button('btn-save').onclick = () => { void saveActive(); };
+  $button('btn-check').onclick = () => { void runCheck(true); };
+  $button('btn-synth').onclick = () => { void runSynthesisFlow(); };
+  $button('btn-synth-settings').onclick = openSynthDialog;
+  $button('btn-view-code').onclick = () => setView('code');
+  $button('btn-view-netlist').onclick = () => { if (netlistController?.hasDesign()) setView('netlist'); };
+  $button('btn-run').onclick = () => { void runSim(); };
+  $button('btn-pause').onclick = () => { void pauseSim(); };
+  $button('btn-continue').onclick = () => { void continueSim(); };
+  $button('btn-step').onclick = () => { void stepSim(); };
+  $button('btn-stop').onclick = () => { void stopSim(); };
+  $select('top-select').onchange = () => { void changeTop($select('top-select').value); };
+  $button('btn-new-file').onclick = openNewFileDialog;
+  $button('btn-refresh').onclick = () => { void refreshProject(); };
+  $button('btn-console-clear').onclick = clearConsole;
+  $input('console-input').addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    const input = $input('console-input');
+    const text = input.value;
+    if (!text) return;
+    input.value = '';
+    appendConsole(`› ${text}\n`, 'sys');
+    void api.inputSim(text + '\n').catch(() => undefined);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.panel-tab').forEach(btn => {
+    btn.onclick = () => setActivePanel(btn.dataset.panel ?? 'wave');
+  });
+
+  $input('signal-filter').addEventListener('input', () => {
+    signalFilter = $input('signal-filter').value;
+    renderSignalTree();
+    if (simState === 'stopped') void refreshSignalValues();
+  });
+  $button('btn-signal-refresh').onclick = () => {
+    if (simState === 'stopped') void refreshSignalValues();
+    else showToast('仿真暂停时才能读取信号值');
+  };
+  $button('btn-deposit').onclick = () => { void doSetSignal('deposit'); };
+  $button('btn-force').onclick = () => { void doSetSignal('force'); };
+  $button('btn-release').onclick = () => { void doReleaseSignal(); };
+  $button('btn-watch').onclick = () => { if (selectedVar) toggleWatch(selectedVar.fullName); };
+  $button('btn-wave').onclick = () => { if (selectedVar) addSignalToWave(selectedVar.fullName); };
+}
+
+function bindEditor(): void {
+  editor = monaco.editor.create($('editor'), {
+    model: null,
+    theme: 'ivstudio-dark',
+    automaticLayout: true,
+    fontSize: 13,
+    lineHeight: 22,
+    minimap: { enabled: false },
+    glyphMargin: true,
+    lineNumbersMinChars: 3,
+    renderLineHighlight: 'all',
+    matchBrackets: 'near',
+    guides: { indentation: false },
+    fontFamily: '"Cascadia Code", "Consolas", "Liberation Mono", "Noto Sans Mono CJK SC", monospace',
+    padding: { top: 8, bottom: 8 },
+    scrollBeyondLastLine: false,
+    smoothScrolling: true,
+    tabSize: 2,
+    insertSpaces: true,
+    wordWrap: 'off',
+  });
+  bpDecorations = editor.createDecorationsCollection();
+  execDecorations = editor.createDecorationsCollection();
+  editor.onDidChangeCursorPosition(() => updateCursorStatus());
+  editor.onMouseDown(event => {
+    const type = event.target.type;
+    if (type === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN
+      || type === monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS) {
+      const line = event.target.position?.lineNumber;
+      if (line && activePath) toggleBreakpoint(activePath, line);
+    }
+  });
+}
+
+function bindKeyboard(): void {
+  window.addEventListener('keydown', event => {
+    if (event.defaultPrevented) return;
+    const ctrl = event.ctrlKey || event.metaKey;
+    if (ctrl && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      void saveActive();
+      return;
+    }
+    if (ctrl && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'o') {
+      event.preventDefault();
+      void openProjectFlow();
+      return;
+    }
+    if (event.key === 'F5' && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat) void runSim();
+      return;
+    }
+    if (event.key === 'F5' && event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat) void stopSim();
+      return;
+    }
+    if (event.key === 'F6') {
+      event.preventDefault();
+      if (event.repeat) return;
+      if (simState === 'running') void pauseSim();
+      else if (simState === 'stopped') void continueSim();
+      return;
+    }
+    if (event.key === 'F10') {
+      event.preventDefault();
+      if (!event.repeat && simState === 'stopped') void stepSim();
+      return;
+    }
+    if (event.key === 'F9') {
+      event.preventDefault();
+      if (!event.repeat && activePath) {
+        const line = editor.getPosition()?.lineNumber;
+        if (line) toggleBreakpoint(activePath, line);
+      }
+    }
+  });
+}
+
+function bindResizers(): void {
+  const app = $('app');
+  const saved = (() => {
+    try { return JSON.parse(localStorage.getItem('ivstudio.layout') ?? '{}'); } catch { return {}; }
+  })() as Record<string, number>;
+  if (typeof saved.sidebar === 'number') app.style.setProperty('--sidebar-w', `${clamp(saved.sidebar, 170, 520)}px`);
+  if (typeof saved.right === 'number') app.style.setProperty('--right-w', `${clamp(saved.right, 240, 600)}px`);
+  if (typeof saved.bottom === 'number') app.style.setProperty('--bottom-h', `${clamp(saved.bottom, 120, Math.max(160, window.innerHeight - 280))}px`);
+
+  const persist = () => {
+    const sidebar = $('sidebar').getBoundingClientRect().width;
+    const right = $('rightbar').getBoundingClientRect().width;
+    const bottom = $('bottom').getBoundingClientRect().height;
+    try { localStorage.setItem('ivstudio.layout', JSON.stringify({ sidebar, right, bottom })); } catch { /* ignore */ }
+  };
+
+  document.querySelectorAll<HTMLElement>('.resizer').forEach(resizer => {
+    resizer.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      resizer.setPointerCapture(event.pointerId);
+      resizer.classList.add('dragging');
+      const kind = resizer.dataset.resize;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const startSidebar = $('sidebar').getBoundingClientRect().width;
+      const startRight = $('rightbar').getBoundingClientRect().width;
+      const startBottom = $('bottom').getBoundingClientRect().height;
+      const move = (ev: PointerEvent) => {
+        if (kind === 'sidebar') {
+          app.style.setProperty('--sidebar-w', `${clamp(startSidebar + ev.clientX - startX, 170, 520)}px`);
+        } else if (kind === 'right') {
+          app.style.setProperty('--right-w', `${clamp(startRight - (ev.clientX - startX), 240, 600)}px`);
+        } else {
+          app.style.setProperty('--bottom-h', `${clamp(startBottom - (ev.clientY - startY), 120, Math.max(160, window.innerHeight - 280))}px`);
+        }
+        editor.layout();
+      };
+      const up = () => {
+        resizer.classList.remove('dragging');
+        resizer.removeEventListener('pointermove', move);
+        persist();
+      };
+      resizer.addEventListener('pointermove', move);
+      resizer.addEventListener('pointerup', up, { once: true });
+      resizer.addEventListener('pointercancel', up, { once: true });
+    });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* View switch and synthesis (Yosys)                                   */
+/* ------------------------------------------------------------------ */
+
+function setView(mode: 'code' | 'netlist'): void {
+  viewMode = mode;
+  const codeView = $('code-view');
+  const netView = $('netlist-view');
+  codeView.hidden = mode !== 'code';
+  netView.hidden = mode !== 'netlist';
+  $button('btn-view-code').classList.toggle('active', mode === 'code');
+  $button('btn-view-netlist').classList.toggle('active', mode === 'netlist');
+  if (mode === 'netlist') {
+    netlistController?.onShown();
+  } else if (editor) {
+    editor.layout();
+  }
+  updateControls();
+}
+
+function fillModuleList(): void {
+  const datalist = $('module-list');
+  datalist.innerHTML = '';
+  if (!project) return;
+  for (const moduleName of project.modules) {
+    const opt = document.createElement('option');
+    opt.value = moduleName;
+    datalist.append(opt);
+  }
+}
+
+function effectiveSynthTop(): string {
+  if (!project) return '';
+  return $input('synth-top').value.trim() || pickSynthesisTop(project.modules, project.config.top);
+}
+
+function generateSynthScriptFromDialog(): string {
+  if (!project) return '';
+  return buildSynthesisScript({
+    template: $select('synth-template').value,
+    top: effectiveSynthTop(),
+    files: synthesisInputFiles(project.config.files, project.verilogFiles),
+    includes: project.config.includes,
+    defines: project.config.defines,
+  });
+}
+
+function regenerateSynthScript(): void {
+  try {
+    $textarea('synth-script').value = generateSynthScriptFromDialog();
+    $('synth-error').textContent = '';
+  } catch (error) {
+    $('synth-error').textContent = errorText(error);
+  }
+}
+
+function updateSynthHint(): void {
+  $('synth-hint').textContent = synthTemplate($select('synth-template').value).description;
+}
+
+function openSynthDialog(): void {
+  if (!project) return;
+  const select = $select('synth-template');
+  select.innerHTML = '';
+  for (const tpl of SYNTH_TEMPLATES) {
+    const opt = document.createElement('option');
+    opt.value = tpl.id;
+    opt.textContent = tpl.label;
+    select.append(opt);
+  }
+  const settings = project.config.synthesis;
+  select.value = SYNTH_TEMPLATES.some(t => t.id === settings.template) ? settings.template : SYNTH_TEMPLATES[0].id;
+  $input('synth-top').value = settings.top;
+  fillModuleList();
+  $('synth-error').textContent = '';
+  updateSynthHint();
+  synthScriptDirty = !!settings.script;
+  if (settings.script) $textarea('synth-script').value = settings.script;
+  else regenerateSynthScript();
+  $dialog('synth-dialog').showModal();
+}
+
+async function saveSynthDialog(runAfter: boolean): Promise<void> {
+  if (!project) return;
+  const template = $select('synth-template').value;
+  const top = $input('synth-top').value.trim();
+  const scriptText = $textarea('synth-script').value;
+  let generated = '';
+  try { generated = generateSynthScriptFromDialog(); } catch { generated = ''; }
+  const script = generated && scriptText.trim() === generated.trim() ? '' : scriptText;
+  try {
+    const updated = await api.saveConfig({ ...project.config, synthesis: { template, script, top } });
+    project = updated;
+    projectModules = [...updated.modules];
+    renderProject();
+    $dialog('synth-dialog').close();
+    showToast('综合设置已保存', 'success');
+    if (runAfter) await runSynthesisFlow();
+  } catch (error) {
+    $('synth-error').textContent = errorText(error);
+  }
+}
+
+function bindSynthDialog(): void {
+  $('synth-close').onclick = () => $dialog('synth-dialog').close();
+  $('synth-cancel').onclick = () => $dialog('synth-dialog').close();
+  $select('synth-template').onchange = () => {
+    synthScriptDirty = false;
+    updateSynthHint();
+    regenerateSynthScript();
+  };
+  $input('synth-top').addEventListener('input', () => {
+    if (!synthScriptDirty) regenerateSynthScript();
+  });
+  $textarea('synth-script').addEventListener('input', () => { synthScriptDirty = true; });
+  $button('synth-restore').onclick = () => { synthScriptDirty = false; regenerateSynthScript(); };
+  $('synth-form').addEventListener('submit', event => { event.preventDefault(); void saveSynthDialog(false); });
+  $button('synth-save-run').onclick = () => { void saveSynthDialog(true); };
+}
+
+function normalizeSynthSource(file: string): string | null {
+  if (!project) return null;
+  let cleaned = file.trim().replace(/\\/g, '/').replace(/^"|"$/g, '');
+  if (/^[A-Za-z]:\//.test(cleaned) || cleaned.startsWith('/')) {
+    const root = project.root.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (cleaned.startsWith(root + '/')) cleaned = cleaned.slice(root.length + 1);
+    else return null;
+  }
+  cleaned = cleaned.replace(/^\.\//, '');
+  return cleaned;
+}
+
+async function runSynthesisFlow(): Promise<void> {
+  if (!project || synthBusy) return;
+  if (!appInfo?.toolchain.yosys) {
+    showToast('未找到 Yosys：请安装 yosys（PATH）或通过 IVSTUDIO_YOSYS 指定可执行文件', 'error');
+    return;
+  }
+  if (!project.config.synthesis.top && !pickSynthesisTop(project.modules, project.config.top)) {
+    showToast('请先在综合设置中指定顶层模块', 'error');
+    openSynthDialog();
+    return;
+  }
+  synthBusy = true;
+  updateControls();
+  $button('btn-synth').textContent = '综合中…';
+  const settings = project.config.synthesis;
+  const templateLabel = synthTemplate(settings.template).label;
+  let res: SynthResult;
+  try {
+    res = await api.runSynth({
+      buffers: collectBuffers(), template: settings.template, script: settings.script, top: settings.top,
+    });
+  } catch (error) {
+    res = { ok: false, log: '', diagnostics: [], error: `综合请求失败：${errorText(error)}` };
+  }
+  synthBusy = false;
+  updateControls();
+  $button('btn-synth').textContent = '综合';
+  synthDiagnostics = res.diagnostics ?? [];
+  if (res.log) appendConsole(`── Yosys 综合（${templateLabel}）──\n${res.log}${res.log.endsWith('\n') ? '' : '\n'}`, 'sys');
+  applyDiagnostics();
+  if (!res.ok) {
+    if (res.error) showToast(res.error, 'error');
+    setActivePanel(synthDiagnostics.length ? 'problems' : 'console');
+    return;
+  }
+  const loaded = netlistController?.loadResult(res, templateLabel, project) ?? false;
+  if (!loaded) {
+    setActivePanel('console');
+    showToast('网表加载失败，详情见控制台', 'error');
+    return;
+  }
+  setView('netlist');
+  if (res.stats) {
+    const depth = res.stats ? '' : '';
+    void depth;
+    showToast(`综合完成：${res.stats.cells} 个单元，${res.stats.ffCount} 个触发器`, 'success');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* TB-less stimulus panel                                              */
+/* ------------------------------------------------------------------ */
+
+function setStimulusStatus(text: string, kind: '' | 'ok' | 'error' = ''): void {
+  const el = $('stim-status');
+  el.textContent = text;
+  el.className = `stim-status${kind ? ' ' + kind : ''}`;
+}
+
+function syncStimTopOptions(): void {
+  const select = $select('stim-top');
+  const modules = project?.modules ?? [];
+  const previous = stimTop || select.value;
+  select.innerHTML = '';
+  if (!project || !modules.length) {
+    const opt = el('option', '', '（无模块）');
+    opt.value = '';
+    select.append(opt);
+    select.disabled = true;
+    stimTop = '';
+    return;
+  }
+  select.disabled = false;
+  for (const name of modules) {
+    const opt = el('option', '', name);
+    opt.value = name;
+    select.append(opt);
+  }
+  if (modules.includes(previous)) select.value = previous;
+  else select.value = pickSynthesisTop(modules, project.config.top) || modules[0];
+  stimTop = select.value;
+}
+
+function resetStimulusState(): void {
+  if (stimSaveTimer) { clearTimeout(stimSaveTimer); stimSaveTimer = undefined; }
+  stimTop = '';
+  stimPorts = [];
+  stimModel = null;
+  stimSelected = null;
+  stimLoadedTop = '';
+  stimBusy = false;
+  $input('stim-stop').value = '100';
+  setStimulusStatus('');
+  const signals = $('stim-signals');
+  signals.replaceChildren(el('div', 'panel-hint', '选择顶层模块并读取端口后，可在此为无 testbench 的模块配置时钟、复位与输入激励。'));
+  const editor = $('stim-editor');
+  editor.replaceChildren(el('div', 'panel-hint', '选择左侧输入端口编辑激励；输出端口仅观测，双向端口暂不支持自动激励。'));
+  updateStimControls();
+}
+
+function updateStimControls(): void {
+  const hasProject = !!project;
+  const hasModules = hasProject && !!project!.modules.length;
+  const busy = stimBusy;
+  const ready = !!stimModel && !!stimPorts.length;
+  $select('stim-top').disabled = !hasModules || busy;
+  $button('stim-refresh').disabled = !hasModules || busy || !stimTop;
+  $button('stim-auto').disabled = !ready || busy;
+  $input('stim-stop').disabled = !ready || busy;
+  $button('stim-preview').disabled = !ready || busy;
+  $button('stim-export').disabled = !ready || busy;
+  $button('stim-run').disabled = !ready || busy;
+}
+
+function onStimulusPanelShown(): void {
+  if (!project || !project.modules.length || stimBusy) return;
+  if (!stimTop) syncStimTopOptions();
+  if (!stimModel && !stimPorts.length) void loadStimulusPorts();
+}
+
+async function loadStimulusPorts(): Promise<void> {
+  if (!project || stimBusy) return;
+  const top = $select('stim-top').value || stimTop;
+  if (!top) { showToast('请先选择顶层模块', 'error'); return; }
+  stimBusy = true;
+  stimTop = top;
+  updateStimControls();
+  $('stim-signals').replaceChildren(el('div', 'panel-hint', '正在读取端口…'));
+  $('stim-editor').replaceChildren(el('div', 'panel-hint', '正在读取端口…'));
+  setStimulusStatus('正在读取端口…');
+  try {
+    const ports = await api.extractPorts({ buffers: collectBuffers(), top });
+    if (!project || $select('stim-top').value !== top) return;
+    let raw: unknown = null;
+    let loadedFromFile = false;
+    try {
+      const text = await api.readFile(`stimulus/${top}.ivstim`);
+      raw = JSON.parse(text);
+      loadedFromFile = true;
+    } catch { raw = null; }
+    stimPorts = ports;
+    stimLoadedTop = top;
+    stimModel = raw ? coerceStimulus(raw, top, ports) : defaultStimulus(top, ports);
+    stimSelected = ports.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name
+      ?? ports.find(p => p.direction === 'input')?.name
+      ?? ports[0]?.name
+      ?? null;
+    $input('stim-stop').value = String(stimModel.stopTime);
+    renderStimSignals();
+    renderStimEditor();
+    setStimulusStatus(loadedFromFile ? `已载入 stimulus/${top}.ivstim` : '已生成默认激励，可编辑后保存', loadedFromFile ? 'ok' : '');
+  } catch (error) {
+    const message = errorText(error);
+    stimPorts = [];
+    stimModel = null;
+    stimLoadedTop = '';
+    stimSelected = null;
+    renderStimSignals();
+    renderStimEditor();
+    setStimulusStatus('读取端口失败', 'error');
+    appendConsole(`[激励] 读取端口失败：\n${message}\n`, 'stderr');
+    showToast(`读取端口失败：${message.split('\n')[0]}`, 'error');
+  } finally {
+    stimBusy = false;
+    updateStimControls();
+  }
+}
+
+function stimSummaryForPort(port: PortInfo): string {
+  if (port.direction === 'output') return '输出观测';
+  if (port.direction === 'inout') return '双向（不支持）';
+  const signal = stimModel?.signals[port.name];
+  if (!signal) return '—';
+  if (signal.kind === 'clock') return `时钟 ${formatNs(signal.period)}ns`;
+  if (signal.events.length <= 1) return `常量 ${signal.events[0]?.value ?? '—'}`;
+  return `时间线 ${signal.events.length} 个事件`;
+}
+
+function renderStimSignals(): void {
+  const container = $('stim-signals');
+  container.innerHTML = '';
+  if (!project) {
+    container.append(el('div', 'panel-hint', '尚未打开项目。'));
+    return;
+  }
+  if (!stimPorts.length) {
+    container.append(el('div', 'panel-hint', stimBusy ? '正在读取端口…' : '选择顶层模块并点击「读取端口」后，可在此配置激励。'));
+    return;
+  }
+  for (const port of stimPorts) {
+    const row = el('div', 'stim-row' + (port.direction !== 'input' ? ' output' : '') + (stimSelected === port.name ? ' selected' : ''));
+    row.title = `${port.name} · ${directionTitle(port.direction)} · 位宽 ${port.width}`;
+    const badge = el('span', `var-dir ${port.direction}`, directionLabel(port.direction));
+    const name = el('span', 'stim-name', port.name);
+    const width = el('span', 'stim-width', port.width > 1 ? `[${port.msb}:${port.lsb}]` : '');
+    const summary = el('span', 'stim-summary', stimSummaryForPort(port));
+    summary.title = summary.textContent ?? '';
+    row.append(badge, name, width, summary);
+    row.onclick = () => {
+      stimSelected = port.name;
+      renderStimSignals();
+      renderStimEditor();
+    };
+    container.append(row);
+  }
+}
+
+function stimValidationErrors(): string[] {
+  if (!stimModel || !stimPorts.length) return ['尚未读取端口或没有激励配置'];
+  return validateStimulus(stimModel, stimPorts);
+}
+
+function refreshStimValidation(): void {
+  const validation = document.getElementById('stim-validation');
+  if (!validation) return;
+  const errors = stimValidationErrors();
+  validation.textContent = errors.slice(0, 8).join('\n') + (errors.length > 8 ? `\n…共 ${errors.length} 个问题` : '');
+  validation.hidden = errors.length === 0;
+}
+
+function setStimEditorError(message: string): void {
+  const validation = document.getElementById('stim-validation');
+  if (validation) { validation.textContent = message; validation.hidden = false; }
+}
+
+function markStimChanged(): void {
+  stimDirtyChanged();
+}
+
+function stimDirtyChanged(): void {
+  refreshStimValidation();
+  renderStimSignals();
+  setStimulusStatus('正在保存…');
+  if (stimSaveTimer) clearTimeout(stimSaveTimer);
+  stimSaveTimer = setTimeout(() => { stimSaveTimer = undefined; void saveStimulusNow(); }, 500);
+}
+
+async function saveStimulusNow(): Promise<boolean> {
+  if (!project || !stimModel || !stimTop) return false;
+  if (stimSaveTimer) { clearTimeout(stimSaveTimer); stimSaveTimer = undefined; }
+  try {
+    await api.writeFile(`stimulus/${stimTop}.ivstim`, JSON.stringify(stimModel, null, 2) + '\n');
+    if (stimTop === $select('stim-top').value) setStimulusStatus(`已保存 stimulus/${stimTop}.ivstim`, 'ok');
+    return true;
+  } catch (error) {
+    setStimulusStatus('保存激励失败', 'error');
+    appendConsole(`[激励] 保存失败：${errorText(error)}\n`, 'stderr');
+    return false;
+  }
+}
+
+function stimNumberField(labelText: string, value: number, step: number, min: number, onValid: (value: number) => void, wide = false): HTMLElement {
+  const field = el('label', 'stim-field');
+  field.append(el('span', '', labelText));
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.className = 'text-input' + (wide ? ' wide' : '');
+  input.step = String(step);
+  input.min = String(min);
+  input.value = String(value);
+  input.addEventListener('input', () => {
+    const parsed = Number(input.value);
+    if (!Number.isFinite(parsed)) { setStimEditorError('请输入有效数字'); return; }
+    onValid(parsed);
+  });
+  field.append(input);
+  return field;
+}
+
+function renderStimEditor(): void {
+  const container = $('stim-editor');
+  container.innerHTML = '';
+  if (!stimModel || !stimPorts.length) {
+    container.append(el('div', 'panel-hint', '读取端口后选择左侧输入端口，可配置时钟或时间线激励。'));
+    return;
+  }
+  const port = stimPorts.find(p => p.name === stimSelected);
+  if (!port) {
+    container.append(el('div', 'panel-hint', '选择左侧输入端口编辑激励。'));
+    return;
+  }
+  const title = el('div', 'stim-editor-title', port.name + (port.width > 1 ? ` [${port.msb}:${port.lsb}]` : ''));
+  const meta = el('div', 'stim-editor-meta', `${directionTitle(port.direction)} · 位宽 ${port.width}`);
+  container.append(title, meta);
+
+  if (port.direction === 'inout') {
+    container.append(el('div', 'stim-hint', '双向端口暂不支持自动激励；生成的 testbench 中仅连接为 wire，不主动驱动。'));
+    return;
+  }
+  if (port.direction === 'output') {
+    container.append(el('div', 'stim-hint', '输出端口仅用于观测，不需要配置激励。'));
+    const dump = el('div', 'stim-hint', '生成 TB 时会通过 $dumpvars 记录该端口波形，并可在波形查看器中观察。');
+    container.append(dump);
+    return;
+  }
+  let signal = stimModel.signals[port.name];
+  if (!signal) {
+    signal = { kind: 'timeline', events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
+    stimModel.signals[port.name] = signal;
+  }
+
+  if (port.width === 1) {
+    const row = el('div', 'stim-form-row');
+    const field = el('label', 'stim-field');
+    field.append(el('span', '', '激励类型'));
+    const select = document.createElement('select');
+    select.className = 'select';
+    for (const [value, label] of [['clock', '时钟'], ['timeline', '电平/时间线']]) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      select.append(opt);
+    }
+    select.value = signal.kind;
+    select.onchange = () => {
+      if (!stimModel) return;
+      if (select.value === 'clock') {
+        stimModel.signals[port.name] = { kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' };
+      } else {
+        stimModel.signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0' }] };
+      }
+      renderStimEditor();
+      markStimChanged();
+    };
+    field.append(select);
+    row.append(field);
+    container.append(row);
+  }
+
+  const validation = el('div', 'stim-validation');
+  validation.id = 'stim-validation';
+  validation.hidden = true;
+  container.append(validation);
+
+  if (signal.kind === 'clock') {
+    const row = el('div', 'stim-form-row');
+    const periodField = stimNumberField('周期 (ns)', signal.period, 0.001, 0.002, value => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'clock') return;
+      s.period = value;
+      markStimChanged();
+    });
+    row.append(periodField);
+    const dutyField = stimNumberField('占空比 (%)', signal.duty, 1, 1, value => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'clock') return;
+      s.duty = value;
+      markStimChanged();
+    });
+    row.append(dutyField);
+    const phaseField = stimNumberField('初相位 (ns)', signal.phase, 0.001, 0, value => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'clock') return;
+      s.phase = value;
+      markStimChanged();
+    });
+    row.append(phaseField);
+    const initField = el('label', 'stim-field');
+    initField.append(el('span', '', '初始电平'));
+    const initSelect = document.createElement('select');
+    initSelect.className = 'select';
+    for (const value of ['0', '1']) {
+      const opt = el('option', '', value);
+      opt.value = value;
+      initSelect.append(opt);
+    }
+    initSelect.value = signal.initial;
+    initSelect.onchange = () => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'clock') return;
+      s.initial = initSelect.value === '1' ? '1' : '0';
+      markStimChanged();
+    };
+    initField.append(initSelect);
+    row.append(initField);
+    container.append(row);
+    container.append(el('div', 'stim-hint', '时钟由生成的 testbench 用 initial/forever 延时产生；周期、占空比和初相位精度为 1 ps。'));
+  } else {
+    const toolbar = el('div', 'stim-timeline-toolbar');
+    const addBtn = el('button', 'btn small', '＋ 添加事件') as HTMLButtonElement;
+    addBtn.type = 'button';
+    addBtn.onclick = () => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'timeline') return;
+      const maxTime = s.events.reduce((max, e) => Number.isFinite(e.time) ? Math.max(max, e.time) : max, 0);
+      const lastValue = s.events[s.events.length - 1]?.value ?? '0'.repeat(port.width);
+      s.events.push({ time: Math.round((maxTime + 10) * 1000) / 1000, value: lastValue.length === port.width ? lastValue : '0'.repeat(port.width) });
+      renderStimEditor();
+      markStimChanged();
+    };
+    toolbar.append(addBtn);
+    const sortBtn = el('button', 'btn small', '按时间排序') as HTMLButtonElement;
+    sortBtn.type = 'button';
+    sortBtn.onclick = () => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'timeline') return;
+      s.events.sort((a, b) => a.time - b.time);
+      renderStimEditor();
+      markStimChanged();
+    };
+    toolbar.append(sortBtn);
+    toolbar.append(el('span', 'stim-hint', `必须包含时间 0 的初始事件；值长度 ${port.width}，字符 0/1/x/z`));
+    container.append(toolbar);
+
+    const table = el('div', 'stim-events');
+    const header = el('div', 'stim-events-header');
+    header.append(el('span', 'c-time', '时间 (ns)'), el('span', 'c-value', '值（二进制）'), el('span', 'c-act', ''));
+    table.append(header);
+    signal.events.forEach((event, index) => {
+      const row = el('div', 'stim-event-row');
+      const timeInput = document.createElement('input');
+      timeInput.type = 'number';
+      timeInput.className = 'text-input mono c-time';
+      timeInput.step = '0.001';
+      timeInput.min = '0';
+      timeInput.value = String(event.time);
+      timeInput.addEventListener('input', () => {
+        if (!stimModel) return;
+        const s = stimModel.signals[port.name];
+        if (s?.kind !== 'timeline') return;
+        const parsed = Number(timeInput.value);
+        if (!Number.isFinite(parsed)) { setStimEditorError('请输入有效的事件时间'); return; }
+        const target = s.events[index];
+        if (!target) return;
+        target.time = parsed;
+        markStimChanged();
+      });
+      const valueInput = document.createElement('input');
+      valueInput.type = 'text';
+      valueInput.className = 'text-input mono c-value';
+      valueInput.spellcheck = false;
+      valueInput.autocomplete = 'off';
+      valueInput.value = event.value;
+      valueInput.addEventListener('input', () => {
+        if (!stimModel) return;
+        const s = stimModel.signals[port.name];
+        if (s?.kind !== 'timeline') return;
+        const target = s.events[index];
+        if (!target) return;
+        target.value = valueInput.value.trim().toLowerCase();
+        markStimChanged();
+      });
+      const remove = el('button', 'stim-remove', '×') as HTMLButtonElement;
+      remove.type = 'button';
+      remove.title = '删除该事件';
+      remove.onclick = () => {
+        if (!stimModel) return;
+        const s = stimModel.signals[port.name];
+        if (s?.kind !== 'timeline') return;
+        s.events.splice(index, 1);
+        renderStimEditor();
+        markStimChanged();
+      };
+      row.append(timeInput, valueInput, remove);
+      table.append(row);
+    });
+    container.append(table);
+    container.append(el('div', 'stim-hint', '修改事件后会在 0.5 秒内自动保存到 stimulus/<顶层>.ivstim；点击「生成并运行」会用 Icarus 运行到结束时间。'));
+  }
+  refreshStimValidation();
+}
+
+function ensureValidStimulus(): boolean {
+  if (!stimModel || !stimPorts.length) {
+    showToast('请先读取端口并配置激励', 'error');
+    return false;
+  }
+  const errors = stimValidationErrors();
+  if (errors.length) {
+    showToast(errors[0], 'error');
+    appendConsole(`[激励] 校验失败：\n${errors.join('\n')}\n`, 'stderr');
+    const validation = document.getElementById('stim-validation');
+    if (!validation) { /* editor may not show a validation element for output ports */ }
+    return false;
+  }
+  return true;
+}
+
+function buildStimulusTestbench(): { moduleName: string; vcdFile: string; source: string } {
+  if (!project || !stimModel || !stimPorts.length) throw new Error('尚未读取端口');
+  const moduleName = uniqueTbModuleName(stimModel.top, project.modules);
+  return generateTestbench(stimModel, stimPorts, { moduleName });
+}
+
+function openTbPreviewDialog(): void {
+  if (!ensureValidStimulus() || !stimModel) return;
+  let tb;
+  try { tb = buildStimulusTestbench(); } catch (error) { showToast(errorText(error), 'error'); return; }
+  $textarea('tb-preview-text').value = tb.source;
+  $('tb-preview-info').textContent = `模块名：${tb.moduleName} · 波形文件：${tb.vcdFile} · 结束时间：${formatNs(stimModel.stopTime)} ns`;
+  $dialog('tb-preview-dialog').showModal();
+}
+
+function defaultTbExportPath(moduleName: string): string {
+  const hasTbDir = !!project?.files.some(node => node.type === 'dir' && node.name === 'tb');
+  return `${hasTbDir ? 'tb/' : ''}${moduleName}.v`;
+}
+
+function openStimulusExportDialog(): void {
+  if (!ensureValidStimulus() || !stimModel) return;
+  let tb;
+  try { tb = buildStimulusTestbench(); } catch (error) { showToast(errorText(error), 'error'); return; }
+  $input('export-tb-path').value = defaultTbExportPath(tb.moduleName);
+  $('export-tb-note').textContent = `模块 ${tb.moduleName}，波形文件 ${tb.vcdFile}；导出后可直接用 iverilog/vvp 独立运行。`;
+  $('export-tb-error').textContent = '';
+  $dialog('export-tb-dialog').showModal();
+  $input('export-tb-path').focus();
+  $input('export-tb-path').select();
+}
+
+async function submitStimulusExport(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!project || !stimModel) return;
+  if (!ensureValidStimulus()) return;
+  const rel = $input('export-tb-path').value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const err = $('export-tb-error');
+  if (!rel) { err.textContent = '请输入保存路径'; return; }
+  if (!/\.v$/i.test(rel)) { err.textContent = '保存路径必须以 .v 结尾'; return; }
+  let tb;
+  try { tb = buildStimulusTestbench(); } catch (error) { err.textContent = errorText(error); return; }
+  if (project.verilogFiles.includes(rel)) {
+    if (!window.confirm(`文件 ${rel} 已存在，确定覆盖吗？`)) return;
+  }
+  await saveStimulusNow();
+  try {
+    await api.writeFile(rel, tb.source);
+    const updated = await api.refreshProject();
+    project = updated;
+    projectModules = [...updated.modules];
+    renderProject();
+    $dialog('export-tb-dialog').close();
+    showToast(`已导出 testbench：${rel}`, 'success');
+    setView('code');
+    await openFile(rel, { line: 1 });
+  } catch (error) {
+    err.textContent = errorText(error);
+  }
+}
+
+async function runStimulus(): Promise<void> {
+  if (!project || stimBusy) return;
+  if (!appInfo?.toolchain.iverilog || !appInfo.toolchain.patched) {
+    showToast('未找到带调试补丁的 vvp，请先构建随附工具链（npm run ivdbg:build）', 'error');
+    return;
+  }
+  if (!ensureValidStimulus() || !stimModel) return;
+  let tb;
+  try { tb = buildStimulusTestbench(); } catch (error) { showToast(errorText(error), 'error'); return; }
+  await saveStimulusNow();
+  const banner = `[激励] 顶层 ${stimModel.top}，生成临时 testbench ${tb.moduleName}，运行到 ${formatNs(stimModel.stopTime)} ns\n`;
+  await launchSimulation({
+    topOverride: tb.moduleName,
+    extraSources: [{ path: '.ivstudio_tb.v', text: tb.source }],
+  }, { requireConfigTop: false, banner });
+}
+
+function bindStimulusPanel(): void {
+  $select('stim-top').addEventListener('change', () => {
+    if (stimBusy) return;
+    if (stimSaveTimer) { clearTimeout(stimSaveTimer); stimSaveTimer = undefined; }
+    stimTop = $select('stim-top').value;
+    stimPorts = [];
+    stimModel = null;
+    stimSelected = null;
+    stimLoadedTop = '';
+    $input('stim-stop').value = '100';
+    setStimulusStatus('');
+    renderStimSignals();
+    renderStimEditor();
+    updateStimControls();
+    if (activePanel === 'stimulus') void loadStimulusPorts();
+  });
+  $button('stim-refresh').onclick = () => { void loadStimulusPorts(); };
+  $button('stim-auto').onclick = () => {
+    if (!project || !stimPorts.length || !stimTop) { showToast('请先读取端口', 'error'); return; }
+    stimModel = defaultStimulus(stimTop, stimPorts);
+    if (!stimSelected || !stimPorts.some(p => p.name === stimSelected && p.direction === 'input')) {
+      stimSelected = stimPorts.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name
+        ?? stimPorts.find(p => p.direction === 'input')?.name ?? stimSelected;
+    }
+    $input('stim-stop').value = String(stimModel.stopTime);
+    renderStimSignals();
+    renderStimEditor();
+    markStimChanged();
+    showToast('已按端口名生成默认激励', 'success');
+  };
+  $input('stim-stop').addEventListener('input', () => {
+    if (!stimModel) return;
+    const value = Number($input('stim-stop').value);
+    if (!Number.isFinite(value)) { setStimEditorError('请输入有效的结束时间'); return; }
+    stimModel.stopTime = value;
+    markStimChanged();
+  });
+  $button('stim-preview').onclick = openTbPreviewDialog;
+  $button('stim-export').onclick = openStimulusExportDialog;
+  $button('stim-run').onclick = () => { void runStimulus(); };
+
+  $('tb-preview-close').onclick = () => $dialog('tb-preview-dialog').close();
+  $('tb-preview-close2').onclick = () => $dialog('tb-preview-dialog').close();
+  $button('tb-preview-copy').onclick = () => {
+    const textarea = $textarea('tb-preview-text');
+    const text = textarea.value;
+    const fallback = () => {
+      textarea.focus();
+      textarea.select();
+      try {
+        const ok = document.execCommand('copy');
+        if (ok) showToast('已复制到剪贴板', 'success');
+        else showToast('复制失败，请手动全选复制', 'error');
+      } catch { showToast('复制失败，请手动全选复制', 'error'); }
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(() => showToast('已复制到剪贴板', 'success')).catch(fallback);
+    } else fallback();
+  };
+  $('export-tb-close').onclick = () => $dialog('export-tb-dialog').close();
+  $('export-tb-cancel').onclick = () => $dialog('export-tb-dialog').close();
+  $('export-tb-form').addEventListener('submit', event => { void submitStimulusExport(event); });
+}
+
+/* ------------------------------------------------------------------ */
+/* Language services: project index, hover, definition, refs, rename   */
+/* ------------------------------------------------------------------ */
+
+const KIND_LABELS: Record<SymbolKind, string> = {
+  module: '模块', port: '端口', wire: '线网 (wire)', reg: '寄存器 (reg)', integer: '整数',
+  genvar: '生成变量 (genvar)', time: '时间变量', real: '实数', event: '事件',
+  parameter: '参数', localparam: '局部参数', instance: '实例', function: '函数', task: '任务', other: '符号',
+};
+
+function directionZh(direction: string | undefined): string {
+  switch (direction) {
+    case 'input': return '输入';
+    case 'output': return '输出';
+    case 'inout': return '双向';
+    default: return '';
+  }
+}
+
+function symbolHoverLabel(symbol: SymbolInfo): string {
+  if (symbol.kind === 'port') {
+    const parts = ['端口', directionZh(symbol.direction)];
+    if (symbol.detail) parts.push(symbol.detail);
+    if (symbol.rangeText) parts.push(symbol.rangeText);
+    if (symbol.signed) parts.push('有符号');
+    return parts.filter(Boolean).join(' · ');
+  }
+  const parts = [KIND_LABELS[symbol.kind] ?? symbol.kind];
+  if (symbol.kind === 'instance' && symbol.detail) parts.push(`类型 ${symbol.detail}`);
+  if (symbol.rangeText) parts.push(symbol.rangeText);
+  if (symbol.signed) parts.push('有符号');
+  return parts.join(' · ');
+}
+
+function completionKindForSymbol(symbol: SymbolInfo): monaco.languages.CompletionItemKind {
+  switch (symbol.kind) {
+    case 'module': return monaco.languages.CompletionItemKind.Module;
+    case 'instance': return monaco.languages.CompletionItemKind.Variable;
+    case 'function': case 'task': return monaco.languages.CompletionItemKind.Function;
+    case 'parameter': case 'localparam': return monaco.languages.CompletionItemKind.Constant;
+    default: return monaco.languages.CompletionItemKind.Variable;
+  }
+}
+
+function documentSymbolKind(kind: SymbolKind): monaco.languages.SymbolKind {
+  switch (kind) {
+    case 'module': return monaco.languages.SymbolKind.Module;
+    case 'function': case 'task': return monaco.languages.SymbolKind.Function;
+    case 'parameter': case 'localparam': return monaco.languages.SymbolKind.Constant;
+    case 'instance': return monaco.languages.SymbolKind.Object;
+    case 'reg': case 'integer': return monaco.languages.SymbolKind.Variable;
+    default: return monaco.languages.SymbolKind.Field;
+  }
+}
+
+function relPathForModel(model: monaco.editor.ITextModel): string | undefined {
+  for (const doc of docs.values()) if (doc.model === model) return doc.relPath;
+  return undefined;
+}
+
+function fileSymbolsForCompletion(relPath: string, line: number): SymbolInfo[] {
+  const modules = [...verilogIndex.modules.values()].filter(m => m.file === relPath);
+  if (!modules.length) return [];
+  let chosen = modules[0];
+  for (const mod of modules) if (mod.line <= line) chosen = mod;
+  const symbols: SymbolInfo[] = [];
+  const seen = new Set<string>();
+  for (const symbol of chosen.symbols.values()) {
+    if (symbol.kind === 'module' || seen.has(symbol.name)) continue;
+    seen.add(symbol.name);
+    symbols.push(symbol);
+  }
+  return symbols;
+}
+
+function scheduleIndexRebuild(): void {
+  if (indexTimer) clearTimeout(indexTimer);
+  indexTimer = setTimeout(() => {
+    indexTimer = undefined;
+    rebuildIndexNow();
+  }, 280);
+}
+
+function rebuildIndexNow(): void {
+  for (const doc of docs.values()) indexTexts.set(doc.relPath, doc.model.getValue());
+  if (!indexTexts.size) { verilogIndex = buildProjectIndex([]); return; }
+  verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })));
+}
+
+async function refreshProjectIndex(): Promise<void> {
+  if (!project) { verilogIndex = buildProjectIndex([]); return; }
+  const projectRef = project;
+  const seq = ++indexBuildSeq;
+  const entries = await Promise.all(projectRef.verilogFiles.map(async rel => {
+    const openDoc = docs.get(rel);
+    if (openDoc) return { path: rel, text: openDoc.model.getValue() };
+    try {
+      const text = await api.readFile(rel);
+      return { path: rel, text };
+    } catch {
+      return null;
+    }
+  }));
+  if (seq !== indexBuildSeq || project !== projectRef) return;
+  const map = new Map<string, string>();
+  for (const entry of entries) if (entry) map.set(entry.path, entry.text);
+  for (const doc of docs.values()) map.set(doc.relPath, doc.model.getValue());
+  indexTexts = map;
+  verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })));
+}
+
+async function ensureDocLoaded(relPath: string): Promise<boolean> {
+  if (docs.has(relPath)) return true;
+  if (!project || !project.verilogFiles.includes(relPath)) return false;
+  let text: string;
+  try { text = await api.readFile(relPath); } catch { return false; }
+  if (docs.has(relPath)) return true;
+  const uri = monaco.Uri.from({ scheme: 'ivstudio', path: '/' + relPath });
+  const model = monaco.editor.createModel(text, 'verilog2005', uri);
+  const created: OpenDoc = { relPath, model, savedText: text, dirty: false, viewState: null };
+  docs.set(relPath, created);
+  indexTexts.set(relPath, text);
+  model.onDidChangeContent(() => {
+    const dirty = model.getValue() !== created.savedText;
+    if (dirty !== created.dirty) {
+      created.dirty = dirty;
+      renderTabs();
+      renderFileTree();
+    }
+    indexTexts.set(relPath, model.getValue());
+    scheduleIndexRebuild();
+  });
+  renderTabs();
+  applyDiagnostics();
+  return true;
+}
+
+function locationUri(file: string): monaco.Uri {
+  return monaco.Uri.from({ scheme: 'ivstudio', path: '/' + file });
+}
+
+function registerLanguageProviders(): void {
+  monaco.languages.registerHoverProvider('verilog2005', {
+    provideHover(model, position) {
+      const rel = relPathForModel(model);
+      if (!rel) return null;
+      const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
+      if (!occ) return null;
+      const range = new monaco.Range(occ.line, occ.column, occ.line, occ.endColumn);
+      const lines: string[] = [];
+      if (occ.role === 'moduleRef' || occ.role === 'moduleDecl') {
+        const moduleName = occ.moduleType ?? occ.name;
+        const mod = verilogIndex.modules.get(moduleName);
+        if (!mod) {
+          lines.push(`**模块** \`${moduleName}\`（项目内未找到定义）`);
+        } else {
+          lines.push(`**module** \`${mod.name}\``);
+          lines.push('');
+          lines.push(`定义：${mod.file}:${mod.line}`);
+          const ports = modulePortsInOrder(verilogIndex, mod.name);
+          if (ports.length) {
+            lines.push('');
+            lines.push('端口：');
+            for (const port of ports) {
+              lines.push(`- \`${port.name}\`：${symbolHoverLabel(port)}`);
+            }
+          } else {
+            lines.push('');
+            lines.push('（没有端口或尚未解析到端口）');
+          }
+        }
+      } else if (occ.targetKey) {
+        const symbol = verilogIndex.symbols.get(occ.targetKey);
+        if (!symbol) return null;
+        lines.push(`**${KIND_LABELS[symbol.kind] ?? symbol.kind}** \`${symbol.name}\``);
+        lines.push('');
+        const details: string[] = [];
+        if (symbol.kind === 'port' || symbol.direction) {
+          details.push(`方向：${directionZh(symbol.direction) || '—'}`);
+          if (symbol.detail) details.push(`类型：${symbol.detail}`);
+        } else if (symbol.detail) {
+          details.push(`说明：${symbol.detail}`);
+        }
+        if (symbol.rangeText) details.push(`范围：\`${symbol.rangeText}\``);
+        if (symbol.signed !== undefined) details.push(symbol.signed ? '有符号' : '无符号');
+        if (symbol.kind !== 'module') details.push(`所属模块：\`${symbol.moduleName}\``);
+        if (details.length) { lines.push(details.join(' · ')); lines.push(''); }
+        lines.push(`定义：${symbol.file}:${symbol.line}`);
+      } else {
+        lines.push(`未在项目索引中找到 \`${occ.name}\` 的声明`);
+      }
+      return { contents: [{ value: lines.join('\n') }], range };
+    },
+  });
+
+  monaco.languages.registerDefinitionProvider('verilog2005', {
+    async provideDefinition(model, position) {
+      const rel = relPathForModel(model);
+      if (!rel) return null;
+      const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
+      if (!occ?.targetKey) return null;
+      const def = definitionForTarget(verilogIndex, occ.targetKey);
+      if (!def) return null;
+      if (!project?.verilogFiles.includes(def.file)) return null;
+      if (activePath !== def.file) await openFile(def.file, { line: def.line });
+      return {
+        uri: locationUri(def.file),
+        range: new monaco.Range(def.line, def.column, def.line, def.endColumn),
+      };
+    },
+  });
+
+  monaco.languages.registerReferenceProvider('verilog2005', {
+    async provideReferences(model, position, context) {
+      rebuildIndexNow();
+      const rel = relPathForModel(model);
+      if (!rel) return [];
+      const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
+      if (!occ?.targetKey) return [];
+      let list = occurrencesForTarget(verilogIndex, occ.targetKey);
+      if (!context.includeDeclaration) list = list.filter(item => item.role !== 'decl' && item.role !== 'moduleDecl');
+      const files = [...new Set(list.map(item => item.file))];
+      await Promise.all(files.map(ensureDocLoaded));
+      return list
+        .filter(item => docs.has(item.file))
+        .sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column)
+        .map(item => ({
+          uri: locationUri(item.file),
+          range: new monaco.Range(item.line, item.column, item.line, item.endColumn),
+        }));
+    },
+  });
+
+  monaco.languages.registerRenameProvider('verilog2005', {
+    resolveRenameLocation(model: monaco.editor.ITextModel, position: monaco.Position) {
+      rebuildIndexNow();
+      const rel = relPathForModel(model);
+      if (!rel) return null;
+      const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
+      if (!occ?.targetKey) return null;
+      return { range: new monaco.Range(occ.line, occ.column, occ.line, occ.endColumn), text: occ.name };
+    },
+    async provideRenameEdits(model, position, newName) {
+      rebuildIndexNow();
+      if (!isValidIdentifier(newName)) throw new Error(`“${newName}”不是有效的 Verilog 标识符`);
+      const rel = relPathForModel(model);
+      if (!rel) return null;
+      const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
+      if (!occ?.targetKey) return null;
+      const targetKey = occ.targetKey;
+      const oldSymbol = verilogIndex.symbols.get(targetKey);
+      if (oldSymbol && oldSymbol.name === newName) return { edits: [] };
+      if (targetKey.startsWith('mod:') && verilogIndex.modules.has(newName)) {
+        throw new Error(`模块名“${newName}”已存在`);
+      }
+      if (oldSymbol && oldSymbol.kind !== 'module') {
+        const targetModule = verilogIndex.modules.get(oldSymbol.moduleName);
+        if (targetModule && targetModule.symbols.has(`sym:${oldSymbol.moduleName}#${newName}`)) {
+          throw new Error(`模块“${oldSymbol.moduleName}”中已存在符号“${newName}”`);
+        }
+      }
+      const refs = occurrencesForTarget(verilogIndex, targetKey);
+      if (!refs.length) return null;
+      const files = [...new Set(refs.map(item => item.file))];
+      for (const file of files) await ensureDocLoaded(file);
+      const edits: { resource: monaco.Uri; versionId: number; textEdit: { range: monaco.Range; text: string } }[] = [];
+      for (const item of refs) {
+        const doc = docs.get(item.file);
+        if (!doc) continue;
+        // Guard against stale positions if the model changed since indexing.
+        const lineText = doc.model.getLineContent(Math.min(item.line, doc.model.getLineCount()));
+        const slice = lineText.slice(item.column - 1, item.endColumn - 1);
+        if (slice !== item.name) throw new Error(`源码已变化，请保存或稍后重试重命名（${item.file}:${item.line}）`);
+        edits.push({
+          resource: locationUri(item.file),
+          versionId: doc.model.getVersionId(),
+          textEdit: { range: new monaco.Range(item.line, item.column, item.line, item.endColumn), text: newName },
+        });
+      }
+      return { edits } as monaco.languages.WorkspaceEdit;
+    },
+  });
+
+  monaco.languages.registerDocumentSymbolProvider('verilog2005', {
+    provideDocumentSymbols(model) {
+      const rel = relPathForModel(model);
+      if (!rel) return [];
+      const modules = [...verilogIndex.modules.values()].filter(m => m.file === rel);
+      const result: monaco.languages.DocumentSymbol[] = [];
+      for (const mod of modules) {
+        const children: monaco.languages.DocumentSymbol[] = [];
+        let maxLine = mod.line;
+        for (const symbol of mod.symbols.values()) {
+          maxLine = Math.max(maxLine, symbol.line);
+          const detailParts = [symbolHoverLabel(symbol)];
+          if (symbol.detail && symbol.kind !== 'instance') detailParts.push(symbol.detail);
+          children.push({
+            name: symbol.name,
+            detail: symbolHoverLabel(symbol),
+            kind: documentSymbolKind(symbol.kind),
+            tags: [],
+            range: new monaco.Range(symbol.line, 1, symbol.line, Math.max(symbol.endColumn, 2)),
+            selectionRange: new monaco.Range(symbol.line, symbol.column, symbol.line, symbol.endColumn),
+            children: [],
+          });
+        }
+        children.sort((a, b) => a.selectionRange.startLineNumber - b.selectionRange.startLineNumber
+          || a.selectionRange.startColumn - b.selectionRange.startColumn);
+        result.push({
+          name: mod.name,
+          detail: 'module',
+          kind: monaco.languages.SymbolKind.Module,
+          tags: [],
+          range: new monaco.Range(mod.line, 1, Math.max(maxLine, mod.line), 1),
+          selectionRange: new monaco.Range(mod.line, mod.column, mod.line, mod.endColumn),
+          children,
+        });
+      }
+      return result;
+    },
+  });
+}
+
+
+
+async function init(): Promise<void> {
+  setupMonaco();
+  waveView = new WaveformView($('wave-view'), {
+    onRequestAddSignal: openWaveAddDialog,
+    onExportPng: () => { void exportWaveformPng(); },
+    onDropSignal: (name, added) => {
+      if (!added) showToast(`无法添加波形信号：${name}（当前没有波形数据）`, 'error');
+      else setActivePanel('wave');
+    },
+  });
+  netlistController = new NetlistController({
+    openSource: (file, line) => {
+      const rel = normalizeSynthSource(file);
+      if (!rel) { showToast(`源码不在项目内：${file}`, 'error'); return; }
+      setView('code');
+      void openFile(rel, { line });
+    },
+    notify: (message, kind) => showToast(message, kind),
+    setStatus: () => { /* netlist toolbar shows its own status */ },
+    log: (text, kind) => appendConsole(text, kind === 'stderr' ? 'stderr' : 'sys'),
+  });
+  bindEditor();
+  registerLanguageProviders();
+  bindSynthDialog();
+  bindStimulusPanel();
+  resetStimulusState();
+  bindToolbar();
+  bindDialogs();
+  bindKeyboard();
+  bindResizers();
+  updateSimStatus();
+  updateControls();
+  api.onSimEvent(handleSimEvent);
+  try {
+    appInfo = await api.appInfo();
+  } catch (error) {
+    showToast(`初始化失败：${errorText(error)}`, 'error');
+  }
+  renderToolchainInfo();
+  try {
+    const last = await api.lastProject();
+    if (last) applyProject(last);
+  } catch {
+    // Ignore missing/unreadable last project.
+  }
+}
+
+void init();

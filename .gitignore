@@ -1,0 +1,9 @@
+node_modules/
+dist/
+release/
+output/
+.test-output/
+runtime/
+vendor/iverilog/.build/
+vendor/iverilog/out/
+*.log

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+*.gz binary
+*.tgz binary
+*.zip binary
+vendor/iverilog/iverilog-13_0.tar.gz binary

@@ -1,0 +1,273 @@
+/*
+ * Shared types between the Electron main process, preload bridge and renderer.
+ * Keep this file free of Node/DOM specific imports.
+ */
+
+export type Standard = '2001' | '2005';
+
+export interface LintSettings {
+  mode: 'full' | 'quick';
+  preset: 'default' | 'strict' | 'all';
+  /** Extra slang arguments (validated by lint-config.ts). */
+  extra: string;
+}
+
+export interface SynthesisSettings {
+  /** Built-in template id, see SYNTH_TEMPLATES in synthesis.ts. */
+  template: string;
+  /** Empty means: generate the script from template + current project files. */
+  script: string;
+  /** Empty means: choose a default non-testbench module. */
+  top: string;
+}
+
+export interface ProjectConfig {
+  name: string;
+  standard: Standard;
+  /** Top-level module used for simulation (normally the testbench top). */
+  top: string;
+  /** Optional explicit compile file order; empty means all discovered .v files sorted. */
+  files: string[];
+  includes: string[];
+  defines: string[];
+  /** Extra arguments passed to vvp after the compiled file (e.g. +HEX=1). */
+  plusargs: string[];
+  /** Automatically dump a VCD waveform into the session work directory. */
+  autoVcd: boolean;
+  /** $dumpvars level: 0 = whole hierarchy. */
+  vcdDepth: number;
+  synthesis: SynthesisSettings;
+  lint: LintSettings;
+}
+
+export interface FileNode {
+  name: string;
+  relPath: string;
+  type: 'dir' | 'file';
+  children?: FileNode[];
+}
+
+export interface ProjectData {
+  root: string;
+  name: string;
+  config: ProjectConfig;
+  files: FileNode[];
+  /** All discovered Verilog source files, sorted relative paths. */
+  verilogFiles: string[];
+  /** Module names found in the project (simple regex scan). */
+  modules: string[];
+  hasProjectFile: boolean;
+}
+
+export interface BufferInput {
+  path: string;
+  text: string;
+}
+
+export interface BreakpointInput {
+  file: string;
+  line: number;
+}
+
+export interface Diagnostic {
+  /** Project-relative path with '/', or absolute/external path, or empty for global diagnostics. */
+  file: string;
+  line: number;
+  column?: number;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  /** Which tool produced this diagnostic (shown in the problems panel). */
+  source?: 'iverilog' | 'yosys' | 'slang';
+}
+
+export interface CompileResult {
+  ok: boolean;
+  diagnostics: Diagnostic[];
+  log: string;
+}
+
+export interface ToolchainInfo {
+  iverilog: string;
+  vvp: string;
+  yosys: string;
+  slang: string;
+  patched: boolean;
+  source: 'bundled' | 'system' | 'missing';
+  prefix?: string;
+}
+
+export interface AppInfo {
+  version: string;
+  platform: string;
+  toolchain: ToolchainInfo;
+}
+
+export interface DebugTreeRow {
+  kind: string;
+  name: string;
+}
+
+export interface DebugVarRow {
+  name: string;
+  kind: string;
+  width: number;
+  msb: number;
+  lsb: number;
+  signed: boolean;
+}
+
+export interface DebugPortRow {
+  scope: string;
+  name: string;
+  direction: string;
+  width: number;
+}
+
+export interface SimTree {
+  scopes: DebugTreeRow[];
+  vars: DebugVarRow[];
+  ports: DebugPortRow[];
+}
+
+export interface PortInfo {
+  name: string;
+  direction: 'input' | 'output' | 'inout';
+  width: number;
+  msb: number;
+  lsb: number;
+}
+
+export interface StartSimRequest {
+  buffers: BufferInput[];
+  breakpoints: BreakpointInput[];
+  /** Extra generated sources (e.g. the auto-generated testbench) written into the overlay. */
+  extraSources?: { path: string; text: string }[];
+  /** Compile/simulate this top instead of project.config.top. */
+  topOverride?: string;
+}
+
+export interface StartSimResult {
+  ok: boolean;
+  error?: string;
+  diagnostics?: Diagnostic[];
+  log?: string;
+  note?: string;
+}
+
+export interface StopInfo {
+  reason: string;
+  /** Project-relative file path, or null if unknown/generated. */
+  file: string | null;
+  line: number;
+  /** Simulation time in vvp ticks (precision units). */
+  time: number;
+}
+
+export type SimState = 'idle' | 'compiling' | 'starting' | 'running' | 'stopped' | 'exited' | 'error';
+
+export type SimEvent =
+  | { type: 'state'; state: SimState; message?: string }
+  | { type: 'output'; stream: 'stdout' | 'stderr'; text: string }
+  | { type: 'stop'; stop: StopInfo }
+  | { type: 'exit'; code: number | null; time?: number; error?: string };
+
+export interface VcdChunk {
+  text: string;
+  offset: number;
+  eof: boolean;
+}
+
+export interface SynthRequest {
+  buffers: BufferInput[];
+  template: string;
+  script: string;
+  top: string;
+}
+
+export interface SynthCellType {
+  type: string;
+  count: number;
+}
+
+export interface SynthStats {
+  top: string;
+  /** Number of module definitions in the netlist JSON. */
+  modules: number;
+  /** Primitive cells after recursively expanding module instances. */
+  cells: number;
+  /** Sum of net bits in the top module definition. */
+  wireBits: number;
+  ffCount: number;
+  lutCount: number;
+  memoryBits: number;
+  cellTypes: SynthCellType[];
+}
+
+export interface SynthResult {
+  ok: boolean;
+  log: string;
+  diagnostics: Diagnostic[];
+  netlistJson?: string;
+  top?: string;
+  stats?: SynthStats;
+  error?: string;
+}
+
+export interface LintResult {
+  ok: boolean;
+  diagnostics: Diagnostic[];
+  log: string;
+  error?: string;
+}
+
+export interface SaveFileRequest {
+  title?: string;
+  defaultPath?: string;
+  filters?: { name: string; extensions: string[] }[];
+  /** Binary payload (e.g. PNG image data without the data: prefix). */
+  dataBase64?: string;
+  /** Plain text payload. */
+  text?: string;
+}
+
+export interface SignalResult {
+  ok: boolean;
+  error?: string;
+}
+
+/** API exposed on window.ivstudio by the preload script. */
+export interface IpcApi {
+  appInfo(): Promise<AppInfo>;
+  openProjectDialog(): Promise<ProjectData | null>;
+  openProject(path: string): Promise<ProjectData>;
+  lastProject(): Promise<ProjectData | null>;
+  refreshProject(): Promise<ProjectData>;
+  readFile(relPath: string): Promise<string>;
+  writeFile(relPath: string, text: string): Promise<void>;
+  saveConfig(config: ProjectConfig): Promise<ProjectData>;
+  createFile(relPath: string, text?: string): Promise<ProjectData>;
+  check(buffers: BufferInput[]): Promise<CompileResult>;
+  startSim(req: StartSimRequest): Promise<StartSimResult>;
+  stopSim(): Promise<void>;
+  pauseSim(): Promise<void>;
+  continueSim(): Promise<void>;
+  stepSim(): Promise<void>;
+  setBreakpoints(breakpoints: BreakpointInput[]): Promise<void>;
+  getTree(): Promise<SimTree | null>;
+  getValues(names: string[]): Promise<Record<string, string | null>>;
+  setSignal(mode: 'force' | 'deposit', name: string, bits: string): Promise<SignalResult>;
+  releaseSignal(name: string): Promise<SignalResult>;
+  readVcd(offset: number): Promise<VcdChunk>;
+  inputSim(text: string): Promise<void>;
+  runSynth(req: SynthRequest): Promise<SynthResult>;
+  runLint(buffers: BufferInput[]): Promise<LintResult>;
+  extractPorts(req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]>;
+  saveFile(req: SaveFileRequest): Promise<string | null>;
+  onSimEvent(callback: (event: SimEvent) => void): () => void;
+}
+
+declare global {
+  interface Window {
+    ivstudio: IpcApi;
+  }
+}

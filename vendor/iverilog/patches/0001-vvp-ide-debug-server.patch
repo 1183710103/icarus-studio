@@ -1,0 +1,1074 @@
+--- /dev/null
++++ b/vvp/debug.h
+@@ -0,0 +1,50 @@
++/*
++ * IDE debug server for vvp (Icarus Verilog IDE fork).
++ *
++ * This file is part of the Icarus Verilog simulator, distributed under
++ * the GNU General Public License, version 2 or later.
++ *
++ * The debug server is disabled unless vvp is started with -d <port>.
++ * When enabled, vvp listens on 127.0.0.1:<port>, waits for a single client
++ * (the IDE), and exposes source line breakpoints, stepping, scope/signal
++ * enumeration and signal read/write (force/deposit/release) over a small
++ * line oriented protocol.
++ */
++
++#ifndef IVL_debug_H
++#define IVL_debug_H
++
++#include "vpi_user.h"
++
++/* Configure the debug server port. 0 disables the server. */
++extern void vvp_debug_configure(int port);
++
++/* True if a debug server was configured (independent of connection state). */
++extern bool vvp_debug_is_configured();
++
++/* True once a client is connected and the server is active. */
++extern bool vvp_debug_enabled();
++
++/* Called from vvp_run() after the design has been compiled, just before
++ * simulation starts. Listens for the client, completes the READY handshake
++ * and waits until the client asks the simulation to run. */
++extern void vvp_debug_start();
++
++/* Called from vvp_run() when simulation finishes normally. */
++extern void vvp_debug_shutdown();
++
++/* Called from of_FILE_LINE() at every source statement marker. */
++extern void vvp_debug_line_hook(vpiHandle file_line_handle);
++
++/* Poll for asynchronous commands (PAUSE) while the simulation is running.
++ * Called from the scheduler loop. Cheap when debugging is disabled. */
++extern void vvp_debug_poll();
++
++/* Called from stop_handler() when a $stop system task is executed while
++ * a debugger is attached. Returns after the client resumes simulation. */
++extern void vvp_debug_user_stop();
++
++/* Implemented in stop.cc: flush MCD output and VCD dumps. */
++extern void vvp_flush_output();
++
++#endif /* IVL_debug_H */
+--- /dev/null
++++ b/vvp/debug.cc
+@@ -0,0 +1,817 @@
++/*
++ * IDE debug server for vvp (Icarus Verilog IDE fork).
++ *
++ * This file is part of the Icarus Verilog simulator, distributed under
++ * the GNU General Public License, version 2 or later.
++ *
++ * Protocol (line oriented, tab separated fields, UTF-8, "\n" endings):
++ *
++ *   Server -> client on connect:
++ *     READY\t1\t<sim_time_ticks>
++ *
++ *   Client -> server while READY or STOPPED:
++ *     FILES                          -> FILE\t<idx>\t<path> ... END
++ *     TREE                           -> SCOPE/VAR/PORT rows ... END
++ *     BP <file_idx> <line>           -> OK
++ *     UNBP <file_idx> <line>         -> OK
++ *     CLEARBP                        -> OK
++ *     LISTBP                         -> BP\t<file_idx>\t<line> ... END
++ *     GET <full_name>                -> VAL\t<name>\t<bits>  (or VALREAL ...)
++ *     SET <force|deposit> <bits> <full_name> -> OK
++ *     RELEASE <full_name>            -> OK
++ *     TIME                           -> TIME\t<ticks>
++ *     CONT | GO                      -> OK, resume/start simulation
++ *     STEP                           -> OK, resume and stop at next statement
++ *     PAUSE                          -> ERR while not running
++ *     QUIT                           -> OK, terminate vvp
++ *
++ *   Asynchronous while running:
++ *     Client may send PAUSE; server stops at the next safe point and sends
++ *     STOP\tpause\t<file_idx>\t<line>\t<time> and enters command mode.
++ *
++ *   On stop:
++ *     STOP\t<reason>\t<file_idx>\t<line>\t<time>
++ *     reason is one of: breakpoint, step, pause, stop ($stop)
++ *
++ *   On normal simulation end:
++ *     EXIT\t<time>
++ */
++
++# include "config.h"
++# include "debug.h"
++# include "vpi_priv.h"
++# include "schedule.h"
++# include "vthread.h"
++# include "compile.h"
++# include <cstdio>
++# include <cstdlib>
++# include <cstring>
++# include <string>
++# include <map>
++# include <set>
++# include <vector>
++
++# ifdef _WIN32
++#  include <winsock2.h>
++#  include <ws2tcpip.h>
++#  include <windows.h>
++typedef SOCKET dbg_socket_t;
++#  define DBG_INVALID_SOCKET INVALID_SOCKET
++#  define dbg_close_socket closesocket
++# else
++#  include <sys/types.h>
++#  include <sys/socket.h>
++#  include <sys/select.h>
++#  include <netinet/in.h>
++#  include <netinet/tcp.h>
++#  include <arpa/inet.h>
++#  include <unistd.h>
++#  include <errno.h>
++typedef int dbg_socket_t;
++#  define DBG_INVALID_SOCKET (-1)
++#  define dbg_close_socket close
++# endif
++
++using namespace std;
++
++namespace {
++
++int configured_port = 0;
++dbg_socket_t listen_fd = DBG_INVALID_SOCKET;
++dbg_socket_t client_fd = DBG_INVALID_SOCKET;
++bool sockets_ready = false;
++bool client_connected = false;
++string inbuf;
++
++enum RunState { ST_OFF, ST_READY, ST_RUN, ST_STOPPED };
++RunState state = ST_OFF;
++
++set<pair<int, int> > breakpoints;
++
++// Last source location executed by the simulation.
++bool cur_loc_valid = false;
++int cur_file = -1;
++int cur_line = -1;
++
++// Stepping state.
++bool step_pending = false;
++// After resuming from a stop at a source location, ignore breakpoints at
++// that same location for the immediately following statement markers.
++// (Icarus emits one marker per statement; several statements can share a
++// source line.)
++bool skip_valid = false;
++int skip_file = -1;
++int skip_line = -1;
++// If STEP was requested while handling a PAUSE inside of_FILE_LINE, do not
++// consume the step at the very same marker; wait for the next one.
++bool step_deferred = false;
++
++map<string, vpiHandle> signal_map;
++
++void sock_startup()
++{
++      if (sockets_ready) return;
++# ifdef _WIN32
++      WSADATA wsa;
++      WSAStartup(MAKEWORD(2, 2), &wsa);
++# endif
++      sockets_ready = true;
++}
++
++bool send_all(const char*data, size_t len)
++{
++      if (client_fd == DBG_INVALID_SOCKET) return false;
++      while (len > 0) {
++# ifdef _WIN32
++	    int n = send(client_fd, data, (int)len, 0);
++# else
++	    ssize_t n = send(client_fd, data, len, MSG_NOSIGNAL);
++# endif
++	    if (n <= 0) {
++# ifndef _WIN32
++		  if (n < 0 && errno == EINTR) continue;
++# endif
++		  return false;
++	    }
++	    data += n;
++	    len -= (size_t)n;
++      }
++      return true;
++}
++
++void send_line(const string&line)
++{
++      string out = line;
++      out += '\n';
++      send_all(out.data(), out.size());
++}
++
++bool wait_readable(int timeout_ms)
++{
++      if (client_fd == DBG_INVALID_SOCKET) return false;
++      fd_set rfds;
++      FD_ZERO(&rfds);
++      FD_SET(client_fd, &rfds);
++      struct timeval tv;
++      struct timeval*ptv = 0;
++      if (timeout_ms >= 0) {
++	    tv.tv_sec = timeout_ms / 1000;
++	    tv.tv_usec = (timeout_ms % 1000) * 1000;
++	    ptv = &tv;
++      }
++# ifdef _WIN32
++      int rc = select(0, &rfds, 0, 0, ptv);
++# else
++      int rc = select((int)client_fd + 1, &rfds, 0, 0, ptv);
++# endif
++      if (rc < 0) {
++# ifndef _WIN32
++	    if (errno == EINTR) return false;
++# endif
++	    return false;
++      }
++      return rc > 0;
++}
++
++void drop_client()
++{
++      if (client_fd != DBG_INVALID_SOCKET) {
++	    dbg_close_socket(client_fd);
++	    client_fd = DBG_INVALID_SOCKET;
++      }
++      client_connected = false;
++      inbuf.clear();
++}
++
++// Read one complete line from the client. When block is false, returns
++// false if no complete line is available right now.
++bool read_line(string&line, bool block)
++{
++      for (;;) {
++	    size_t pos = inbuf.find('\n');
++	    if (pos != string::npos) {
++		  line = inbuf.substr(0, pos);
++		  inbuf.erase(0, pos + 1);
++		  if (!line.empty() && line[line.size() - 1] == '\r')
++			line.erase(line.size() - 1);
++		  return true;
++	    }
++	    if (!block) {
++		  if (!wait_readable(0)) return false;
++	    } else {
++		  if (!wait_readable(-1)) {
++			// Interrupted or connection gone; loop and let recv report.
++			if (client_fd == DBG_INVALID_SOCKET) return false;
++			continue;
++		  }
++	    }
++	    char tmp[4096];
++# ifdef _WIN32
++	    int n = recv(client_fd, tmp, (int)sizeof(tmp), 0);
++# else
++	    ssize_t n = recv(client_fd, tmp, sizeof(tmp), 0);
++# endif
++	    if (n <= 0) {
++# ifndef _WIN32
++		  if (n < 0 && errno == EINTR) continue;
++# endif
++		  drop_client();
++		  return false;
++	    }
++	    inbuf.append(tmp, (size_t)n);
++      }
++}
++
++string get_str_prop(int prop, vpiHandle h)
++{
++      const char*p = vpi_get_str(prop, h);
++      return p ? string(p) : string();
++}
++
++// Returns a kind string for objects that carry a readable value, or 0.
++const char* signal_kind(int type)
++{
++      switch (type) {
++	  case vpiNet: return "net";
++	  case vpiReg: return "reg";
++	  case vpiIntegerVar: return "integer";
++	  case vpiIntVar: return "int";
++	  case vpiTimeVar: return "time";
++	  case vpiRealVar: return "real";
++	  case vpiBitVar: return "bit";
++	  case vpiByteVar: return "byte";
++	  case vpiShortIntVar: return "shortint";
++	  case vpiLongIntVar: return "longint";
++	  default: return 0;
++      }
++}
++
++const char* scope_kind(int type)
++{
++      switch (type) {
++	  case vpiModule: return "module";
++	  case vpiGenScope: return "generate";
++	  case vpiNamedBegin: return "begin";
++	  case vpiNamedFork: return "fork";
++	  case vpiTask: return "task";
++	  case vpiFunction: return "function";
++	  default: return "scope";
++      }
++}
++
++bool is_scope_kind(int type)
++{
++      switch (type) {
++	  case vpiModule:
++	  case vpiGenScope:
++	  case vpiNamedBegin:
++	  case vpiNamedFork:
++	    return true;
++	  default:
++	    return false;
++      }
++}
++
++void collect_scope(vpiHandle scope, string&out)
++{
++      int stype = vpi_get(vpiType, scope);
++      string full = get_str_prop(vpiFullName, scope);
++      out += "SCOPE\t";
++      out += scope_kind(stype);
++      out += '\t';
++      out += full;
++      out += '\n';
++
++      vpiHandle it = vpi_iterate(vpiScope, scope);
++      if (!it) return;
++      vpiHandle item;
++      while ((item = vpi_scan(it)) != 0) {
++	    int type = vpi_get(vpiType, item);
++	    if (is_scope_kind(type)) {
++		  collect_scope(item, out);
++		  continue;
++	    }
++	    if (type == vpiPort) {
++		  int dir = vpi_get(vpiDirection, item);
++		  int width = vpi_get(vpiSize, item);
++		  string name = get_str_prop(vpiName, item);
++		  out += "PORT\t";
++		  out += (dir == vpiInput) ? "input"
++		       : (dir == vpiOutput) ? "output"
++		       : (dir == vpiInout) ? "inout" : "unknown";
++		  out += '\t';
++		  out += to_string(width);
++		  out += '\t';
++		  out += full;
++		  out += '\t';
++		  out += name;
++		  out += '\n';
++		  continue;
++	    }
++	    const char*kind = signal_kind(type);
++	    if (!kind) continue;
++	    string name = get_str_prop(vpiName, item);
++	    string fullname = get_str_prop(vpiFullName, item);
++	    int width = vpi_get(vpiSize, item);
++	    int msb = vpi_get(vpiLeftRange, item);
++	    int lsb = vpi_get(vpiRightRange, item);
++	    int is_signed = vpi_get(vpiSigned, item);
++	    if (msb == vpiUndefined) msb = 0;
++	    if (lsb == vpiUndefined) lsb = 0;
++	    signal_map[fullname] = item;
++	    out += "VAR\t";
++	    out += kind;
++	    out += '\t';
++	    out += to_string(width);
++	    out += '\t';
++	    out += to_string(msb);
++	    out += '\t';
++	    out += to_string(lsb);
++	    out += '\t';
++	    out += (is_signed == 1) ? "1" : "0";
++	    out += '\t';
++	    out += fullname;
++	    out += '\n';
++      }
++}
++
++void cmd_tree()
++{
++      signal_map.clear();
++      string out = "TREE\n";
++      vpiHandle it = vpi_iterate(vpiModule, 0);
++      if (it) {
++	    vpiHandle mod;
++	    while ((mod = vpi_scan(it)) != 0) {
++		  collect_scope(mod, out);
++	    }
++      }
++      // Keep each write reasonably sized; the client reads until END.
++      send_all(out.data(), out.size());
++      send_line("END");
++}
++
++void cmd_files()
++{
++      string out = "FILES\n";
++      for (size_t i = 0; i < file_names.size(); i += 1) {
++	    out += "FILE\t";
++	    out += to_string(i);
++	    out += '\t';
++	    out += file_names[i] ? file_names[i] : "";
++	    out += '\n';
++      }
++      out += "END\n";
++      send_all(out.data(), out.size());
++}
++
++void cmd_listbp()
++{
++      string out = "BPS\n";
++      for (set<pair<int, int> >::const_iterator it = breakpoints.begin();
++           it != breakpoints.end(); ++it) {
++	    out += "BP\t";
++	    out += to_string(it->first);
++	    out += '\t';
++	    out += to_string(it->second);
++	    out += '\n';
++      }
++      out += "END\n";
++      send_all(out.data(), out.size());
++}
++
++bool lookup_signal(const string&name, vpiHandle&handle)
++{
++      map<string, vpiHandle>::const_iterator it = signal_map.find(name);
++      if (it != signal_map.end()) {
++	    handle = it->second;
++	    return true;
++      }
++      handle = vpi_handle_by_name(name.c_str(), 0);
++      return handle != 0;
++}
++
++void cmd_get(const string&name)
++{
++      vpiHandle h = 0;
++      if (!lookup_signal(name, h)) {
++	    send_line("ERR signal not found");
++	    return;
++      }
++      int type = vpi_get(vpiType, h);
++      s_vpi_value v;
++      if (type == vpiRealVar) {
++	    v.format = vpiRealVal;
++	    vpi_get_value(h, &v);
++	    char buf[128];
++	    snprintf(buf, sizeof(buf), "%.17g", v.value.real);
++	    send_line(string("VALREAL\t") + name + "\t" + buf);
++	    return;
++      }
++      v.format = vpiBinStrVal;
++      vpi_get_value(h, &v);
++      if (!v.value.str) {
++	    send_line("ERR cannot read value");
++	    return;
++      }
++      string bits(v.value.str);
++      send_line("VAL\t" + name + "\t" + bits);
++}
++
++void cmd_set(const string&args)
++{
++      // SET <force|deposit> <bits> <full_name>
++      size_t sp1 = args.find(' ');
++      if (sp1 == string::npos) {
++	    send_line("ERR usage: SET <force|deposit> <bits> <name>");
++	    return;
++      }
++      string mode = args.substr(0, sp1);
++      string rest = args.substr(sp1 + 1);
++      size_t sp2 = rest.find(' ');
++      if (sp2 == string::npos) {
++	    send_line("ERR usage: SET <force|deposit> <bits> <name>");
++	    return;
++      }
++      string bits = rest.substr(0, sp2);
++      string name = rest.substr(sp2 + 1);
++      bool force = false;
++      if (mode == "force") force = true;
++      else if (mode != "deposit") {
++	    send_line("ERR mode must be force or deposit");
++	    return;
++      }
++      vpiHandle h = 0;
++      if (!lookup_signal(name, h)) {
++	    send_line("ERR signal not found");
++	    return;
++      }
++      int type = vpi_get(vpiType, h);
++      s_vpi_value v;
++      if (type == vpiRealVar) {
++	    v.format = vpiRealVal;
++	    v.value.real = strtod(bits.c_str(), 0);
++      } else {
++	    int width = vpi_get(vpiSize, h);
++	    if ((int)bits.size() != width) {
++		  send_line("ERR width mismatch: expected "
++		            + to_string(width) + " bits");
++		  return;
++	    }
++	    for (size_t i = 0; i < bits.size(); i += 1) {
++		  char c = bits[i];
++		  if (c != '0' && c != '1' && c != 'x' && c != 'X'
++		      && c != 'z' && c != 'Z') {
++			send_line("ERR invalid bit character");
++			return;
++		  }
++	    }
++	    v.format = vpiBinStrVal;
++	    v.value.str = const_cast<char*>(bits.c_str());
++      }
++      vpi_put_value(h, &v, 0, force ? vpiForceFlag : vpiNoDelay);
++      send_line("OK");
++}
++
++void cmd_release(const string&name)
++{
++      vpiHandle h = 0;
++      if (!lookup_signal(name, h)) {
++	    send_line("ERR signal not found");
++	    return;
++      }
++      s_vpi_value v;
++      v.format = vpiBinStrVal;
++      v.value.str = const_cast<char*>("");
++      vpi_put_value(h, &v, 0, vpiReleaseFlag);
++      send_line("OK");
++}
++
++void handle_protocol_error()
++{
++      send_line("ERR protocol error");
++}
++
++void set_breakpoint(const string&args, bool add)
++{
++      int f = -1, l = -1;
++      if (sscanf(args.c_str(), "%d %d", &f, &l) != 2 || f < 0 || l <= 0) {
++	    send_line("ERR usage: BP <file_idx> <line>");
++	    return;
++      }
++      pair<int, int> key(f, l);
++      if (add) breakpoints.insert(key);
++      else breakpoints.erase(key);
++      send_line("OK");
++}
++
++enum CmdAction { CMD_CONTINUE, CMD_RESUME, CMD_STEP, CMD_QUIT };
++
++// Icarus checks that the public VPI API is only used in a callback-like
++// context. Run debug commands in read/write sync mode so vpi_iterate(),
++// vpi_get_value() and vpi_put_value() are accepted while stopped.
++struct VpiModeGuard {
++      vpi_mode_t saved;
++      VpiModeGuard() : saved(vpi_mode_flag) {
++	    vpi_mode_flag = VPI_MODE_RWSYNC;
++      }
++      ~VpiModeGuard() { vpi_mode_flag = saved; }
++};
++
++CmdAction process_command(const string&line, bool can_resume)
++{
++      VpiModeGuard vpi_guard;
++      size_t sp = line.find(' ');
++      string cmd = (sp == string::npos) ? line : line.substr(0, sp);
++      string args = (sp == string::npos) ? string() : line.substr(sp + 1);
++
++      if (cmd == "GET") {
++	    if (args.empty()) send_line("ERR usage: GET <name>");
++	    else cmd_get(args);
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "SET") {
++	    if (args.empty()) send_line("ERR usage: SET <force|deposit> <bits> <name>");
++	    else cmd_set(args);
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "RELEASE") {
++	    if (args.empty()) send_line("ERR usage: RELEASE <name>");
++	    else cmd_release(args);
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "TREE") { cmd_tree(); return CMD_CONTINUE; }
++      if (cmd == "FILES") { cmd_files(); return CMD_CONTINUE; }
++      if (cmd == "LISTBP") { cmd_listbp(); return CMD_CONTINUE; }
++      if (cmd == "BP") { set_breakpoint(args, true); return CMD_CONTINUE; }
++      if (cmd == "UNBP") { set_breakpoint(args, false); return CMD_CONTINUE; }
++      if (cmd == "CLEARBP") { breakpoints.clear(); send_line("OK"); return CMD_CONTINUE; }
++      if (cmd == "TIME") {
++	    send_line("TIME\t" + to_string((unsigned long long)schedule_simtime()));
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "PING") { send_line("PONG"); return CMD_CONTINUE; }
++      if (cmd == "HELP") {
++	    send_line("OK commands: FILES TREE BP UNBP CLEARBP LISTBP GET SET RELEASE TIME CONT STEP GO PAUSE QUIT");
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "PAUSE") {
++	    send_line("ERR simulation is not running");
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "QUIT" || cmd == "KILL") {
++	    send_line("OK");
++	    return CMD_QUIT;
++      }
++      if (!can_resume) {
++	    send_line("ERR simulation is running");
++	    return CMD_CONTINUE;
++      }
++      if (cmd == "CONT" || cmd == "GO") {
++	    send_line("OK");
++	    return CMD_RESUME;
++      }
++      if (cmd == "STEP") {
++	    send_line("OK");
++	    return CMD_STEP;
++      }
++      handle_protocol_error();
++      return CMD_CONTINUE;
++}
++
++void close_all()
++{
++      drop_client();
++      if (listen_fd != DBG_INVALID_SOCKET) {
++	    dbg_close_socket(listen_fd);
++	    listen_fd = DBG_INVALID_SOCKET;
++      }
++# ifdef _WIN32
++      if (sockets_ready) WSACleanup();
++# endif
++      sockets_ready = false;
++      state = ST_OFF;
++}
++
++void quit_now()
++{
++      close_all();
++      // Terminate vvp immediately. The IDE asked for it.
++      exit(0);
++}
++
++void stop_and_wait(const char*reason, int file_idx, int line)
++{
++      state = ST_STOPPED;
++      // Make any buffered $display output and VCD waveform data visible to
++      // the client before announcing the stop.
++      vvp_flush_output();
++      string ev = "STOP\t";
++      ev += reason;
++      ev += '\t';
++      ev += to_string(file_idx);
++      ev += '\t';
++      ev += to_string(line);
++      ev += '\t';
++      ev += to_string((unsigned long long)schedule_simtime());
++      send_line(ev);
++
++      for (;;) {
++	    string cmd;
++	    if (!read_line(cmd, true)) {
++		  // Debugger went away. Do not leave vvp hanging.
++		  quit_now();
++	    }
++	    if (cmd.empty()) continue;
++	    // Inside a stopped state we must allow resume commands. The
++	    // generic command handler needs to distinguish the three actions.
++	    size_t sp = cmd.find(' ');
++	    string name = (sp == string::npos) ? cmd : cmd.substr(0, sp);
++	    if (name == "CONT" || name == "GO") {
++		  send_line("OK");
++		  break;
++	    }
++	    if (name == "STEP") {
++		  send_line("OK");
++		  step_pending = true;
++		  break;
++	    }
++	    if (name == "PAUSE") {
++		  send_line("ERR simulation is not running");
++		  continue;
++	    }
++	    CmdAction act = process_command(cmd, false);
++	    if (act == CMD_QUIT) quit_now();
++      }
++      state = ST_RUN;
++}
++
++} // anonymous namespace
++
++void vvp_debug_configure(int port)
++{
++      configured_port = port;
++}
++
++bool vvp_debug_is_configured()
++{
++      return configured_port > 0;
++}
++
++bool vvp_debug_enabled()
++{
++      return client_connected;
++}
++
++void vvp_debug_start()
++{
++      if (configured_port <= 0) return;
++      sock_startup();
++      listen_fd = socket(AF_INET, SOCK_STREAM, 0);
++      if (listen_fd == DBG_INVALID_SOCKET) {
++	    fprintf(stderr, "ivdbg: cannot create socket\n");
++	    exit(1);
++      }
++      int one = 1;
++      setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
++      struct sockaddr_in addr;
++      memset(&addr, 0, sizeof(addr));
++      addr.sin_family = AF_INET;
++      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++      addr.sin_port = htons((unsigned short)configured_port);
++      if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
++	    fprintf(stderr, "ivdbg: cannot bind 127.0.0.1:%d\n", configured_port);
++	    exit(1);
++      }
++      if (listen(listen_fd, 1) != 0) {
++	    fprintf(stderr, "ivdbg: cannot listen on 127.0.0.1:%d\n", configured_port);
++	    exit(1);
++      }
++      state = ST_READY;
++      // Wait for the IDE to connect.
++      for (;;) {
++	    client_fd = accept(listen_fd, 0, 0);
++	    if (client_fd != DBG_INVALID_SOCKET) break;
++# ifndef _WIN32
++	    if (errno == EINTR) continue;
++# endif
++	    fprintf(stderr, "ivdbg: accept failed\n");
++	    exit(1);
++      }
++      client_connected = true;
++      setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
++      inbuf.clear();
++      send_line("READY\t1\t" + to_string((unsigned long long)schedule_simtime()));
++
++      // Command loop until the client starts the simulation.
++      for (;;) {
++	    string cmd;
++	    if (!read_line(cmd, true)) quit_now();
++	    if (cmd.empty()) continue;
++	    CmdAction act = process_command(cmd, true);
++	    if (act == CMD_QUIT) quit_now();
++	    if (act == CMD_STEP) {
++		  step_pending = true;
++		  break;
++	    }
++	    if (act == CMD_RESUME) break;
++      }
++      state = ST_RUN;
++}
++
++void vvp_debug_shutdown()
++{
++      if (!client_connected) {
++	    if (listen_fd != DBG_INVALID_SOCKET) {
++		  dbg_close_socket(listen_fd);
++		  listen_fd = DBG_INVALID_SOCKET;
++	    }
++	    return;
++      }
++      send_line("EXIT\t" + to_string((unsigned long long)schedule_simtime()));
++      close_all();
++}
++
++void vvp_debug_user_stop()
++{
++      if (!client_connected) return;
++      stop_and_wait("stop", cur_loc_valid ? cur_file : -1,
++                    cur_loc_valid ? cur_line : -1);
++}
++
++void vvp_debug_line_hook(vpiHandle file_line_handle)
++{
++      if (!client_connected || state != ST_RUN) return;
++      unsigned f = 0, l = 0;
++      if (!vpip_get_file_line(file_line_handle, &f, &l)) return;
++      cur_file = (int)f;
++      cur_line = (int)l;
++      cur_loc_valid = true;
++
++      // Handle asynchronous PAUSE requests.
++      extern void vvp_debug_poll_impl(bool from_hook);
++      vvp_debug_poll_impl(true);
++      if (step_deferred) {
++	    step_deferred = false;
++	    return;
++      }
++      if (state != ST_RUN) return;
++
++      if (step_pending) {
++	    step_pending = false;
++	    stop_and_wait("step", cur_file, cur_line);
++	    if (state == ST_RUN && !step_pending) {
++		  skip_valid = true;
++		  skip_file = cur_file;
++		  skip_line = cur_line;
++	    }
++	    return;
++      }
++
++      if (skip_valid && skip_file == cur_file && skip_line == cur_line)
++	    return;
++      skip_valid = false;
++
++      if (breakpoints.count(make_pair(cur_file, cur_line))) {
++	    stop_and_wait("breakpoint", cur_file, cur_line);
++	    if (state == ST_RUN && !step_pending) {
++		  skip_valid = true;
++		  skip_file = cur_file;
++		  skip_line = cur_line;
++	    }
++      }
++}
++
++// Poll for commands that arrive while the simulation is running. Only PAUSE
++// and QUIT are meaningful then.
++void vvp_debug_poll_impl(bool from_hook)
++{
++      if (!client_connected || state != ST_RUN) return;
++      string cmd;
++      while (read_line(cmd, false)) {
++	    if (cmd.empty()) continue;
++	    size_t sp = cmd.find(' ');
++	    string name = (sp == string::npos) ? cmd : cmd.substr(0, sp);
++	    if (name == "PAUSE") {
++		  stop_and_wait("pause",
++		                cur_loc_valid ? cur_file : -1,
++		                cur_loc_valid ? cur_line : -1);
++		  if (from_hook && step_pending) {
++			// The user pressed STEP while paused at this marker;
++			// let the next marker consume the step.
++			step_deferred = true;
++		  }
++		  if (state != ST_RUN) return;
++	    } else if (name == "QUIT" || name == "KILL") {
++		  send_line("OK");
++		  quit_now();
++	    } else {
++		  send_line("ERR simulation is running");
++	    }
++      }
++}
++
++void vvp_debug_poll()
++{
++      vvp_debug_poll_impl(false);
++}
+--- a/vvp/file_line.cc
++++ b/vvp/file_line.cc
+@@ -98,3 +98,12 @@
+ 
+       return obj;
+ }
++
++bool vpip_get_file_line(vpiHandle handle, unsigned*file_idx, unsigned*lineno)
++{
++      __vpiFileLine*obj = dynamic_cast<__vpiFileLine*>(handle);
++      if (obj == 0) return false;
++      *file_idx = obj->get_file_idx();
++      *lineno = obj->get_lineno();
++      return true;
++}
+--- a/vvp/vpi_priv.h
++++ b/vvp/vpi_priv.h
+@@ -64,6 +64,10 @@
+ extern vpiHandle vpip_build_file_line(const char*description,
+                                       long file_idx, long lineno);
+ 
++/* Fetch the file index and line number carried by a %file_line handle. */
++extern bool vpip_get_file_line(vpiHandle handle, unsigned*file_idx,
++                               unsigned*lineno);
++
+ /*
+  * vpi_type_values returns the text form of the vpi type. If the type name
+  * is unknown, then return the number stringified. Note that the return
+--- a/vvp/vthread.cc
++++ b/vvp/vthread.cc
+@@ -24,6 +24,7 @@
+ # include  "ufunc.h"
+ # include  "event.h"
+ # include  "vpi_priv.h"
++# include  "debug.h"
+ # include  "vvp_net_sig.h"
+ # include  "vvp_cobject.h"
+ # include  "vvp_darray.h"
+@@ -6412,6 +6413,10 @@
+       thr->set_fileline(vpi_get_str(vpiFile, handle),
+                         vpi_get(vpiLineNo, handle));
+ 
++	/* IDE debugger hook (no-op unless vvp was started with -d). */
++      if (vvp_debug_is_configured())
++	    vvp_debug_line_hook(handle);
++
+       if (show_file_line)
+ 	    cerr << thr->get_fileline()
+ 	         << vpi_get_str(_vpiDescription, handle) << endl;
+--- a/vvp/schedule.cc
++++ b/vvp/schedule.cc
+@@ -21,6 +21,7 @@
+ # include  "schedule.h"
+ # include  "vthread.h"
+ # include  "vpi_priv.h"
++# include  "debug.h"
+ # include  "vvp_net_sig.h"
+ # include  "slab.h"
+ # include  "compile.h"
+@@ -1177,6 +1178,9 @@
+ 
+       if (schedule_runnable) while (sched_list) {
+ 
++	    if (vvp_debug_is_configured())
++		  vvp_debug_poll();
++
+ 	    if (schedule_stopped_flag) {
+ 		  schedule_stopped_flag = false;
+ 		  stop_handler(0);
+--- a/vvp/stop.cc
++++ b/vvp/stop.cc
+@@ -26,6 +26,7 @@
+ # include  "config.h"
+ 
+ # include  "vpi_priv.h"
++# include  "debug.h"
+ # include  "vthread.h"
+ # include  "schedule.h"
+ # include  <cstdio>
+@@ -544,6 +545,13 @@
+       free(vtxt);
+ }
+ 
++/* Flush buffered output and VCD data (used by the IDE debugger before a stop). */
++void vvp_flush_output(void)
++{
++      invoke_command_const("$fflush");
++      invoke_command_const("$dumpflush");
++}
++
+ void stop_handler(int rc)
+ {
+         /* The user may be running in a non-interactive environment, so
+@@ -554,6 +562,13 @@
+ 	    return;
+       }
+ 
++	/* With an IDE debugger attached, $stop pauses for the client
++	   instead of entering the readline based interactive shell. */
++      if (vvp_debug_enabled()) {
++	    vvp_debug_user_stop();
++	    return;
++      }
++
+       vpi_mcd_printf(1,"** VVP Stop(%d) **\n", rc);
+       vpi_mcd_printf(1,"** Flushing output streams.\n");
+       invoke_command_const("$fflush");
+--- a/vvp/lib_main.cc
++++ b/vvp/lib_main.cc
+@@ -22,6 +22,7 @@
+ # include  "compile.h"
+ # include  "schedule.h"
+ # include  "vpi_priv.h"
++# include  "debug.h"
+ # include  "statistics.h"
+ # include  "vvp_cleanup.h"
+ # include  "vvp_object.h"
+@@ -400,8 +401,14 @@
+       }
+ 
+ 
++      if (vvp_debug_is_configured())
++	    vvp_debug_start();
++
+       schedule_simulate();
+ 
++      if (vvp_debug_is_configured())
++	    vvp_debug_shutdown();
++
+       if (verbose_flag) {
+ 	    my_getrusage(cycles+2);
+ 	    print_rusage(cycles+2, cycles+1);
+--- a/vvp/main.cc
++++ b/vvp/main.cc
+@@ -21,6 +21,7 @@
+ # include  "version_tag.h"
+ # include  "config.h"
+ # include  "compile.h"
++# include  "debug.h"
+ # include  <cstdio>
+ # include  <cstdlib>
+ 
+@@ -52,13 +53,15 @@
+       int opt;
+       unsigned flag_errors = 0;
+       const char *logfile_name = 0x0;
++      int debug_port = 0;
+ 
+-      while ((opt = getopt(argc, argv, "+hil:M:m:nNqsvV")) != EOF) switch (opt) {
++      while ((opt = getopt(argc, argv, "+d:hil:M:m:nNqsvV")) != EOF) switch (opt) {
+          case 'h':
+            fprintf(stderr,
+                    "Usage: vvp [options] input-file [+plusargs...]\n"
+                    "Options:\n"
+                    " -h             Print this help message.\n"
++                   " -d port        IDE debug server: listen on 127.0.0.1:port.\n"
+                    " -i             Interactive mode (unbuffered stdio).\n"
+                    " -l file        Logfile, '-' for <stderr>\n"
+                    " -M path        VPI module directory\n"
+@@ -71,6 +74,13 @@
+                    " -v             Verbose progress messages.\n"
+                    " -V             Print the version information.\n" );
+            exit(0);
++	  case 'd':
++	    debug_port = atoi(optarg);
++	    if (debug_port <= 0 || debug_port > 65535) {
++		  fprintf(stderr, "vvp: invalid debug port '%s'\n", optarg);
++		  return 1;
++	    }
++	    break;
+ 	  case 'i':
+ 	    setvbuf(stdout, 0, _IONBF, 0);
+ 	    break;
+@@ -144,5 +154,8 @@
+       for (unsigned idx = 0 ;  idx < module_cnt ;  idx += 1)
+ 	    vpip_load_module(module_tab[idx]);
+ 
++      if (debug_port > 0)
++	    vvp_debug_configure(debug_port);
++
+       return vvp_run(argv[optind]);
+ }
+--- a/vvp/Makefile.in
++++ b/vvp/Makefile.in
+@@ -63,6 +63,7 @@
+ LIBS = @LIBS@ @EXTRALIBS@
+ 
+ ifeq (@WIN32@,yes)
++LIBS += -lws2_32
+ SLDIR=$(bindir)
+ SLEXT=dll
+ else
+@@ -84,7 +85,7 @@
+     parse.o parse_misc.o lexor.o arith.o array_common.o array.o bufif.o compile.o \
+     concat.o dff.o class_type.o enum_type.o extend.o file_line.o latch.o npmos.o part.o \
+     permaheap.o reduce.o resolv.o \
+-    sfunc.o stop.o \
++    sfunc.o stop.o debug.o \
+     substitute.o \
+     symbols.o ufunc.o codes.o vthread.o schedule.o \
+     statistics.o tables.o udp.o vvp_island.o vvp_net.o vvp_net_sig.o \

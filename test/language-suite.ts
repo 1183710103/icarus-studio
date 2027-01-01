@@ -1,0 +1,223 @@
+/*
+ * Language service tests: Verilog-2005 project index (hover/definition/
+ * references/rename data) and slang lint integration.
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
+  modulePortsInOrder, occurrencesForTarget, type SymbolKind,
+} from '../src/app/verilog-index';
+import { runSlangLint } from '../src/app/lint';
+import { loadProject } from '../src/app/project';
+import { resolveToolchain } from '../src/app/toolchain';
+import type { ProjectData } from '../src/app/protocol';
+
+const toolchain = resolveToolchain(process.cwd(), undefined);
+
+let passed = 0;
+const failures: string[] = [];
+async function test(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`ok ${passed} - ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.error(`FAIL - ${name}`);
+    console.error(error);
+  }
+}
+
+const ADDER_V = `\`timescale 1ns/1ps
+module adder #(parameter WIDTH = 8) (
+  input wire clk,
+  input wire rst_n,
+  input wire [WIDTH-1:0] a, b,
+  output reg [WIDTH-1:0] sum
+);
+  wire [WIDTH-1:0] tmp;
+  assign tmp = a + b;
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) sum <= 0;
+    else sum <= tmp;
+endmodule
+`;
+
+const LEGACY_V = `\`timescale 1ns/1ps
+module legacy(clk, d, q);
+  input clk;
+  input [7:0] d;
+  output [7:0] q;
+  reg [7:0] q;
+  adder #(.WIDTH(8)) u_add (.clk(clk), .rst_n(1'b1), .a(d), .b(d), .sum(q));
+  function [7:0] inc;
+    input [7:0] v;
+    begin inc = v + 1; end
+  endfunction
+endmodule
+`;
+
+function findOcc(index: ReturnType<typeof buildProjectIndex>, file: string, line: number, column: number) {
+  return findOccurrenceAt(index, file, line, column);
+}
+
+async function main(): Promise<void> {
+  await test('index: ANSI/non-ANSI modules, parameters, instances, port labels and functions', () => {
+    const index = buildProjectIndex([
+      { path: 'rtl/adder.v', text: ADDER_V },
+      { path: 'tb/legacy.v', text: LEGACY_V },
+    ]);
+    assert.deepEqual([...index.modules.keys()].sort(), ['adder', 'legacy']);
+    const adder = index.modules.get('adder')!;
+    const legacy = index.modules.get('legacy')!;
+    assert.deepEqual(modulePortsInOrder(index, 'adder').map(p => p.name), ['clk', 'rst_n', 'a', 'b', 'sum']);
+    assert.deepEqual(modulePortsInOrder(index, 'legacy').map(p => p.name), ['clk', 'd', 'q']);
+
+    const sym = (moduleName: string, name: string) => index.symbols.get(`sym:${moduleName}#${name}`);
+    const width = sym('adder', 'WIDTH')!;
+    assert.equal(width.kind, 'parameter');
+    assert.equal(width.line, 2);
+    const a = sym('adder', 'a')!;
+    assert.equal(a.kind, 'port');
+    assert.equal(a.direction, 'input');
+    assert.equal(a.rangeText, '[WIDTH-1:0]');
+    assert.equal(a.detail, 'wire');
+    const b = sym('adder', 'b')!;
+    assert.equal(b.kind, 'port');
+    assert.equal(b.direction, 'input');
+    assert.equal(b.rangeText, '[WIDTH-1:0]');
+    const sum = sym('adder', 'sum')!;
+    assert.equal(sum.kind, 'port');
+    assert.equal(sum.direction, 'output');
+    assert.equal(sum.detail, 'reg');
+    const tmp = sym('adder', 'tmp')!;
+    assert.equal(tmp.kind, 'wire');
+    assert.equal(tmp.rangeText, '[WIDTH-1:0]');
+
+    // Non-ANSI body declarations replace the header placeholders as definition locations.
+    const legacyClk = sym('legacy', 'clk')!;
+    assert.equal(legacyClk.kind, 'port');
+    assert.equal(legacyClk.direction, 'input');
+    assert.equal(legacyClk.line, 3);
+    const legacyQ = sym('legacy', 'q')!;
+    assert.equal(legacyQ.kind, 'port');
+    assert.equal(legacyQ.direction, 'output');
+    assert.equal(legacyQ.detail, 'reg');
+    assert.equal(legacyQ.line, 5);
+    assert.equal(legacyQ.rangeText, '[7:0]');
+
+    const instance = sym('legacy', 'u_add')!;
+    assert.equal(instance.kind, 'instance');
+    assert.equal(instance.detail, 'adder');
+    const fn = sym('legacy', 'inc')!;
+    assert.equal(fn.kind, 'function');
+    assert.equal(fn.line, 8);
+
+    // Module name references across files.
+    const adderRefs = occurrencesForTarget(index, 'mod:adder');
+    assert.equal(adderRefs.filter(o => o.role === 'moduleDecl').length, 1);
+    const moduleRef = adderRefs.find(o => o.role === 'moduleRef');
+    assert.ok(moduleRef && moduleRef.file === 'tb/legacy.v' && moduleRef.line === 7);
+    assert.equal(moduleRef!.targetKey, 'mod:adder');
+    assert.equal(definitionForTarget(index, 'mod:adder')?.line, 2);
+
+    // Named port labels resolve to the target module's ports.
+    const sumLabel = index.occurrences.find(o => o.role === 'portLabel' && o.name === 'sum')!;
+    assert.equal(sumLabel.moduleType, 'adder');
+    assert.equal(sumLabel.targetKey, 'sym:adder#sum');
+    const clkLabel = index.occurrences.find(o => o.role === 'portLabel' && o.name === 'clk')!;
+    assert.equal(clkLabel.targetKey, 'sym:adder#clk');
+    // Parameter override label ".WIDTH" is not treated as a project reference.
+    assert.equal(index.occurrences.some(o => o.name === 'WIDTH' && o.file === 'tb/legacy.v' && o.role === 'portLabel'), false);
+
+    // References: declaration + usage; port labels count for port rename.
+    const aOccs = occurrencesForTarget(index, 'sym:adder#a');
+    assert.ok(aOccs.length >= 2, JSON.stringify(aOccs));
+    assert.ok(aOccs.some(o => o.role === 'decl') && aOccs.some(o => o.role === 'ref' && o.line === 9));
+    const tmpOccs = occurrencesForTarget(index, 'sym:adder#tmp');
+    assert.equal(tmpOccs.filter(o => o.role === 'ref').length, 2);
+    const sumOccs = occurrencesForTarget(index, 'sym:adder#sum');
+    assert.ok(sumOccs.some(o => o.role === 'portLabel' && o.file === 'tb/legacy.v'));
+    assert.ok(sumOccs.some(o => o.role === 'ref' && o.file === 'rtl/adder.v'));
+
+    // findOccurrenceAt on a usage token in "assign tmp = a + b;".
+    const assignLine = ADDER_V.split('\n').findIndex(l => l.includes('assign tmp')) + 1;
+    const colA = ADDER_V.split('\n')[assignLine - 1].indexOf(' a ') + 2;
+    const occA = findOcc(index, 'rtl/adder.v', assignLine, colA);
+    assert.equal(occA?.name, 'a');
+    assert.equal(occA?.targetKey, 'sym:adder#a');
+    assert.equal(definitionForTarget(index, occA!.targetKey!)?.line, 5);
+    // Cursor inside a name resolves; keyword position does not.
+    assert.equal(findOcc(index, 'rtl/adder.v', assignLine, 3), undefined);
+    assert.equal(isValidIdentifier('new_name'), true);
+    assert.equal(isValidIdentifier('module'), false);
+    assert.equal(isValidIdentifier('1abc'), false);
+  });
+
+  await test('index tolerates incomplete/editing code without throwing', () => {
+    const bad = buildProjectIndex([
+      { path: 'a.v', text: 'module a(input wire clk, output reg [7:0] q);\n  always @(posedge clk) q <= ' },
+      { path: 'b.v', text: 'module b; /* unclosed comment\n' },
+    ]);
+    assert.ok(bad.modules.has('a'));
+    assert.ok(bad.modules.has('b'));
+  });
+
+  await test('lint: slang clean file, width warning, syntax error and Chinese summaries', async () => {
+    if (!toolchain.slang) {
+      console.log('  (skipped: slang not found)');
+      return;
+    }
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-lint-'));
+    try {
+      const clean = '`timescale 1ns/1ps\nmodule clean(input wire clk, input wire [3:0] a, output reg [3:0] y);\n  always @(posedge clk) y <= a;\nendmodule\n';
+      await writeFile(path.join(dir, 'clean.v'), clean);
+      const project: ProjectData = await loadProject(dir);
+      const cleanResult = await runSlangLint(project, toolchain.slang, []);
+      assert.equal(cleanResult.error, undefined, cleanResult.error);
+      assert.equal(cleanResult.ok, true, cleanResult.log + '\n' + JSON.stringify(cleanResult.diagnostics));
+      assert.equal(cleanResult.diagnostics.length, 0, JSON.stringify(cleanResult.diagnostics));
+
+      const narrow = '`timescale 1ns/1ps\nmodule clean(input wire clk, input wire [3:0] a, output reg [1:0] y);\n  always @(posedge clk) y <= a;\nendmodule\n';
+      const warnResult = await runSlangLint(project, toolchain.slang, [{ path: 'clean.v', text: narrow }]);
+      assert.ok(warnResult.diagnostics.length > 0, 'expected width warning');
+      assert.ok(warnResult.diagnostics.some(d => d.source === 'slang' && d.file === 'clean.v' && /[\u4e00-\u9fff]/.test(d.message)),
+        JSON.stringify(warnResult.diagnostics));
+      assert.ok(warnResult.diagnostics.some(d => d.severity === 'warning' || d.severity === 'error'), JSON.stringify(warnResult.diagnostics));
+      assert.ok(warnResult.diagnostics.every(d => d.line >= 0));
+
+      const broken = '`timescale 1ns/1ps\nmodule clean(input wire clk, output reg [1:0] y);\n  always @(posedge clk) y <= ;\nendmodule\n';
+      const brokenResult = await runSlangLint(project, toolchain.slang, [{ path: 'clean.v', text: broken }]);
+      assert.equal(brokenResult.ok, false);
+      assert.ok(brokenResult.diagnostics.some(d => d.severity === 'error' && d.file === 'clean.v' && d.line >= 2),
+        JSON.stringify(brokenResult.diagnostics));
+      assert.ok(brokenResult.diagnostics.some(d => /[\u4e00-\u9fff]/.test(d.message)), JSON.stringify(brokenResult.diagnostics));
+
+      // Lint preset/mode settings: strict flags width-trunc, default leaves it off.
+      const withLint = (lint: ProjectData['config']['lint']): ProjectData => ({ ...project, config: { ...project.config, lint } });
+      const defaultResult = await runSlangLint(withLint({ mode: 'full', preset: 'default', extra: '' }), toolchain.slang, [{ path: 'clean.v', text: narrow }]);
+      assert.equal(defaultResult.error, undefined, defaultResult.error);
+      assert.ok(defaultResult.diagnostics.length < warnResult.diagnostics.length,
+        `default=${JSON.stringify(defaultResult.diagnostics)} strict=${JSON.stringify(warnResult.diagnostics)}`);
+      const quickResult = await runSlangLint(withLint({ mode: 'quick', preset: 'strict', extra: '' }), toolchain.slang, [{ path: 'clean.v', text: narrow }]);
+      assert.equal(quickResult.error, undefined, quickResult.error);
+      assert.ok(quickResult.diagnostics.some(d => d.file === 'clean.v' && d.line === 3), JSON.stringify(quickResult.diagnostics));
+      // An unsupported extra argument is rejected with a Chinese error message.
+      const badExtra = await runSlangLint(withLint({ mode: 'full', preset: 'strict', extra: '--not-a-real-slang-option' }), toolchain.slang, []);
+      assert.ok(badExtra.error && /[\u4e00-\u9fff]/.test(badExtra.error), JSON.stringify(badExtra));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  console.log(`\n${passed} passed, ${failures.length} failed`);
+  if (failures.length) {
+    console.error('Failed tests:', failures.join(', '));
+    process.exitCode = 1;
+  }
+}
+
+await main();

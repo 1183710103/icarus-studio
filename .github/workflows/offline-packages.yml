@@ -1,0 +1,190 @@
+name: Offline packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned OSS CAD Suite release (Yosys / ABC / slang).
+  OSS_CAD_SUITE_VERSION: '2027-01-01'
+  OSS_CAD_SUITE_DATE: '20270101'
+  # The Electron binary is downloaded as a ZIP for packaging, not by npm.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
+jobs:
+  linux:
+    name: Linux x64 offline package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison gperf unzip zip
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build patched Icarus Verilog
+        run: npm run ivdbg:build
+
+      - name: Typecheck and build application
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Download OSS CAD Suite and Electron ZIP
+        run: |
+          mkdir -p runtime tools
+          curl -fsSL --retry 3 --retry-all-errors \
+            -o runtime/oss-cad-suite-linux.tgz \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_VERSION}/oss-cad-suite-linux-x64-${OSS_CAD_SUITE_DATE}.tgz"
+          tar -xzf runtime/oss-cad-suite-linux.tgz -C tools
+          test -x tools/oss-cad-suite/bin/yosys
+          test -x tools/oss-cad-suite/bin/slang
+          ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
+          curl -fsSL --retry 3 --retry-all-errors \
+            -o "runtime/electron-v${ELECTRON_VERSION}-linux-x64.zip" \
+            "https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/electron-v${ELECTRON_VERSION}-linux-x64.zip"
+
+      - name: Run all tests with the downloaded toolchain
+        run: |
+          export PATH="$PWD/tools/oss-cad-suite/bin:$PATH"
+          npm run test:all
+
+      - name: Create offline package
+        run: |
+          ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
+          node scripts/package.mjs --platform linux \
+            --toolchain tools/oss-cad-suite \
+            --electron-zip "runtime/electron-v${ELECTRON_VERSION}-linux-x64.zip"
+          ls -lh release
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Icarus-Studio-linux-x64
+          path: |
+            release/Icarus-Studio-*.tar.gz
+            release/Icarus-Studio-*.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows x64 offline package
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            make
+            flex
+            bison
+            gperf
+            diffutils
+
+      - name: Build patched Icarus Verilog (MinGW64)
+        shell: msys2 {0}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          bash vendor/iverilog/build.sh
+          # Bundle the MinGW runtime DLLs required by the freshly built EXEs.
+          for exe in vendor/iverilog/out/bin/*.exe vendor/iverilog/out/lib/ivl/*.exe; do
+            [ -f "$exe" ] || continue
+            ldd "$exe" 2>/dev/null | awk '/=> \/mingw64\/bin\// {print $3}'
+          done | sort -u | while read -r dll; do
+            [ -n "$dll" ] && [ -f "$dll" ] || continue
+            cp -n "$dll" vendor/iverilog/out/bin/ || true
+            cp -n "$dll" vendor/iverilog/out/lib/ivl/ || true
+          done
+          ls vendor/iverilog/out/bin | head -20
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Typecheck and build application
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Download OSS CAD Suite and Electron ZIP
+        run: |
+          mkdir -p runtime tools
+          curl -fsSL --retry 3 --retry-all-errors \
+            -o runtime/oss-cad-suite-win.tgz \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_VERSION}/oss-cad-suite-windows-x64-${OSS_CAD_SUITE_DATE}.tgz"
+          tar -xzf runtime/oss-cad-suite-win.tgz -C tools
+          test -f tools/oss-cad-suite/bin/yosys.exe
+          test -f tools/oss-cad-suite/bin/slang.exe
+          ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
+          curl -fsSL --retry 3 --retry-all-errors \
+            -o "runtime/electron-v${ELECTRON_VERSION}-win32-x64.zip" \
+            "https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/electron-v${ELECTRON_VERSION}-win32-x64.zip"
+
+      - name: Create offline package
+        run: |
+          ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
+          node scripts/package.mjs --platform win32 \
+            --toolchain tools/oss-cad-suite \
+            --electron-zip "runtime/electron-v${ELECTRON_VERSION}-win32-x64.zip"
+          ls -lh release
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Icarus-Studio-windows-x64
+          path: |
+            release/Icarus-Studio-*.zip
+            release/Icarus-Studio-*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: Icarus-Studio-*
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

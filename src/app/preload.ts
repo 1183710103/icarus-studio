@@ -1,0 +1,42 @@
+/*
+ * Electron preload: exposes the typed IPC API as window.ivstudio.
+ * Keep runtime imports limited to electron so it works in a sandboxed preload.
+ */
+import { contextBridge, ipcRenderer } from 'electron';
+import type { IpcApi, SimEvent } from './protocol';
+
+const api: IpcApi = {
+  appInfo: () => ipcRenderer.invoke('app:info'),
+  openProjectDialog: () => ipcRenderer.invoke('project:openDialog'),
+  openProject: (root) => ipcRenderer.invoke('project:open', root),
+  lastProject: () => ipcRenderer.invoke('project:last'),
+  refreshProject: () => ipcRenderer.invoke('project:refresh'),
+  readFile: (relPath) => ipcRenderer.invoke('project:readFile', relPath),
+  writeFile: (relPath, text) => ipcRenderer.invoke('project:writeFile', relPath, text),
+  saveConfig: (config) => ipcRenderer.invoke('project:saveConfig', config),
+  createFile: (relPath, text) => ipcRenderer.invoke('project:createFile', relPath, text),
+  check: (buffers) => ipcRenderer.invoke('compile:check', buffers),
+  startSim: (req) => ipcRenderer.invoke('sim:start', req),
+  stopSim: () => ipcRenderer.invoke('sim:stop'),
+  pauseSim: () => ipcRenderer.invoke('sim:pause'),
+  continueSim: () => ipcRenderer.invoke('sim:continue'),
+  stepSim: () => ipcRenderer.invoke('sim:step'),
+  setBreakpoints: (breakpoints) => ipcRenderer.invoke('sim:setBreakpoints', breakpoints),
+  getTree: () => ipcRenderer.invoke('sim:getTree'),
+  getValues: (names) => ipcRenderer.invoke('sim:getValues', names),
+  setSignal: (mode, name, bits) => ipcRenderer.invoke('sim:setSignal', mode, name, bits),
+  releaseSignal: (name) => ipcRenderer.invoke('sim:releaseSignal', name),
+  readVcd: (offset) => ipcRenderer.invoke('sim:readVcd', offset),
+  inputSim: (text) => ipcRenderer.invoke('sim:input', text),
+  runSynth: (req) => ipcRenderer.invoke('synth:run', req),
+  runLint: (buffers) => ipcRenderer.invoke('lint:run', buffers),
+  extractPorts: (req) => ipcRenderer.invoke('stimulus:ports', req),
+  saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
+  onSimEvent: (callback: (event: SimEvent) => void) => {
+    const listener = (_event: unknown, event: SimEvent) => callback(event);
+    ipcRenderer.on('sim:event', listener);
+    return () => { ipcRenderer.removeListener('sim:event', listener); };
+  },
+};
+
+contextBridge.exposeInMainWorld('ivstudio', api);

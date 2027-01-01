@@ -1,0 +1,799 @@
+/*
+ * Lightweight Verilog-2005 project index used by the editor language services
+ * (hover, go-to-definition, references, rename, document symbols).
+ *
+ * It is intentionally tolerant: incomplete code and unknown constructs are
+ * skipped rather than raising errors. It does not replace Icarus/slang
+ * semantic checking; it only indexes declarations and identifier occurrences.
+ */
+
+export type SymbolKind =
+  | 'module' | 'port' | 'wire' | 'reg' | 'integer' | 'genvar' | 'time' | 'real'
+  | 'event' | 'parameter' | 'localparam' | 'instance' | 'function' | 'task' | 'other';
+
+export interface SymbolInfo {
+  key: string;
+  kind: SymbolKind;
+  name: string;
+  moduleName: string;
+  file: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  rangeText?: string;
+  signed?: boolean;
+  direction?: 'input' | 'output' | 'inout';
+  /** Additional description, e.g. net type ("reg", "wire") or instance module type. */
+  detail?: string;
+  /** True for non-ANSI header ports whose body declaration has not been seen yet. */
+  placeholder?: boolean;
+}
+
+export interface IndexedOccurrence {
+  name: string;
+  file: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  start: number;
+  end: number;
+  moduleName: string;
+  role: 'moduleDecl' | 'moduleRef' | 'decl' | 'ref' | 'portLabel';
+  targetKey?: string;
+  moduleType?: string;
+}
+
+export interface ModuleInfo {
+  name: string;
+  file: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  symbols: Map<string, SymbolInfo>;
+  /** Port names in declaration order (as far as parsed). */
+  portNames: string[];
+}
+
+export interface ProjectIndex {
+  modules: Map<string, ModuleInfo>;
+  symbols: Map<string, SymbolInfo>;
+  occurrences: IndexedOccurrence[];
+  byFile: Map<string, IndexedOccurrence[]>;
+}
+
+interface Token {
+  kind: 'ident' | 'keyword' | 'number' | 'symbol' | 'directive' | 'system';
+  text: string;
+  line: number;
+  column: number;
+  start: number;
+  end: number;
+  index: number;
+}
+
+const KEYWORDS = new Set([
+  'always', 'and', 'assign', 'automatic', 'begin', 'buf', 'bufif0', 'bufif1', 'case', 'casex', 'casez',
+  'cell', 'cmos', 'config', 'deassign', 'default', 'defparam', 'design', 'disable', 'edge', 'else', 'end',
+  'endcase', 'endconfig', 'endfunction', 'endgenerate', 'endmodule', 'endprimitive', 'endspecify', 'endtable',
+  'endtask', 'event', 'for', 'force', 'forever', 'fork', 'function', 'generate', 'genvar', 'highz0', 'highz1',
+  'if', 'ifnone', 'incdir', 'include', 'initial', 'inout', 'input', 'instance', 'integer', 'join', 'large',
+  'liblist', 'library', 'localparam', 'macromodule', 'medium', 'module', 'nand', 'negedge', 'nmos', 'nor',
+  'noshowcancelled', 'not', 'notif0', 'notif1', 'or', 'output', 'parameter', 'pmos', 'posedge', 'primitive',
+  'pull0', 'pull1', 'pulldown', 'pullup', 'pulsestyle_onevent', 'pulsestyle_ondetect', 'rcmos', 'real',
+  'realtime', 'reg', 'release', 'repeat', 'rnmos', 'rpmos', 'rtran', 'rtranif0', 'rtranif1', 'scalared',
+  'showcancelled', 'signed', 'small', 'specify', 'specparam', 'strong0', 'strong1', 'supply0', 'supply1',
+  'table', 'task', 'time', 'tran', 'tranif0', 'tranif1', 'tri', 'tri0', 'tri1', 'triand', 'trior', 'trireg',
+  'unsigned', 'use', 'uwire', 'vectored', 'wait', 'wand', 'weak0', 'weak1', 'while', 'wire', 'wor', 'xnor', 'xor',
+  // A few SystemVerilog keywords tolerated in source but treated as types.
+  'logic', 'bit', 'byte', 'shortint', 'int', 'longint',
+]);
+
+const DIRECTION = new Set(['input', 'output', 'inout']);
+const NET_TYPES = new Set([
+  'wire', 'reg', 'integer', 'genvar', 'time', 'real', 'realtime', 'event',
+  'tri', 'tri0', 'tri1', 'triand', 'trior', 'trireg', 'wand', 'wor',
+  'supply0', 'supply1', 'uwire', 'logic', 'bit', 'byte', 'shortint', 'int', 'longint',
+]);
+const PREFIX_KEYWORDS = new Set([...NET_TYPES, 'signed', 'unsigned', 'scalared', 'vectored', 'automatic', 'parameter', 'localparam']);
+
+function isIdentStart(ch: string): boolean {
+  return /[A-Za-z_]/.test(ch);
+}
+function isIdentPart(ch: string): boolean {
+  return /[A-Za-z0-9_$]/.test(ch);
+}
+
+export function lexVerilog(text: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  let line = 1;
+  let column = 1;
+  const len = text.length;
+  const advance = (n = 1) => {
+    for (let k = 0; k < n && i < len; k += 1) {
+      if (text[i] === '\n') { line += 1; column = 1; } else { column += 1; }
+      i += 1;
+    }
+  };
+  const push = (kind: Token['kind'], start: number, startLine: number, startCol: number) => {
+    tokens.push({ kind, text: text.slice(start, i), line: startLine, column: startCol, start, end: i, index: tokens.length });
+  };
+  while (i < len) {
+    const ch = text[i];
+    if (/\s/.test(ch)) { advance(); continue; }
+    if (ch === '/' && text[i + 1] === '/') {
+      while (i < len && text[i] !== '\n') advance();
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      advance(2);
+      while (i < len && !(text[i] === '*' && text[i + 1] === '/')) advance();
+      if (i < len) advance(2);
+      continue;
+    }
+    if (ch === '"') {
+      advance();
+      while (i < len) {
+        if (text[i] === '\\') { advance(2); continue; }
+        if (text[i] === '"') { advance(); break; }
+        advance();
+      }
+      continue;
+    }
+    const start = i;
+    const startLine = line;
+    const startCol = column;
+    if (ch === '`') {
+      advance();
+      while (i < len && isIdentPart(text[i])) advance();
+      push('directive', start, startLine, startCol);
+      continue;
+    }
+    if (ch === '$') {
+      advance();
+      while (i < len && isIdentPart(text[i])) advance();
+      push('system', start, startLine, startCol);
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      advance();
+      while (i < len && isIdentPart(text[i])) advance();
+      const word = text.slice(start, i);
+      push(KEYWORDS.has(word) ? 'keyword' : 'ident', start, startLine, startCol);
+      continue;
+    }
+    if (ch === '\\') {
+      // Escaped identifier: consume until whitespace.
+      advance();
+      while (i < len && !/\s/.test(text[i])) advance();
+      push('ident', start, startLine, startCol);
+      continue;
+    }
+    if (/[0-9]/.test(ch) || (ch === "'" && /[bBoOdDhHsS]/.test(text[i + 1] ?? ''))) {
+      if (/[0-9]/.test(ch)) {
+        advance();
+        while (i < len && /[0-9_]/.test(text[i])) advance();
+        if (text[i] === '.' && /[0-9]/.test(text[i + 1] ?? '')) {
+          advance();
+          while (i < len && /[0-9_]/.test(text[i])) advance();
+        }
+        if ((text[i] === 'e' || text[i] === 'E') && /[0-9+-]/.test(text[i + 1] ?? '')) {
+          advance();
+          if (text[i] === '+' || text[i] === '-') advance();
+          while (i < len && /[0-9]/.test(text[i])) advance();
+        }
+      }
+      if (text[i] === "'") {
+        advance();
+        if (text[i] === 's' || text[i] === 'S') advance();
+        if (/[bBoOdDhH]/.test(text[i] ?? '')) {
+          advance();
+          while (i < len && /[0-9a-fA-FxXzZ_?]/.test(text[i])) advance();
+        } else if (/[01xXzZ]/.test(text[i] ?? '')) {
+          advance();
+        }
+      }
+      push('number', start, startLine, startCol);
+      continue;
+    }
+    advance();
+    push('symbol', start, startLine, startCol);
+  }
+  return tokens;
+}
+
+interface PrefixInfo {
+  next: number;
+  direction?: 'input' | 'output' | 'inout';
+  rangeText?: string;
+  signed?: boolean;
+  typeText?: string;
+}
+
+function findMatching(tokens: Token[], openIndex: number, end: number, open: string, close: string): number {
+  let depth = 0;
+  for (let i = openIndex; i < end; i += 1) {
+    const t = tokens[i].text;
+    if (t === open) depth += 1;
+    else if (t === close) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parsePrefix(tokens: Token[], start: number, end: number): PrefixInfo {
+  let j = start;
+  let direction: PrefixInfo['direction'];
+  let rangeText: string | undefined;
+  let signed: boolean | undefined;
+  let typeText: string | undefined;
+  while (j < end) {
+    const t = tokens[j];
+    if (t.kind === 'keyword' && DIRECTION.has(t.text)) {
+      direction = t.text as PrefixInfo['direction'];
+      j += 1;
+      continue;
+    }
+    if (t.kind === 'keyword' && NET_TYPES.has(t.text)) {
+      typeText = t.text;
+      j += 1;
+      continue;
+    }
+    if (t.kind === 'keyword' && (t.text === 'signed' || t.text === 'unsigned')) {
+      signed = t.text === 'signed';
+      j += 1;
+      continue;
+    }
+    if (t.kind === 'keyword' && (t.text === 'scalared' || t.text === 'vectored' || t.text === 'automatic')) {
+      j += 1;
+      continue;
+    }
+    if (t.text === '[') {
+      const close = findMatching(tokens, j, end, '[', ']');
+      if (close < 0) break;
+      if (!rangeText) rangeText = tokens.slice(j, close + 1).map(x => x.text).join('');
+      j = close + 1;
+      continue;
+    }
+    break;
+  }
+  return { next: j, direction, rangeText, signed, typeText };
+}
+
+function splitTopLevel(tokens: Token[], start: number, end: number, delimiter = ','): Array<[number, number]> {
+  const parts: Array<[number, number]> = [];
+  let depth = 0;
+  let segStart = start;
+  for (let i = start; i < end; i += 1) {
+    const t = tokens[i].text;
+    if (t === '(' || t === '[' || t === '{') depth += 1;
+    else if (t === ')' || t === ']' || t === '}') depth = Math.max(0, depth - 1);
+    else if (t === delimiter && depth === 0) {
+      parts.push([segStart, i]);
+      segStart = i + 1;
+    }
+  }
+  if (segStart < end) parts.push([segStart, end]);
+  return parts;
+}
+
+function findTopLevel(tokens: Token[], start: number, end: number, text: string): number {
+  let depth = 0;
+  for (let i = start; i < end; i += 1) {
+    const t = tokens[i].text;
+    if (t === '(' || t === '[' || t === '{') depth += 1;
+    else if (t === ')' || t === ']' || t === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && t === text) return i;
+  }
+  return -1;
+}
+
+function findSemicolon(tokens: Token[], start: number, end: number): number {
+  return findTopLevel(tokens, start, end, ';');
+}
+
+function firstDeclaredIdent(tokens: Token[], start: number, end: number): Token | undefined {
+  let depth = 0;
+  for (let i = start; i < end; i += 1) {
+    const tk = tokens[i];
+    if (tk.text === '=' && depth === 0) return undefined;
+    if (tk.text === '(' || tk.text === '[' || tk.text === '{') { depth += 1; continue; }
+    if (tk.text === ')' || tk.text === ']' || tk.text === '}') { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0 && tk.kind === 'ident') return tk;
+  }
+  return undefined;
+}
+
+function varKind(typeText: string | undefined): SymbolKind {
+  switch (typeText) {
+    case 'reg': return 'reg';
+    case 'integer': case 'int': return 'integer';
+    case 'genvar': return 'genvar';
+    case 'time': return 'time';
+    case 'real': case 'realtime': return 'real';
+    case 'event': return 'event';
+    default: return 'wire';
+  }
+}
+
+function symbolKey(moduleName: string, name: string): string {
+  return `sym:${moduleName}#${name}`;
+}
+
+export function buildProjectIndex(files: { path: string; text: string }[]): ProjectIndex {
+  const index: ProjectIndex = {
+    modules: new Map(),
+    symbols: new Map(),
+    occurrences: [],
+    byFile: new Map(),
+  };
+  const addOccurrence = (occ: IndexedOccurrence) => {
+    index.occurrences.push(occ);
+    const list = index.byFile.get(occ.file) ?? [];
+    list.push(occ);
+    index.byFile.set(occ.file, list);
+  };
+  const tokenOccurrence = (tok: Token, file: string, moduleName: string, role: IndexedOccurrence['role'], extra?: Partial<IndexedOccurrence>): IndexedOccurrence => ({
+    name: tok.text, file, line: tok.line, column: tok.column, endColumn: tok.column + tok.text.length,
+    start: tok.start, end: tok.end, moduleName, role, ...extra,
+  });
+
+  for (const source of files) {
+    const file = source.path;
+    const tokens = lexVerilog(source.text);
+    let cursor = 0;
+    while (cursor < tokens.length) {
+      // Find next module / macromodule keyword.
+      let modStart = -1;
+      for (let i = cursor; i < tokens.length; i += 1) {
+        if (tokens[i].kind === 'keyword' && (tokens[i].text === 'module' || tokens[i].text === 'macromodule')) { modStart = i; break; }
+      }
+      if (modStart < 0) break;
+      const nameTok = tokens[modStart + 1];
+      if (!nameTok || nameTok.kind !== 'ident') { cursor = modStart + 1; continue; }
+      const moduleName = nameTok.text;
+      // Find endmodule (or EOF).
+      let modEnd = tokens.length;
+      for (let i = modStart + 2; i < tokens.length; i += 1) {
+        if (tokens[i].kind === 'keyword' && tokens[i].text === 'endmodule') { modEnd = i; break; }
+      }
+      const moduleInfo: ModuleInfo = {
+        name: moduleName, file, line: nameTok.line, column: nameTok.column, endColumn: nameTok.column + nameTok.text.length,
+        symbols: new Map(), portNames: [],
+      };
+      const moduleKey = `mod:${moduleName}`;
+      const existingModule = index.modules.get(moduleName);
+      // Keep first module definition if duplicate names exist; still index tokens inside.
+      const canDefine = !existingModule;
+      if (canDefine) index.modules.set(moduleName, moduleInfo);
+      const moduleSymbol: SymbolInfo = {
+        key: moduleKey, kind: 'module', name: moduleName, moduleName, file,
+        line: nameTok.line, column: nameTok.column, endColumn: nameTok.column + nameTok.text.length,
+      };
+      if (canDefine) {
+        index.symbols.set(moduleKey, moduleSymbol);
+        addOccurrence(tokenOccurrence(nameTok, file, moduleName, 'moduleDecl', { targetKey: moduleKey }));
+      }
+      const excluded = new Set<number>();
+      excluded.add(nameTok.index);
+      const symbols = moduleInfo.symbols;
+      const portNames = moduleInfo.portNames;
+
+      const defineSymbol = (tok: Token, kind: SymbolKind, extra: Partial<SymbolInfo> = {}, occurrenceRole: IndexedOccurrence['role'] = 'decl') => {
+        excluded.add(tok.index);
+        const name = tok.text;
+        const key = symbolKey(moduleName, name);
+        const existing = symbols.get(key);
+        if (existing) {
+          if (extra.direction) {
+            // A real port declaration replaces a header placeholder / variable symbol
+            // and merges with an earlier port declaration.
+            if (existing.placeholder || existing.kind !== 'port') {
+              existing.kind = 'port';
+              existing.placeholder = false;
+              existing.file = file;
+              existing.line = tok.line;
+              existing.column = tok.column;
+              existing.endColumn = tok.column + tok.text.length;
+              existing.direction = extra.direction;
+              existing.rangeText = extra.rangeText ?? existing.rangeText;
+              existing.signed = extra.signed ?? existing.signed;
+              existing.detail = extra.detail ?? existing.detail;
+            } else {
+              existing.direction = extra.direction ?? existing.direction;
+              existing.rangeText = extra.rangeText ?? existing.rangeText;
+              existing.signed = extra.signed ?? existing.signed;
+              existing.detail = extra.detail ?? existing.detail;
+            }
+          } else if (existing.kind === 'port') {
+            // e.g. "output q; reg q;" — attach type details without moving the port declaration.
+            existing.detail = existing.detail || extra.detail;
+            existing.rangeText = existing.rangeText ?? extra.rangeText;
+            existing.signed = existing.signed ?? extra.signed;
+          } else {
+            existing.rangeText = extra.rangeText ?? existing.rangeText;
+            existing.signed = extra.signed ?? existing.signed;
+            existing.detail = extra.detail ?? existing.detail;
+            if (existing.kind === 'other' || existing.placeholder) {
+              existing.kind = kind;
+              existing.placeholder = false;
+              existing.file = file;
+              existing.line = tok.line;
+              existing.column = tok.column;
+              existing.endColumn = tok.column + tok.text.length;
+            }
+          }
+          if (canDefine) {
+            index.symbols.set(key, existing);
+            addOccurrence(tokenOccurrence(tok, file, moduleName, occurrenceRole, { targetKey: key }));
+          }
+          return existing;
+        }
+        const symbol: SymbolInfo = {
+          key, kind, name, moduleName, file, line: tok.line, column: tok.column, endColumn: tok.column + tok.text.length, ...extra,
+        };
+        symbols.set(key, symbol);
+        if (canDefine) {
+          index.symbols.set(key, symbol);
+          addOccurrence(tokenOccurrence(tok, file, moduleName, occurrenceRole, { targetKey: key }));
+        }
+        return symbol;
+      };
+
+      const addPortName = (name: string) => {
+        if (!portNames.includes(name)) portNames.push(name);
+      };
+
+      // Locate header end (first top-level ';' after module name) but skip parameter list.
+      let headerSemi = -1;
+      {
+        let depth = 0;
+        for (let i = modStart + 2; i < modEnd; i += 1) {
+          const t = tokens[i].text;
+          if (t === '(' || t === '[' || t === '{') depth += 1;
+          else if (t === ')' || t === ']' || t === '}') depth = Math.max(0, depth - 1);
+          else if (t === ';' && depth === 0) { headerSemi = i; break; }
+        }
+      }
+      if (headerSemi < 0) { cursor = modEnd + 1; continue; }
+      let h = modStart + 2;
+      // Optional parameter list: #( ... )
+      if (tokens[h]?.text === '#' && tokens[h + 1]?.text === '(') {
+        const close = findMatching(tokens, h + 1, headerSemi, '(', ')');
+        if (close > 0) {
+          const parts = splitTopLevel(tokens, h + 2, close);
+          let inheritedKind: SymbolKind = 'parameter';
+          for (const [ps, pe] of parts) {
+            if (ps >= pe) continue;
+            let prefixStart = ps;
+            if (tokens[prefixStart].kind === 'keyword' && (tokens[prefixStart].text === 'parameter' || tokens[prefixStart].text === 'localparam')) {
+              inheritedKind = tokens[prefixStart].text === 'localparam' ? 'localparam' : 'parameter';
+              prefixStart += 1;
+            }
+            const prefix = parsePrefix(tokens, prefixStart, pe);
+            const eq = findTopLevel(tokens, prefix.next, pe, '=');
+            const nameTokIn = firstDeclaredIdent(tokens, prefix.next, eq >= 0 ? eq : pe);
+            if (nameTokIn) {
+              defineSymbol(nameTokIn, inheritedKind, { rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数' });
+            }
+          }
+          h = close + 1;
+        }
+      }
+      // Optional port list: ( ... )
+      if (tokens[h]?.text === '(') {
+        const close = findMatching(tokens, h, headerSemi, '(', ')');
+        if (close > 0) {
+          const parts = splitTopLevel(tokens, h + 1, close);
+          // Detect ANSI port list: any item contains direction/type keywords before first ident.
+          let ansi = false;
+          for (const [ps, pe] of parts) {
+            for (let i = ps; i < pe; i += 1) {
+              if (tokens[i].kind === 'keyword' && (DIRECTION.has(tokens[i].text) || NET_TYPES.has(tokens[i].text) || tokens[i].text === 'signed')) { ansi = true; break; }
+              if (tokens[i].kind === 'ident') break;
+            }
+            if (ansi) break;
+          }
+          let ctx: PrefixInfo = { next: 0 };
+          for (const [ps, pe] of parts) {
+            if (ps >= pe) continue;
+            const first = tokens[ps];
+            if (first.text === '.') {
+              // Explicit port expression (SystemVerilog style): skip.
+              continue;
+            }
+            if (ansi) {
+              const itemHasDirection = (() => {
+                for (let i = ps; i < pe; i += 1) {
+                  if (tokens[i].text === '.') return false;
+                  if (tokens[i].kind === 'keyword' && (DIRECTION.has(tokens[i].text) || NET_TYPES.has(tokens[i].text))) return true;
+                  if (tokens[i].kind === 'ident') break;
+                }
+                return false;
+              })();
+              if (itemHasDirection) {
+                const prefix = parsePrefix(tokens, ps, pe);
+                ctx = prefix;
+                const eq = findTopLevel(tokens, prefix.next, pe, '=');
+                const nt = firstDeclaredIdent(tokens, prefix.next, eq >= 0 ? eq : pe);
+                if (nt) {
+                  defineSymbol(nt, 'port', {
+                    direction: prefix.direction ?? ctx.direction ?? 'input',
+                    rangeText: prefix.rangeText, signed: prefix.signed,
+                    detail: prefix.typeText ?? (prefix.direction === 'output' ? '' : 'wire'),
+                  });
+                  addPortName(nt.text);
+                }
+              } else {
+                // Continuation of previous ANSI declaration (possibly with its own range).
+                const localPrefix = parsePrefix(tokens, ps, pe);
+                const eq = findTopLevel(tokens, localPrefix.next, pe, '=');
+                const nt = firstDeclaredIdent(tokens, localPrefix.next, eq >= 0 ? eq : pe);
+                if (nt) {
+                  defineSymbol(nt, 'port', {
+                    direction: localPrefix.direction ?? ctx.direction ?? 'input',
+                    rangeText: localPrefix.rangeText ?? ctx.rangeText, signed: localPrefix.signed ?? ctx.signed,
+                    detail: localPrefix.typeText ?? ctx.typeText ?? '',
+                  });
+                  addPortName(nt.text);
+                }
+              }
+            } else {
+              // Non-ANSI port list: identifiers (possibly separated by commas; splitTopLevel did that).
+              const nt = firstDeclaredIdent(tokens, ps, pe);
+              if (nt) {
+                defineSymbol(nt, 'other', { detail: '端口（方向待声明）', placeholder: true }, 'ref');
+                addPortName(nt.text);
+              }
+            }
+          }
+          h = close + 1;
+        }
+      }
+
+      // Body parsing.
+      let k = headerSemi + 1;
+      while (k < modEnd) {
+        const tok = tokens[k];
+        if (tok.kind === 'keyword' && DIRECTION.has(tok.text)) {
+          const semi = findSemicolon(tokens, k, modEnd);
+          const stmtEnd = semi >= 0 ? semi : modEnd;
+          const prefix = parsePrefix(tokens, k, stmtEnd);
+          const direction = prefix.direction ?? (tok.text as 'input' | 'output' | 'inout');
+          const declarators = splitTopLevel(tokens, prefix.next, stmtEnd);
+          for (const [ds, de] of declarators) {
+            const eq = findTopLevel(tokens, ds, de, '=');
+            const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+            if (nt) {
+              defineSymbol(nt, 'port', {
+                direction, rangeText: prefix.rangeText, signed: prefix.signed,
+                detail: prefix.typeText ?? (direction === 'output' ? '' : 'wire'),
+              });
+              addPortName(nt.text);
+            }
+          }
+          k = stmtEnd + 1;
+          continue;
+        }
+        if (tok.kind === 'keyword' && NET_TYPES.has(tok.text)) {
+          const semi = findSemicolon(tokens, k, modEnd);
+          const stmtEnd = semi >= 0 ? semi : modEnd;
+          const prefix = parsePrefix(tokens, k, stmtEnd);
+          const kind = varKind(prefix.typeText ?? tok.text);
+          const declarators = splitTopLevel(tokens, prefix.next, stmtEnd);
+          for (const [ds, de] of declarators) {
+            const eq = findTopLevel(tokens, ds, de, '=');
+            const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+            if (nt) {
+              defineSymbol(nt, kind, { rangeText: prefix.rangeText, signed: prefix.signed, detail: prefix.typeText ?? tok.text });
+            }
+          }
+          k = stmtEnd + 1;
+          continue;
+        }
+        if (tok.kind === 'keyword' && (tok.text === 'parameter' || tok.text === 'localparam')) {
+          const semi = findSemicolon(tokens, k, modEnd);
+          const stmtEnd = semi >= 0 ? semi : modEnd;
+          const kind: SymbolKind = tok.text === 'localparam' ? 'localparam' : 'parameter';
+          const prefix = parsePrefix(tokens, k + 1, stmtEnd);
+          const declarators = splitTopLevel(tokens, prefix.next, stmtEnd);
+          for (const [ds, de] of declarators) {
+            const eq = findTopLevel(tokens, ds, de, '=');
+            const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+            if (nt) defineSymbol(nt, kind, { rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数' });
+          }
+          k = stmtEnd + 1;
+          continue;
+        }
+        if (tok.kind === 'keyword' && (tok.text === 'function' || tok.text === 'task')) {
+          const endKeyword = tok.text === 'function' ? 'endfunction' : 'endtask';
+          let j = k + 1;
+          // Skip function type/range before the name; name is first identifier after prefix/ranges.
+          const semiOrParen = (() => {
+            let depth = 0;
+            for (let i = j; i < modEnd; i += 1) {
+              const t = tokens[i].text;
+              if (depth === 0 && (t === '(' || t === ';')) return i;
+              if (t === '(' || t === '[') depth += 1;
+              else if (t === ')' || t === ']') depth = Math.max(0, depth - 1);
+            }
+            return modEnd;
+          })();
+          // Name is the last identifier before '(' or ';' (skipping range brackets and keywords).
+          let nameTokFn: Token | undefined;
+          {
+            let depth = 0;
+            for (let i = j; i < semiOrParen; i += 1) {
+              const t = tokens[i];
+              if (t.text === '[') { depth += 1; continue; }
+              if (t.text === ']') { depth = Math.max(0, depth - 1); continue; }
+              if (depth === 0 && t.kind === 'ident') nameTokFn = t;
+            }
+          }
+          if (nameTokFn) defineSymbol(nameTokFn, tok.text === 'function' ? 'function' : 'task', { detail: tok.text }, 'decl');
+          // Jump to matching endfunction/endtask.
+          let e = k + 1;
+          for (; e < modEnd; e += 1) {
+            if (tokens[e].kind === 'keyword' && tokens[e].text === endKeyword) break;
+          }
+          k = e + 1;
+          continue;
+        }
+        if (tok.text === 'primitive' || tok.kind === 'keyword' && tok.text === 'specify') {
+          // Skip primitive/specify blocks conservatively.
+          const endToken = tok.text === 'primitive' ? 'endprimitive' : 'endspecify';
+          let e = k + 1;
+          for (; e < modEnd; e += 1) {
+            if (tokens[e].kind === 'keyword' && tokens[e].text === endToken) break;
+          }
+          k = e + 1;
+          continue;
+        }
+        // Instance declaration: <moduleType> [#(...)] <instName> [range] ( ... ) ;
+        if (tok.kind === 'ident' && !excluded.has(tok.index)) {
+          const parsed = tryParseInstance(tokens, k, modEnd, excluded);
+          if (parsed) {
+            const { typeTok, instTok, portLabels, next } = parsed;
+            excluded.add(typeTok.index);
+            excluded.add(instTok.index);
+            index.symbols.set(symbolKey(moduleName, instTok.text), {
+              key: symbolKey(moduleName, instTok.text), kind: 'instance', name: instTok.text, moduleName, file,
+              line: instTok.line, column: instTok.column, endColumn: instTok.column + instTok.text.length, detail: typeTok.text,
+            });
+            if (canDefine) {
+              // Record type and instance name occurrences after symbols map is available.
+              addOccurrence(tokenOccurrence(typeTok, file, moduleName, 'moduleRef', { moduleType: typeTok.text }));
+              addOccurrence(tokenOccurrence(instTok, file, moduleName, 'decl', { targetKey: symbolKey(moduleName, instTok.text) }));
+              symbols.set(symbolKey(moduleName, instTok.text), index.symbols.get(symbolKey(moduleName, instTok.text))!);
+              for (const label of portLabels) {
+                addOccurrence(tokenOccurrence(label, file, moduleName, 'portLabel', { moduleType: typeTok.text }));
+              }
+            }
+            k = next;
+            continue;
+          }
+        }
+        k += 1;
+      }
+
+      // Generic identifier references in the module body/header.
+      if (canDefine) {
+        for (let i = modStart + 2; i < modEnd; i += 1) {
+          const t = tokens[i];
+          if (t.kind !== 'ident' || excluded.has(t.index)) continue;
+          if (i > 0 && tokens[i - 1].text === '.') continue;
+          const key = symbolKey(moduleName, t.text);
+          const targetKey = symbols.has(key) ? key : undefined;
+          addOccurrence(tokenOccurrence(t, file, moduleName, 'ref', { targetKey }));
+        }
+      }
+      cursor = modEnd + 1;
+    }
+  }
+
+  // Resolve module type and named port label occurrences after all modules are known.
+  for (const occ of index.occurrences) {
+    if (occ.role === 'moduleRef' && occ.moduleType) {
+      occ.targetKey = index.modules.has(occ.moduleType) ? `mod:${occ.moduleType}` : undefined;
+    } else if (occ.role === 'portLabel' && occ.moduleType) {
+      const targetModule = index.modules.get(occ.moduleType);
+      const key = targetModule ? symbolKey(occ.moduleType, occ.name) : undefined;
+      occ.targetKey = key && targetModule!.symbols.has(key) ? key : undefined;
+    }
+  }
+  return index;
+}
+
+interface ParsedInstance {
+  typeTok: Token;
+  instTok: Token;
+  portLabels: Token[];
+  next: number;
+}
+
+function tryParseInstance(tokens: Token[], start: number, end: number, excluded: Set<number>): ParsedInstance | undefined {
+  const typeTok = tokens[start];
+  if (typeTok.kind !== 'ident' || excluded.has(typeTok.index)) return undefined;
+  let j = start + 1;
+  // Optional parameter override: #( ... )
+  if (tokens[j]?.text === '#') {
+    if (tokens[j + 1]?.text !== '(') return undefined;
+    const close = findMatching(tokens, j + 1, end, '(', ')');
+    if (close < 0) return undefined;
+    j = close + 1;
+  }
+  const instTok = tokens[j];
+  if (!instTok || instTok.kind !== 'ident' || excluded.has(instTok.index)) return undefined;
+  j += 1;
+  // Optional instance array range: [ msb : lsb ]
+  if (tokens[j]?.text === '[') {
+    const close = findMatching(tokens, j, end, '[', ']');
+    if (close < 0) return undefined;
+    j = close + 1;
+  }
+  // Must be followed by '(' eventually (allowing multiple instances "u1(...), u2(...);" only parse first? handle one).
+  if (tokens[j]?.text !== '(') return undefined;
+  const closeParen = findMatching(tokens, j, end, '(', ')');
+  if (closeParen < 0) return undefined;
+  // Sanity: after ')' expect ';' or ',' (multiple instances) to avoid matching function calls in weird contexts.
+  const after = tokens[closeParen + 1]?.text;
+  if (after !== ';' && after !== ',') return undefined;
+  const portLabels: Token[] = [];
+  let depth = 0;
+  for (let i = j + 1; i < closeParen; i += 1) {
+    const t = tokens[i];
+    if (t.text === '(') depth += 1;
+    else if (t.text === ')') depth = Math.max(0, depth - 1);
+    // Named connection at any depth inside the port list: .name(
+    if (t.text === '.' && depth === 0 && tokens[i + 1]?.kind === 'ident') {
+      portLabels.push(tokens[i + 1]);
+      i += 1;
+    }
+  }
+  // Find the terminating ';' after ')' (support multiple instances by scanning to semicolon).
+  let semi = closeParen + 1;
+  while (semi < end && tokens[semi].text !== ';') semi += 1;
+  return { typeTok, instTok, portLabels, next: semi + 1 };
+}
+
+export function findOccurrenceAt(index: ProjectIndex, file: string, line: number, column: number): IndexedOccurrence | undefined {
+  const list = index.byFile.get(file);
+  if (!list) return undefined;
+  let best: IndexedOccurrence | undefined;
+  for (const occ of list) {
+    if (occ.line !== line) continue;
+    if (column >= occ.column && column <= occ.endColumn) {
+      if (!best || (occ.endColumn - occ.column) < (best.endColumn - best.column)) best = occ;
+    }
+  }
+  return best;
+}
+
+export function occurrencesForTarget(index: ProjectIndex, targetKey: string): IndexedOccurrence[] {
+  return index.occurrences.filter(occ => occ.targetKey === targetKey);
+}
+
+export function definitionForTarget(index: ProjectIndex, targetKey: string): SymbolInfo | undefined {
+  return index.symbols.get(targetKey);
+}
+
+export function modulePortsInOrder(index: ProjectIndex, moduleName: string): SymbolInfo[] {
+  const mod = index.modules.get(moduleName);
+  if (!mod) return [];
+  const ports: SymbolInfo[] = [];
+  for (const name of mod.portNames) {
+    const symbol = mod.symbols.get(symbolKey(moduleName, name));
+    if (symbol) ports.push(symbol);
+  }
+  return ports;
+}
+
+export function isValidIdentifier(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_$]*$/.test(name) && !KEYWORDS.has(name);
+}
+
+export function isKeywordWord(name: string): boolean {
+  return KEYWORDS.has(name);
+}

@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Icarus Studio</title>
+  <link rel="stylesheet" href="./renderer.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand" title="Icarus Studio">
+      <span class="brand-mark">IV</span>
+      <span class="brand-name">Icarus Studio</span>
+    </div>
+    <div class="project-name" id="project-name">未打开项目</div>
+    <div class="toolbar-group">
+      <button id="btn-open" class="btn" title="打开项目目录">打开项目</button>
+      <button id="btn-settings" class="btn" title="项目设置" disabled>项目设置</button>
+      <button id="btn-save" class="btn" title="保存当前文件 (Ctrl+S)" disabled>保存</button>
+      <button id="btn-check" class="btn" title="使用 Icarus Verilog 编译检查" disabled>编译检查</button>
+    </div>
+    <div class="toolbar-sep"></div>
+    <div class="toolbar-group">
+      <button id="btn-synth" class="btn accent" title="使用 Yosys 综合并生成网表原理图" disabled>综合</button>
+      <button id="btn-synth-settings" class="icon-btn" title="综合设置" disabled>⚙</button>
+    </div>
+    <div class="toolbar-sep"></div>
+    <div class="toolbar-group">
+      <label class="top-select-label" for="top-select">顶层</label>
+      <select id="top-select" class="select top-select" title="仿真顶层模块" disabled></select>
+    </div>
+    <div class="toolbar-sep"></div>
+    <div class="toolbar-group">
+      <button id="btn-run" class="btn primary" title="编译并运行仿真 (F5)" disabled>▶ 运行</button>
+      <button id="btn-pause" class="btn" title="暂停仿真 (F6)" disabled>暂停</button>
+      <button id="btn-continue" class="btn" title="继续仿真 (F6)" disabled>继续</button>
+      <button id="btn-step" class="btn" title="单步到下一个语句 (F10)" disabled>单步</button>
+      <button id="btn-stop" class="btn danger" title="停止仿真 (Shift+F5)" disabled>停止</button>
+    </div>
+    <div class="toolbar-sep"></div>
+    <div class="segmented" title="切换工作视图">
+      <button id="btn-view-code" class="seg-btn active">代码</button>
+      <button id="btn-view-netlist" class="seg-btn" disabled>网表</button>
+    </div>
+  </header>
+
+  <div class="main-grid">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <span class="panel-title">项目文件</span>
+        <div class="sidebar-actions">
+          <button id="btn-new-file" class="icon-btn" title="新建 Verilog 文件" disabled>＋</button>
+          <button id="btn-refresh" class="icon-btn" title="刷新文件树" disabled>⟳</button>
+        </div>
+      </div>
+      <div id="project-root-label" class="project-root" title="项目根目录"></div>
+      <div id="file-tree" class="file-tree">
+        <div class="panel-hint">尚未打开项目。点击「打开项目」选择一个目录。</div>
+      </div>
+    </aside>
+    <div class="resizer v" data-resize="sidebar" title="拖动调整宽度"></div>
+
+    <main class="center">
+      <div id="code-view" class="code-view">
+      <div class="editor-wrap" id="editor-wrap">
+        <div id="tabs" class="tabs" role="tablist"></div>
+        <div id="editor" class="editor"></div>
+        <div id="welcome" class="welcome">
+          <div class="welcome-card">
+            <div class="welcome-mark">IV</div>
+            <h1>Icarus Studio</h1>
+            <p class="welcome-sub">离线 Verilog-2001/2005 仿真与网表分析 IDE</p>
+            <div class="welcome-actions">
+              <button id="welcome-open" class="btn primary large">打开项目目录</button>
+            </div>
+            <ul class="welcome-hints">
+              <li>项目配置保存在目录下的 <code>ivstudio.json</code></li>
+              <li>使用随附的补丁版 Icarus Verilog 编译、仿真与调试</li>
+              <li>所有功能完全离线运行</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      </div>
+
+      <div id="netlist-view" class="netlist-view" hidden>
+        <div class="netlist-toolbar">
+          <div id="netlist-breadcrumb" class="netlist-breadcrumb"></div>
+          <span class="spacer"></span>
+          <span id="netlist-status" class="netlist-status">尚未综合</span>
+          <label for="netlist-time">时间</label>
+          <input id="netlist-time" type="range" min="0" max="2000" step="1" value="0" disabled>
+          <span id="netlist-time-label" class="netlist-time-label">0 ns</span>
+          <button id="netlist-play" class="btn small" title="按每秒 10 ns 自动推进时间" disabled>播放</button>
+          <button id="netlist-critical" class="btn small netlist-toggle" aria-pressed="false" title="高亮最长组合路径" disabled>关键路径</button>
+          <span id="netlist-critical-label" class="netlist-status"></span>
+          <button id="netlist-fit" class="btn small" title="适应视图" disabled>适应</button>
+          <button id="netlist-zoom-in" class="btn small" title="放大" disabled>＋</button>
+          <button id="netlist-zoom-out" class="btn small" title="缩小" disabled>－</button>
+        </div>
+        <div class="netlist-body">
+          <div class="netlist-canvas-wrap">
+            <div id="schematic" aria-label="网表原理图"></div>
+          </div>
+          <aside class="netlist-side">
+            <div class="netlist-side-tabs">
+              <button class="netlist-side-tab active" data-net-side="stats">资源统计</button>
+              <button class="netlist-side-tab" data-net-side="signal">选中项</button>
+            </div>
+            <div id="netlist-side-stats" class="netlist-side-body"></div>
+            <div id="netlist-side-signal" class="netlist-side-body" hidden></div>
+          </aside>
+        </div>
+      </div>
+
+      <div class="resizer h" data-resize="bottom" title="拖动调整高度"></div>
+
+      <section id="bottom" class="bottom-panel">
+        <div class="panel-tabs" role="tablist">
+          <button class="panel-tab active" data-panel="wave" title="仿真波形">波形</button>
+          <button class="panel-tab" data-panel="stimulus" title="无 testbench 模块激励与导出 TB">激励</button>
+          <button class="panel-tab" data-panel="console" title="编译与仿真输出">控制台</button>
+          <button class="panel-tab" data-panel="problems" title="编译诊断">问题 <span id="problem-count" class="badge">0</span></button>
+          <span class="spacer"></span>
+        </div>
+        <div id="panel-wave" class="panel-body panel-wave">
+          <div id="wave-view" class="wave-view"></div>
+        </div>
+        <div id="panel-stimulus" class="panel-body panel-stimulus" hidden>
+          <div class="stim-toolbar">
+            <label for="stim-top">顶层模块</label>
+            <select id="stim-top" class="select stim-top-select" title="要测试的模块（不是 testbench）"></select>
+            <button id="stim-refresh" class="btn small" title="重新读取所选模块的端口">读取端口</button>
+            <button id="stim-auto" class="btn small" title="按端口名重新生成时钟、复位和默认输入">默认激励</button>
+            <span class="stim-sep"></span>
+            <label for="stim-stop">结束时间</label>
+            <input id="stim-stop" class="text-input stim-num" type="number" min="0.001" step="1" value="100">
+            <span class="stim-unit">ns</span>
+            <span class="stim-spacer"></span>
+            <span id="stim-status" class="stim-status"></span>
+            <button id="stim-preview" class="btn small" title="预览将要生成的 Verilog testbench">预览 TB</button>
+            <button id="stim-export" class="btn small" title="把生成的 testbench 导出到项目">导出 TB…</button>
+            <button id="stim-run" class="btn small primary" title="生成临时 testbench 并用 Icarus 运行到结束时间">生成并运行</button>
+          </div>
+          <div class="stim-body">
+            <div id="stim-signals" class="stim-signals">
+              <div class="panel-hint">选择顶层模块并读取端口后，可在此为无 testbench 的模块配置时钟、复位与输入激励。</div>
+            </div>
+            <div id="stim-editor" class="stim-editor">
+              <div class="panel-hint">选择左侧输入端口编辑激励；输出端口仅观测，双向端口暂不支持自动激励。</div>
+            </div>
+          </div>
+        </div>
+        <div id="panel-console" class="panel-body panel-console" hidden>
+          <button id="btn-console-clear" class="panel-action" title="清空控制台">清空</button>
+          <div id="console" class="console"></div>
+          <div class="console-input-row">
+            <span class="console-prompt">›</span>
+            <input id="console-input" class="console-input" placeholder="输入发送到仿真标准输入（回车）" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+        <div id="panel-problems" class="panel-body panel-problems" hidden>
+          <div id="problem-list" class="problem-list"></div>
+        </div>
+      </section>
+    </main>
+    <div class="resizer v" data-resize="right" title="拖动调整宽度"></div>
+
+    <aside id="rightbar" class="rightbar">
+      <div class="right-header">
+        <span class="panel-title">调试与信号</span>
+        <span id="sim-status" class="sim-status idle">未运行</span>
+      </div>
+      <div class="right-subheader">
+        <span id="sim-time" class="sim-time">仿真时间：—</span>
+      </div>
+      <div class="watch-section" id="watch-section" hidden></div>
+      <div class="signals-toolbar">
+        <input id="signal-filter" class="text-input" placeholder="筛选信号名…" spellcheck="false" autocomplete="off" disabled>
+        <button id="btn-signal-refresh" class="icon-btn" title="刷新信号值" disabled>⟳</button>
+      </div>
+      <div id="signal-tree" class="signal-tree">
+        <div class="panel-hint">运行仿真后可在此查看层次信号、读取/强制/写入信号值。</div>
+      </div>
+      <div class="signal-detail" id="signal-detail">
+        <div id="signal-detail-empty" class="panel-hint">选择一个信号查看详情、修改值或添加到波形。</div>
+        <div id="signal-detail-body" hidden>
+          <div class="detail-name" id="detail-name"></div>
+          <div class="detail-meta" id="detail-meta"></div>
+          <div class="detail-row">当前值：<code id="detail-current">—</code></div>
+          <label class="field-label" for="detail-input">写入值（二进制，可含 x/z）</label>
+          <input id="detail-input" class="text-input mono" spellcheck="false" autocomplete="off">
+          <div class="detail-buttons">
+            <button id="btn-deposit" class="btn small">写入</button>
+            <button id="btn-force" class="btn small">强制</button>
+            <button id="btn-release" class="btn small">释放</button>
+            <button id="btn-watch" class="btn small ghost">观察</button>
+            <button id="btn-wave" class="btn small ghost">添加到波形</button>
+          </div>
+          <div id="detail-error" class="detail-error"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="statusbar">
+    <span id="status-toolchain" class="status-item">工具链：检测中…</span>
+    <span id="status-project" class="status-item grow" title="项目根目录"></span>
+    <span id="status-sim" class="status-item">就绪</span>
+    <span id="status-cursor" class="status-item">行 1，列 1</span>
+  </footer>
+
+  <dialog id="settings-dialog" class="dialog">
+    <form id="settings-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>项目设置</h2>
+        <button type="button" class="icon-btn" id="settings-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">项目名称</span>
+            <input id="set-name" class="text-input" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">Verilog 标准</span>
+            <select id="set-standard" class="select">
+              <option value="2005">Verilog-2005（-g2005）</option>
+              <option value="2001">Verilog-2001（-g2001）</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">顶层模块（仿真顶层，通常是 testbench 模块名）</span>
+          <input id="set-top" class="text-input mono" list="module-list" autocomplete="off" spellcheck="false" placeholder="例如 tb_counter">
+          <datalist id="module-list"></datalist>
+        </label>
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">包含目录（每行一个，相对项目根目录）</span>
+            <textarea id="set-includes" class="text-input mono" rows="3" spellcheck="false" placeholder="rtl/include"></textarea>
+          </label>
+          <label class="field">
+            <span class="field-label">宏定义（每行一个，如 SIM=1）</span>
+            <textarea id="set-defines" class="text-input mono" rows="3" spellcheck="false" placeholder="SIM=1"></textarea>
+          </label>
+        </div>
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">编译文件顺序（每行一个相对路径；留空则自动使用全部 .v 文件）</span>
+            <textarea id="set-files" class="text-input mono" rows="3" spellcheck="false" placeholder="rtl/top.v&#10;tb/tb_top.v"></textarea>
+          </label>
+          <label class="field">
+            <span class="field-label">仿真附加参数（每行一个，传给 vvp，如 +HEX=1）</span>
+            <textarea id="set-plusargs" class="text-input mono" rows="3" spellcheck="false" placeholder="+HEX=1"></textarea>
+          </label>
+        </div>
+        <div class="field-row two">
+          <label class="field checkbox-field">
+            <input type="checkbox" id="set-autovcd">
+            <span>自动生成波形（无需在 testbench 中手写 $dumpvars）</span>
+          </label>
+          <label class="field">
+            <span class="field-label">波形转储层级（0 = 整个层次）</span>
+            <input id="set-vcddepth" class="text-input" type="number" min="0" max="32" step="1">
+          </label>
+        </div>
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">slang 实时检查模式</span>
+            <select id="set-lint-mode" class="select">
+              <option value="full">完整层次展开（默认）</option>
+              <option value="quick">快速检查（--lint-only）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">slang 检查严格程度</span>
+            <select id="set-lint-preset" class="select">
+              <option value="strict">严格（推荐）</option>
+              <option value="default">默认</option>
+              <option value="all">全部警告</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">额外 slang 参数（空格分隔，例如 --ignore-unknown-modules -Wno-unused-port）</span>
+          <input id="set-lint-extra" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="--ignore-unknown-modules">
+        </label>
+        <div class="dialog-note">配置会保存在项目根目录的 <code>ivstudio.json</code> 中。</div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="settings-cancel">取消</button>
+        <button type="submit" class="btn primary" id="settings-save">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="newfile-dialog" class="dialog small-dialog">
+    <form id="newfile-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>新建 Verilog 文件</h2>
+        <button type="button" class="icon-btn" id="newfile-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field">
+          <span class="field-label">文件路径（相对项目根目录，以 .v 或 .vh 结尾）</span>
+          <input id="newfile-path" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="rtl/alu.v">
+        </label>
+        <div class="dialog-error" id="newfile-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="newfile-cancel">取消</button>
+        <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="synth-dialog" class="dialog">
+    <form id="synth-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>综合设置（Yosys）</h2>
+        <button type="button" class="icon-btn" id="synth-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">综合模板</span>
+            <select id="synth-template" class="select"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">综合顶层模块（留空自动选择非 testbench 模块）</span>
+            <input id="synth-top" class="text-input mono" list="module-list" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div id="synth-hint" class="dialog-note"></div>
+        <label class="field">
+          <span class="field-label">Yosys 脚本（可编辑；必须包含 write_json design.json）</span>
+          <textarea id="synth-script" class="text-input mono" rows="15" spellcheck="false"></textarea>
+        </label>
+        <div class="dialog-note">脚本在项目临时快照目录中运行；包含目录与宏定义来自项目设置。修改模板或顶层后可点「按模板重新生成」。</div>
+        <div class="dialog-error" id="synth-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="synth-restore">按模板重新生成</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="synth-cancel">取消</button>
+        <button type="submit" class="btn" id="synth-save">保存</button>
+        <button type="button" class="btn primary" id="synth-save-run">保存并综合</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="tb-preview-dialog" class="dialog">
+    <form method="dialog" class="dialog-form">
+      <div class="dialog-header">
+        <h2>生成的 testbench 预览</h2>
+        <button type="button" class="icon-btn" id="tb-preview-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="tb-preview-info" class="dialog-note"></div>
+        <textarea id="tb-preview-text" class="text-input mono tb-preview-text" rows="20" readonly spellcheck="false"></textarea>
+      </div>
+      <div class="dialog-footer">
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="tb-preview-copy">复制到剪贴板</button>
+        <button type="button" class="btn primary" id="tb-preview-close2">关闭</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="export-tb-dialog" class="dialog small-dialog">
+    <form id="export-tb-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>导出 testbench</h2>
+        <button type="button" class="icon-btn" id="export-tb-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field">
+          <span class="field-label">保存路径（相对项目根目录，.v 文件）</span>
+          <input id="export-tb-path" class="text-input mono" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="dialog-note" id="export-tb-note"></div>
+        <div class="dialog-error" id="export-tb-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="export-tb-cancel">取消</button>
+        <button type="submit" class="btn primary">导出</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="wave-add-dialog" class="dialog">
+    <form method="dialog" class="dialog-form">
+      <div class="dialog-header">
+        <h2>添加波形信号</h2>
+        <button type="button" class="icon-btn" id="wave-add-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <input id="wave-add-search" class="text-input" placeholder="搜索信号名…" autocomplete="off" spellcheck="false">
+        <div id="wave-add-list" class="wave-add-list"></div>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</div>
+<script type="module" src="./renderer.js"></script>
+</body>
+</html>

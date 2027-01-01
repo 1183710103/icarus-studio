@@ -1,0 +1,130 @@
+# 架构与设计决策
+
+> 状态：2027-01-01，M4 语言服务、slang 检查、离线打包与旧文件清理完成后更新。项目名 `Icarus Studio` 为占位名。
+
+## 1. 产品定位与固定约束
+
+| 项目 | 结论 |
+| --- | --- |
+| 形态 | 独立 Electron 桌面应用，TypeScript 全栈；沿用参考项目技术栈（Monaco、esbuild、elkjs、无前端框架） |
+| 平台 | Windows + Linux（macOS 暂不承诺；M0 仅验证了 Linux x86_64） |
+| 语言/方言 | Verilog-2001 / Verilog-2005（`-g2001` / `-g2005`），不支持 SystemVerilog |
+| 界面语言 | 简体中文单语，不做语言切换 |
+| 网络 | 完全离线；不请求网络、不做遥测/自动更新；最终发行包随附全部工具链 |
+| 范围 | 仿真 IDE：项目管理、编辑与语言服务、TB 仿真调试、无 TB 快速激励、Yosys 网表/原理图/资源统计。不做 FPGA 实现/下载、不含 AI |
+| 开源许可 | GPL-3.0-or-later；参考项目（MIT）代码保留声明；Icarus 补丁按 GPL-2.0-or-later 发布 |
+
+## 2. 技术决策
+
+1. **核心在主进程**：Electron 主进程承担项目、工具调用、调试会话（Node）；渲染进程与 Web Worker
+   负责 UI、布局布线、网表仿真、波形解析等重计算。不另起独立 daemon。
+2. **两套仿真引擎，职责分离**：
+   - **Icarus Verilog**：RTL/TB 仿真的权威引擎；负责 TB 仿真、无 TB 时自动生成壳 TB 的运行、
+     源码调试、波形。
+   - **QIS（参考项目的 TS 四态网表仿真器）**：作用于 Yosys `write_json` 网表，用于原理图的
+     实时值着色、点击翻转输入、波形里编辑输入、关键路径、存储器编辑、小中规模网表快速验证。
+   - 两者不混用结果；同一份 `Stimulus` 模型可作为两边的输入。
+3. **Icarus 补丁**：维护一个尽量小的补丁，内置 `vvp` 调试服务器（见 `vendor/iverilog/README.md`）。
+   没有单独的外部 VPI 插件进程；信号读写通过 `vvp` 内部 VPI 接口完成，避免跨平台加载与符号导出问题。
+   调试服务器在暂停前刷新 MCD 输出与 VCD 转储，保证暂停时波形已落盘。
+   后续继续尝试把行级调试钩子整理成可上游的形式。
+4. **无 TB 激励**（M3）：统一 `Stimulus` 模型（时钟/复位/输入时间线/序列/随机/等待/检查），
+   Icarus 后端生成标准 Verilog-2005 壳 TB 运行并作为权威流程；QIS 后端复用同一模型做即时交互；
+   支持一键导出普通 TB（不依赖 IDE 运行时）。MVP 允许“改激励→重新编译运行”（小模块编译很快），
+   暂停时通过 `ivdbg` force/deposit 作为增强并记回激励。
+5. **语言服务**：自研轻量 TypeScript 语言服务，tree-sitter-verilog 做结构/符号索引；
+   slang 仅做 lint（`--std 1364-2005`），复用参考项目的规则配置与中文诊断；
+   Icarus 编译诊断作为最终依据。不引入外部 LSP 二进制。
+6. **波形查看器**：新写（参考项目 `wave.ts` 不直接复用），VCD 流式解析 + 实时追加；
+   Icarus 与 QIS 数据源统一成同一波形模型。
+7. **网表/原理图**：直接改造复用参考项目的 `design/cells/simulation/native-memory/schematic/symbols/
+   routing/optimize-layout/critical-path/memory*/palette-editor` 等模块，补充：
+   分层懒加载与 20 万 LUT 规模的降级渲染、资源统计、交叉探测、中文单语、Verilog-2005 约束。
+8. **界面汉化与离线**：M1 清理参考项目的双语切换与 SystemVerilog 入口；打包时内置补丁版
+   Icarus、Yosys、slang 及数据文件，禁用 Electron 远程内容。
+
+## 3. 进程与数据流
+
+```
+Electron 渲染进程（TS + Monaco + 各面板）
+   │  类型化 IPC / Web Worker postMessage
+Electron 主进程（Node）
+   ├─ 项目文件、运行配置、未保存文件覆盖目录
+   ├─ 工具调用：iverilog、vvp（带 -d port）、yosys、slang
+   ├─ 调试会话：IvdbgConnection（src/ivdbg-client.ts）↔ 127.0.0.1 调试端口
+   └─ 波形/VCD 数据分发
+Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
+```
+
+### 调试会话（M0 已实现）
+
+1. 主进程 `iverilog -g2005 -pfileline=1 ... -o sim.vvp` 编译。
+2. 选择空闲端口，启动 `vvp -d <port> sim.vvp`；补丁版 `vvp` 在 127.0.0.1 监听。
+3. 客户端连接后收到 `READY`，可先 `FILES`/`TREE`/`BP`；发送 `GO` 或 `STEP` 开始仿真。
+4. 命中语句标记时，补丁 `vvp` 的 `%file_line` 钩子检查断点/单步/暂停请求，发送
+   `STOP\t<reason>\t<file>\t<line>\t<time>` 并进入命令循环。
+5. 暂停期间客户端可 `GET`/`SET`/`RELEASE`/`TIME`；`CONT`/`STEP` 恢复运行。
+6. 正常结束发送 `EXIT\t<time>`。
+
+协议细节、限制与构建方式见 `vendor/iverilog/README.md`。
+
+## 4. 参考项目复用清单
+
+| 参考项目模块 | 处理 |
+| --- | --- |
+| `design.ts`, `protocol.ts`, `cells.ts`, `simulation.ts`, `sim-worker.ts`, `native-memory.ts` | 已原样移植，M2 改造（Verilog-2005、资源统计、Stimulus 接入） |
+| `schematic.ts`, `symbols.ts`, `routing.ts`, `schematic-nets.ts`, `optimize-layout.ts`, `layout-worker.ts`, `critical-path.ts`, `memory*.ts`, `palette-editor.ts` | 已原样移植，M2 增强（层次导航、搜索、导出、LOD、交叉探测） |
+| `lint-rules.ts`, `diagnostic-zh.ts`, `lint-config.ts` | 已移植，M4 接入自研语言服务 |
+| `backend.ts`, `main.ts`, `preload.ts`, `workspace.ts`, `i18n.ts`, `style.css`, `index.html`, `tabs.ts`, `source-editor.ts` | 作为骨架参考，M1 重写为中文单语项目制工作台 |
+| `wave.ts` | 已被 `src/app/vcd.ts` + `src/app/waveform.ts` 新波形引擎取代（旧文件仅保留不参与构建） |
+| 旧界面文件（`main.ts`/`renderer.ts`/`workspace.ts`/`index.html`/`style.css` 等） | 已被 `src/app/` 新工作台取代，不参与当前构建；M2 清理 |
+| `test/suite.ts` | 已移植并通过（网表/QIS/布线/存储器回归） |
+| `synthesis-script.ts`, `synthesis-settings.ts` | 已移植，M2 按 Verilog-2005 / `read_verilog` 改造 |
+
+## 5. 里程碑
+
+- **M0 技术验证（已完成）**：补丁版 `vvp` + 调试服务器 + TS 客户端 + 端到端测试；仓库骨架与参考项目模块移植；`npm test`、`npm run typecheck`、`npm run build` 通过。
+- **M1 编辑器 + TB 仿真（核心已交付，见 `docs/m1-report.md`）**：
+  - 中文单语离线工作台骨架（项目树、标签页、面板布局、CSP、无远程资源）——已完成；
+  - 项目文件与运行配置、`iverilog` 编译诊断、`vvp` 运行、控制台（含标准输入行，非完整 PTY）——已完成；
+  - 新波形引擎（VCD 流式读取、暂停/结束时刷新追加、光标/Shift 区间测量、进制、添加/拖拽信号、缩放平移）——已完成；
+  - 调试面板接入 `IvdbgConnection`：断点、继续/暂停/单步/停止、信号树与值、force/deposit/release、观察列表、执行行高亮；自动 VCD 探针（无 `$dumpvars` 时生成探针顶层，已有 `$dumpfile` 时复用）——已完成；
+  - 未包含/后续：条件断点、logpoint、watchpoint、按时钟周期步进、`step over/into/out` 与调用栈。
+- **M2 Yosys 网表（核心已交付，见 `docs/m2-report.md`）**：
+  - 综合模板/可编辑脚本/快照内运行/日志/错误诊断（`src/app/synthesis.ts`、`synthesis-run.ts`）——已完成；
+  - `write_json` 解析、参考项目 `compile()`、原理图渲染（SVG/正交布线/门符号）、子模块层次导航——已完成；
+  - QIS 快速交互仿真（Worker）：实时值着色、点击输入翻转、时间滑块/播放、当前值详情、关键路径高亮与延时——已完成；
+  - 资源统计（单元/类型分布/FF/LUT/线网位/最长逻辑级数/图元数）——已完成；
+  - 大规模保护：图元总数 > 20000 关闭 QIS，原理图仍可用——已完成基础降级；
+  - 源码交叉探测（网表 → RTL 文件行）——已完成；
+  - 未包含：存储器编辑器、QIS 波形面板、单元延迟/配色编辑、波形/源码 → 原理图反向探测（见 M2 报告）。
+- **M3 无 TB 激励 + 导出 TB（核心已交付，见 `docs/m3-report.md`）**：
+  - Stimulus 模型（时钟/时间线，JSON 保存为 `stimulus/<top>.ivstim`）——已完成；
+  - 顶部输入端口提取（编译 + vvp 调试协议 READY/TREE，无需解析 Verilog）——已完成；
+  - 时钟/复位按名称自动识别与默认激励、校验、中文错误提示——已完成；
+  - 底部「激励」面板：端口列表、时钟参数编辑、时间线事件表格编辑、自动保存、预览 TB、复制、导出 TB——已完成；
+  - 自动生成标准 Verilog-2005 testbench（时钟发生器、时间线事件、$dumpfile/$dumpvars、$finish）——已完成；
+  - 通过 SimSession `extraSources`/`topOverride` 在 IDE 内运行生成 TB，复用波形/信号树/调试——已完成；
+  - 未包含：图形化拖拽时间线、随机/向量文件/握手序列/断言检查/回归批量运行、参数覆盖、接入 QIS、暂停时实时改激励（见 M3 报告）。
+- **M2/M3 后续打磨**：存储器编辑器、QIS 波形视图、QIS 读取同一 Stimulus 模型、可配置快速仿真时序/单元延迟/配色、
+  波形与源码到原理图的反向交叉探测、综合参数覆盖、大网表按需加载与性能验证、激励图形化时间线与回归测试。
+- **M4 完善与打包（部分已交付，见 `docs/m4-report.md`）**：
+  - 语言服务（已交付）：轻量项目符号索引（模块/端口/参数/信号/实例/函数/命名端口标签、跨文件解析、容错解析）；Monaco 悬停、跳转定义（跨文件）、查找引用、重命名（局部 + 跨文件模块/端口）、文档符号大纲、当前模块符号补全；
+  - slang 实时检查（已交付）：严格预设 + 250+ 规则中文释义，与 Icarus/Yosys 诊断合并、带来源标签；
+  - 离线打包（已交付，Linux x64 已验证，见 `docs/packaging.md`）：`scripts/package.mjs` 生成发行目录与 tar.gz/zip，
+    内含 Electron、补丁版 Icarus（-B 可重定位）、Yosys/ABC/slang 依赖闭包、`share/yosys`、Tcl 数据、
+    本项目与 Icarus 对应源码、许可证与 SHA-256；完全离线不访问网络；
+  - 清理（已完成）：删除参考项目旧界面与未使用文件（旧 renderer/main/preload、wave/tabs/workspace、
+    memory-editor/palette-editor、synthesis-settings/lint-settings 等），仅保留当前应用使用及参考测试依赖的模块；
+  - 波形查看器补充（已完成）：信号行选中、上一/下一跳变导航、PNG 导出（系统保存对话框）；
+  - lint 预设 UI（已完成）：项目设置中可调检查模式（完整/快速）、严格程度（默认/严格/全部）与额外参数，配置写入 `ivstudio.json`；
+  - 未完成：波形协议解码器/虚拟信号/书签/CSV 导出、Windows 打包实测、Windows 构建验证；
+  - 语言服务后续：宏/条件编译与 generate 展开、局部作用域精确解析、索引 Worker 化。
+
+## 6. 待澄清/待验证
+
+- Windows 构建（MSYS2/MinGW 编译补丁版 Icarus、Winsock 调试通道、Electron 打包）尚未验证。
+- 自动 VCD 转储：已采用“生成探针顶层模块”方案（`src/icarus-vcd.ts`，多根编译 `-s <top> -s __ivstudio_vcd_probe`），不修改用户 TB；M1 已接入并处理 TB 自身已有 `$dumpvars` 的情况（有 `$dumpfile` 时复用其文件）。
+- `step over/into/out` 与调用栈：需要评估补丁中暴露任务/函数调用帧的可行性，做不到则降级为语句/时间/时钟边沿步进。
+- 断点在同一行“延时 + 赋值”语句上可能命中两次（Icarus 以语句为单位发出 `%file_line`）；后续需结合程序计数器/基本块改进。
+- 最终发行包体积较大（随附 Yosys、slang、Icarus），M4 处理裁剪与许可证归档。

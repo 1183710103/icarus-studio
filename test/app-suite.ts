@@ -1,0 +1,277 @@
+/*
+ * Unit tests for renderer-independent application modules:
+ * VCD parser/formatting, Icarus diagnostic parser, project model helpers.
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  VcdParser, formatTicks, formatTimePs, formatValue, valueAtTime, normalizeBits,
+} from '../src/app/vcd';
+import { parseIcarusDiagnostics } from '../src/app/iverilog';
+import {
+  compileFileList, createProjectFile, defaultConfig, loadProject, pickDefaultTop,
+  safeResolve, saveProjectConfig,
+} from '../src/app/project';
+import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
+
+let passed = 0;
+const failures: string[] = [];
+async function test(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`ok ${passed} - ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.error(`FAIL - ${name}`);
+    console.error(error);
+  }
+}
+
+const SAMPLE_VCD = `$date
+\tFri Jan  1 00:00:00 2027
+$end
+$version
+\tIcarus Verilog
+$end
+$comment
+multi-line comment
+$end
+$timescale
+\t1ns
+$end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var reg 8 " d [7:0] $end
+$var wire 1 # y $end
+$var real 64 r re $end
+$scope module u $end
+$var reg 8 $ q [7:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0!
+b00000000 "
+x#
+r0 r
+b0 $
+$end
+#5
+1!
+#10
+0!
+b10100011 "
+b10100011 $
+r1.5 r
+#15
+1!
+#20
+0!
+b1 "
+`;
+
+function parseVcd(source: string, chunkSize = 0): VcdParser {
+  const parser = new VcdParser();
+  if (chunkSize > 0) {
+    for (let i = 0; i < source.length; i += chunkSize) parser.append(source.slice(i, i + chunkSize));
+  } else {
+    parser.append(source);
+  }
+  parser.finish();
+  return parser;
+}
+
+async function main(): Promise<void> {
+  await test('VCD header: scopes, vars, ranges, timescale and real declarations', () => {
+    const parser = parseVcd(SAMPLE_VCD);
+    const data = parser.data;
+    assert.equal(data.headerDone, true);
+    assert.equal(data.timescalePs, 1000);
+    assert.equal(data.timescaleText, '1ns');
+    const names = data.vars.map(v => `${v.path}|${v.range ?? ''}|${v.width}|${v.type}`);
+    assert.deepEqual(names, [
+      'tb.clk||1|wire',
+      'tb.d|[7:0]|8|reg',
+      'tb.y||1|wire',
+      'tb.re||64|real',
+      'tb.u.q|[7:0]|8|reg',
+    ]);
+    assert.equal(data.varByPath.get('tb.d')?.displayPath, 'tb.d[7:0]');
+    assert.equal(data.varByPath.get('tb.u.q')?.displayPath, 'tb.u.q[7:0]');
+    assert.equal(data.maxTime, 20);
+    assert.equal(data.realIds.has('r'), true);
+  });
+
+  await test('VCD value changes, incremental chunk boundaries and initial values', () => {
+    const whole = parseVcd(SAMPLE_VCD).data;
+    for (const chunkSize of [1, 3, 7, 16, 64]) {
+      const data = parseVcd(SAMPLE_VCD, chunkSize).data;
+      assert.deepEqual(data.vars.map(v => v.path), whole.vars.map(v => v.path), `vars @${chunkSize}`);
+      assert.equal(data.maxTime, 20, `maxTime @${chunkSize}`);
+      const clk = data.varByPath.get('tb.clk')!;
+      assert.equal(valueAtTime(data, clk, 0), '0');
+      assert.equal(valueAtTime(data, clk, 4), '0');
+      assert.equal(valueAtTime(data, clk, 5), '1');
+      assert.equal(valueAtTime(data, clk, 10), '0');
+      assert.equal(valueAtTime(data, clk, 14), '0');
+      assert.equal(valueAtTime(data, clk, 15), '1');
+      assert.equal(valueAtTime(data, clk, 20), '0');
+      const d = data.varByPath.get('tb.d')!;
+      assert.equal(valueAtTime(data, d, 0), '00000000');
+      assert.equal(valueAtTime(data, d, 9), '00000000');
+      assert.equal(valueAtTime(data, d, 10), '10100011');
+      assert.equal(valueAtTime(data, d, 19), '10100011');
+      assert.equal(valueAtTime(data, d, 20), '00000001');
+      const y = data.varByPath.get('tb.y')!;
+      assert.equal(valueAtTime(data, y, 0), 'x');
+      const q = data.varByPath.get('tb.u.q')!;
+      assert.equal(valueAtTime(data, q, 0), '00000000');
+      assert.equal(valueAtTime(data, q, 10), '10100011');
+      const re = data.varByPath.get('tb.re')!;
+      assert.equal(valueAtTime(data, re, 0), '0');
+      assert.equal(valueAtTime(data, re, 10), '1.5');
+    }
+  });
+
+  await test('value formatting: radix, unknown states, width normalization', () => {
+    assert.equal(formatValue('10100011', 8, 'hex'), 'A3');
+    assert.equal(formatValue('10100011', 8, 'dec'), '163');
+    assert.equal(formatValue('10100011', 8, 'oct'), '243');
+    assert.equal(formatValue('10100011', 8, 'bin'), '10100011');
+    assert.equal(formatValue('00001111', 8, 'hex'), 'F');
+    assert.equal(formatValue('xxxxxxxx', 8, 'hex'), 'xx');
+    assert.equal(formatValue('zzzzzzzz', 8, 'bin'), 'zzzzzzzz');
+    assert.equal(formatValue('0000xxxx', 8, 'hex'), '0x');
+    assert.equal(formatValue('1010', 8, 'hex'), 'A');
+    assert.equal(formatValue('1010', 8, 'bin'), '00001010');
+    assert.equal(formatValue('1x', 4, 'dec'), 'X');
+    assert.equal(normalizeBits('1', 4), '0001');
+    assert.equal(normalizeBits('x1', 4), 'xxx1');
+    assert.equal(normalizeBits('101010', 4), '1010');
+    assert.equal(formatTimePs(31000), '31 ns');
+    assert.equal(formatTimePs(1500), '1.5 ns');
+    assert.equal(formatTimePs(1_000_000), '1 µs');
+    assert.equal(formatTimePs(500), '500 ps');
+    assert.equal(formatTicks(31000, 1), '31 ns');
+    assert.equal(formatTicks(20, 1000), '20 ns');
+  });
+
+  await test('VCD parser handles trailing line without newline and missing timescale default', () => {
+    const src = '$scope module t $end\n$var wire 1 ! a $end\n$upscope $end\n$enddefinitions $end\n#1\n1!';
+    const parser = new VcdParser();
+    parser.append(src);
+    parser.finish();
+    assert.equal(parser.data.timescalePs, 1);
+    assert.equal(parser.data.maxTime, 1);
+    assert.equal(valueAtTime(parser.data, parser.data.vars[0], 1), '1');
+  });
+
+  await test('Icarus diagnostics parser maps overlay paths and severities', () => {
+    const overlay = '/tmp/ivstudio-overlay-test';
+    const log = [
+      'tb.v:7: error: Unable to bind wire/reg/memory `foo\' in `tb\'',
+      'tb.v:2: syntax error',
+      "tb.v:1:      : 'b' is declared here as a wire.",
+      'warning: implicit definition of wire `w\'',
+      `${overlay}/rtl/dut.v:14: warning: Port 1 (a) of dut expects 8 bits`,
+      'missing.v: No such file or directory',
+      'error: Unable to find the root module "tb"',
+      '1 error(s) during elaboration.',
+      '',
+    ].join('\n');
+    const diags = parseIcarusDiagnostics(log, overlay, '/tmp/proj');
+    assert.deepEqual(diags.map(d => [d.file, d.line, d.severity]), [
+      ['tb.v', 7, 'error'],
+      ['tb.v', 2, 'error'],
+      ['tb.v', 1, 'info'],
+      ['', 0, 'warning'],
+      ['rtl/dut.v', 14, 'warning'],
+      ['missing.v', 0, 'error'],
+      ['', 0, 'error'],
+    ]);
+    assert.equal(diags[0].message, "Unable to bind wire/reg/memory `foo' in `tb'");
+    assert.equal(diags[2].message, "'b' is declared here as a wire.");
+    const generated = parseIcarusDiagnostics(`${overlay}/.ivstudio_vcd_probe.v:2: error: bad`, overlay, '/tmp/proj');
+    assert.equal(generated[0].file, '');
+  });
+
+  await test('VCD probe source generation and escaping', () => {
+    const source = vcdProbeSource({ top: 'tb', vcdPath: 'wave "x".vcd', depth: 2 });
+    assert.match(source, new RegExp(`module ${VCD_PROBE_MODULE};`));
+    assert.match(source, /\$dumpfile\("wave \\"x\\"\.vcd"\);/);
+    assert.match(source, /\$dumpvars\(2, tb\);/);
+    assert.deepEqual(vcdProbeArgs('tb'), ['-s', 'tb', '-s', VCD_PROBE_MODULE]);
+    assert.equal(verilogStringLiteral('a\\b'), '"a\\\\b"');
+    assert.throws(() => vcdProbeSource({ top: 'bad-name', vcdPath: 'x' }), /unsupported top/);
+    assert.throws(() => vcdProbeSource({ top: 'tb', vcdPath: 'x', depth: -1 }), /invalid depth/);
+  });
+
+  await test('project model: discovery, top detection, config save/load, path safety', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-project-'));
+    try {
+      await mkdir(path.join(dir, 'rtl'), { recursive: true });
+      await mkdir(path.join(dir, 'tb'), { recursive: true });
+      await mkdir(path.join(dir, 'node_modules'), { recursive: true });
+      await writeFile(path.join(dir, 'rtl', 'alu.v'), 'module alu(input a, output y); assign y = a; endmodule\n');
+      await writeFile(path.join(dir, 'rtl', 'defs.vh'), '`define WIDTH 8\n');
+      await writeFile(path.join(dir, 'tb', 'tb_alu.v'), 'module tb_alu;\n  // module commented_out;\n  alu u();\nendmodule\n');
+      await writeFile(path.join(dir, 'node_modules', 'ignored.v'), 'module ignored; endmodule\n');
+      await writeFile(path.join(dir, 'README.md'), '# demo\n');
+
+      const project = await loadProject(dir);
+      assert.equal(project.hasProjectFile, false);
+      assert.deepEqual(project.verilogFiles, ['rtl/alu.v', 'rtl/defs.vh', 'tb/tb_alu.v']);
+      assert.deepEqual(project.modules, ['alu', 'tb_alu']);
+      assert.equal(project.config.top, 'tb_alu');
+      assert.equal(project.config.standard, '2005');
+      assert.equal(pickDefaultTop(['a', 'b']), '');
+      assert.equal(pickDefaultTop(['foo', 'tb_foo']), 'tb_foo');
+      assert.equal(pickDefaultTop(['tb', 'tb2']), 'tb');
+
+      const files = compileFileList(project.config, project.verilogFiles);
+      assert.deepEqual(files, ['rtl/alu.v', 'tb/tb_alu.v']);
+      const treeNames = project.files.map(f => f.name);
+      assert.deepEqual(treeNames, ['rtl', 'tb']);
+
+      assert.throws(() => safeResolve(dir, '../outside.v'), /超出项目目录/);
+      assert.throws(() => safeResolve(dir, '/etc/passwd'), /无效的项目内路径/);
+      assert.equal(safeResolve(dir, 'rtl/alu.v'), path.join(dir, 'rtl', 'alu.v'));
+
+      const updated = await saveProjectConfig(dir, {
+        ...project.config, standard: '2001', top: 'alu',
+        includes: ['rtl'], defines: ['SIM=1'], plusargs: ['+HEX=1'], files: ['rtl/alu.v'], autoVcd: false, vcdDepth: 2,
+      }, project.verilogFiles, project.modules);
+      assert.equal(updated.hasProjectFile, true);
+      assert.equal(updated.config.top, 'alu');
+      const raw = JSON.parse(await readFile(path.join(dir, 'ivstudio.json'), 'utf8'));
+      assert.equal(raw.standard, '2001');
+      assert.deepEqual(raw.plusargs, ['+HEX=1']);
+      assert.equal(raw.autoVcd, false);
+      const reloaded = await loadProject(dir);
+      assert.equal(reloaded.config.top, 'alu');
+      assert.deepEqual(compileFileList(reloaded.config, reloaded.verilogFiles), ['rtl/alu.v']);
+
+      await createProjectFile(dir, 'rtl/new.v', 'module new; endmodule\n');
+      await assert.rejects(createProjectFile(dir, 'rtl/new.v'), /文件已存在/);
+      await assert.rejects(createProjectFile(dir, 'rtl/new.txt'), /只能新建/);
+      await assert.rejects(createProjectFile(dir, '../escape.v'), /超出项目目录/);
+      const after = await loadProject(dir);
+      assert.ok(after.verilogFiles.includes('rtl/new.v'));
+      assert.ok(after.modules.includes('new'));
+      assert.equal(defaultConfig('x').standard, '2005');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  console.log(`\n${passed} passed, ${failures.length} failed`);
+  if (failures.length) {
+    console.error('Failed tests:', failures.join(', '));
+    process.exitCode = 1;
+  }
+}
+
+await main();

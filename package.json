@@ -1,0 +1,35 @@
+{
+  "name": "ivstudio",
+  "productName": "Icarus Studio",
+  "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "description": "基于 Icarus Verilog 与 Yosys 的离线 Verilog-2005 仿真与网表分析 IDE",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "start": "npm run build && electron .",
+    "test": "node scripts/test.mjs",
+    "test:ivdbg": "node scripts/test-ivdbg.mjs",
+    "ivdbg:build": "bash vendor/iverilog/build.sh",
+    "package": "npm run build && node scripts/package.mjs",
+    "test:app": "node scripts/test-app.mjs",
+    "test:all": "node scripts/test.mjs && node scripts/test-app.mjs && node scripts/test-ivdbg.mjs && node scripts/test-session.mjs && node scripts/test-synthesis.mjs && node scripts/test-stimulus.mjs && node scripts/test-language.mjs",
+    "test:session": "node scripts/test-session.mjs",
+    "test:synthesis": "node scripts/test-synthesis.mjs",
+    "test:stimulus": "node scripts/test-stimulus.mjs",
+    "test:language": "node scripts/test-language.mjs",
+    "package:linux": "npm run build && node scripts/package.mjs --platform linux",
+    "package:dir": "npm run build && node scripts/package.mjs --platform linux --skip-archive"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "electron": "^42.0.0",
+    "elkjs": "^0.11.0",
+    "esbuild": "^0.25.0",
+    "monaco-editor": "^0.52.2",
+    "tar-stream": "^3.1.7",
+    "typescript": "^5.8.3"
+  }
+}
