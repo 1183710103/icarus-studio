@@ -1,7 +1,7 @@
 {
   "name": "ivstudio",
   "productName": "Icarus Studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "GPL-3.0-or-later",
   "private": true,
   "description": "基于 Icarus Verilog 与 Yosys 的离线 Verilog-2005 仿真与网表分析 IDE",
@@ -15,10 +15,11 @@
     "ivdbg:build": "bash vendor/iverilog/build.sh",
     "package": "npm run build && node scripts/package.mjs",
     "test:app": "node scripts/test-app.mjs",
-    "test:all": "node scripts/test.mjs && node scripts/test-app.mjs && node scripts/test-ivdbg.mjs && node scripts/test-session.mjs && node scripts/test-synthesis.mjs && node scripts/test-stimulus.mjs && node scripts/test-language.mjs",
+    "test:all": "node scripts/test.mjs && node scripts/test-app.mjs && node scripts/test-ivdbg.mjs && node scripts/test-session.mjs && node scripts/test-synthesis.mjs && node scripts/test-stimulus.mjs && node scripts/test-vector.mjs && node scripts/test-language.mjs",
     "test:session": "node scripts/test-session.mjs",
     "test:synthesis": "node scripts/test-synthesis.mjs",
     "test:stimulus": "node scripts/test-stimulus.mjs",
+    "test:vector": "node scripts/test-vector.mjs",
     "test:language": "node scripts/test-language.mjs",
     "package:linux": "npm run build && node scripts/package.mjs --platform linux",
     "package:dir": "npm run build && node scripts/package.mjs --platform linux --skip-archive"

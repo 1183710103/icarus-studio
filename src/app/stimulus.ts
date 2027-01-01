@@ -17,6 +17,8 @@ export interface Stimulus {
   stopTime: number;
   /** Keyed by input port name. Output/inout ports are not driven. */
   signals: Record<string, StimulusSignal>;
+  /** Optional expected values keyed by output port name (hex or binary text). */
+  expect?: Record<string, string>;
 }
 
 export function roundTime(ns: number): number {
@@ -66,7 +68,7 @@ export function defaultStimulus(top: string, ports: PortInfo[]): Stimulus {
     }
     signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
   }
-  return { version: 1, top, stopTime: 100, signals };
+  return { version: 1, top, stopTime: 100, signals, expect: {} };
 }
 
 /** Merge a loaded/partial stimulus file with defaults for the given ports. */
@@ -80,6 +82,7 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
     stopTime: typeof input.stopTime === 'number' && Number.isFinite(input.stopTime) && input.stopTime > 0
       ? input.stopTime : defaults.stopTime,
     signals: {},
+    expect: {},
   };
   const rawSignals = (input.signals && typeof input.signals === 'object') ? input.signals as Record<string, unknown> : {};
   for (const port of ports) {
@@ -114,7 +117,52 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
       out.signals[port.name] = fallback;
     }
   }
+  const rawExpect = (input.expect && typeof input.expect === 'object') ? input.expect as Record<string, unknown> : {};
+  for (const port of ports) {
+    if (port.direction !== 'output') continue;
+    const raw = rawExpect[port.name];
+    if (typeof raw === 'string' && raw.trim()) out.expect![port.name] = raw.trim();
+  }
   return out;
+}
+
+function hexToExpectedBits(hex: string): string {
+  let out = '';
+  for (const ch of hex.toLowerCase()) {
+    out += Number.parseInt(ch, 16).toString(2).padStart(4, '0');
+  }
+  return out;
+}
+
+/**
+ * Parse an expected output value into an exact-width MSB-first bit string.
+ * Accepts 0x/0b prefixes; unprefixed values are hex unless they are pure 0/1
+ * digits whose length equals the port width (then binary).
+ */
+export function parseExpectedBits(rawInput: string, width: number): string {
+  if (!Number.isInteger(width) || width <= 0) throw new Error(`位宽无效：${width}`);
+  let raw = rawInput.trim().replace(/[\s_:]+/g, '');
+  if (!raw) throw new Error('期望值为空');
+  let mode: 'hex' | 'bin';
+  if (/^0x/i.test(raw)) { mode = 'hex'; raw = raw.slice(2); }
+  else if (/^0b/i.test(raw)) { mode = 'bin'; raw = raw.slice(2); }
+  else mode = (/^[01]+$/.test(raw) && raw.length === width) ? 'bin' : 'hex';
+  if (!raw) throw new Error('期望值为空');
+  let bits: string;
+  if (mode === 'bin') {
+    if (!/^[01]+$/.test(raw)) throw new Error('二进制期望值只能包含 0/1');
+    bits = raw;
+  } else {
+    if (!/^[0-9a-f]+$/i.test(raw)) throw new Error('十六进制期望值只能包含 0-9/a-f（二进制请加 0b 前缀）');
+    bits = hexToExpectedBits(raw);
+  }
+  if (bits.length < width) return '0'.repeat(width - bits.length) + bits;
+  if (bits.length > width) {
+    const extra = bits.slice(0, bits.length - width);
+    if (/^0+$/.test(extra)) return bits.slice(bits.length - width);
+    throw new Error(`期望值超出端口位宽 ${width}`);
+  }
+  return bits;
 }
 
 export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[] {
@@ -175,6 +223,17 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
       if (!seenTimes.has(0)) errors.push(`端口「${port.name}」必须包含时间 0 的初始事件`);
     } else {
       errors.push(`端口「${port.name}」的激励类型无效`);
+    }
+  }
+  const expect = stimulus.expect ?? {};
+  for (const port of ports) {
+    if (port.direction !== 'output') continue;
+    const raw = expect[port.name];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    try {
+      parseExpectedBits(raw, port.width);
+    } catch (error) {
+      errors.push(`输出端口「${port.name}」期望值无效：${(error as Error).message}`);
     }
   }
   return errors;
@@ -302,7 +361,22 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
     lastTime = time;
   }
   const remaining = Math.max(roundTime(stop - lastTime), 0.001);
-  lines.push(`    #${formatNs(remaining)} $finish;`);
+  const expect = stimulus.expect ?? {};
+  const checkedOutputs = ports
+    .filter(port => port.direction === 'output' && typeof expect[port.name] === 'string' && expect[port.name].trim() !== '')
+    .map(port => ({ port, bits: parseExpectedBits(expect[port.name], port.width) }));
+  if (checkedOutputs.length) {
+    lines.push(`    #${formatNs(remaining)};`);
+    for (const { port, bits } of checkedOutputs) {
+      lines.push(`    if (${port.name} === ${literal(port.width, bits)})`);
+      lines.push(`      $display("@@STIMEXP PASS ${port.name} %b", ${port.name});`);
+      lines.push('    else');
+      lines.push(`      $display("@@STIMEXP FAIL ${port.name} ${bits} %b", ${port.name});`);
+    }
+    lines.push('    $finish;');
+  } else {
+    lines.push(`    #${formatNs(remaining)} $finish;`);
+  }
   lines.push('  end');
   lines.push('endmodule');
   lines.push('');

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   coerceStimulus, defaultStimulus, defaultTbModuleName, formatNs, generateTestbench,
-  isClockPort, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
+  isClockPort, parseExpectedBits, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
 import { extractTopPorts } from '../src/app/ports';
 import { loadProject } from '../src/app/project';
@@ -192,6 +192,57 @@ async function main(): Promise<void> {
       assert.equal(valueAtTime(parser.data, clkVar!, ticksAt(6)), '1');
       assert.equal(valueAtTime(parser.data, clkVar!, ticksAt(11)), '0');
       assert.ok(parser.data.maxTime * ps >= 80000, `maxTimePs=${parser.data.maxTime * ps}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('expected output values: parsing, validation and generated TB checks', async () => {
+    assert.equal(parseExpectedBits('0x0f', 8), '00001111');
+    assert.equal(parseExpectedBits('0b101', 8), '00000101');
+    assert.equal(parseExpectedBits('00001111', 8), '00001111');
+    assert.equal(parseExpectedBits('0f', 8), '00001111');
+    assert.equal(parseExpectedBits('1', 8), '00000001');
+    assert.throws(() => parseExpectedBits('0xzz', 8), /期望值/);
+    assert.throws(() => parseExpectedBits('0x1ff', 8), /超出端口位宽/);
+    assert.throws(() => parseExpectedBits('0b102', 8), /只能包含 0\/1/);
+
+    const base = defaultStimulus('adder', PORTS);
+    assert.deepEqual(base.expect, {});
+    const bad = defaultStimulus('adder', PORTS);
+    bad.expect = { sum: '0xzz' };
+    assert.ok(validateStimulus(bad, PORTS).some(e => e.includes('输出端口「sum」期望值无效')), validateStimulus(bad, PORTS).join('\n'));
+    const merged = coerceStimulus({
+      stopTime: 50,
+      signals: {},
+      expect: { sum: '0x1ff', clk: '0x1' },
+    }, 'adder', PORTS);
+    assert.deepEqual(merged.expect, { sum: '0x1ff' });
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-expect-'));
+    try {
+      await writeFile(path.join(dir, 'adder.v'), ADDER_V);
+      const stimulus = defaultStimulus('adder', PORTS);
+      stimulus.stopTime = 40;
+      stimulus.expect = { sum: '0x0' };
+      const tb = generateTestbench(stimulus, PORTS);
+      assert.match(tb.source, /if \(sum === 9'b000000000\)/);
+      assert.match(tb.source, /@@STIMEXP PASS sum/);
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_adder', '-o', 'sim.vvp', 'adder.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+      const pass = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+      assert.match(pass.stdout, /@@STIMEXP PASS sum 000000000/);
+
+      stimulus.expect = { sum: '0x1ff' };
+      const tbFail = generateTestbench(stimulus, PORTS);
+      await writeFile(path.join(dir, 'tb.v'), tbFail.source);
+      const compiledFail = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_adder', '-o', 'sim.vvp', 'adder.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiledFail.status, 0, compiledFail.stdout + compiledFail.stderr);
+      const fail = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(fail.status, 0, fail.stdout + fail.stderr);
+      assert.match(fail.stdout, /@@STIMEXP FAIL sum 111111111 000000000/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

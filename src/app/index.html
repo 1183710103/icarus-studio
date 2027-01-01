@@ -121,6 +121,7 @@
         <div class="panel-tabs" role="tablist">
           <button class="panel-tab active" data-panel="wave" title="仿真波形">波形</button>
           <button class="panel-tab" data-panel="stimulus" title="无 testbench 模块激励与导出 TB">激励</button>
+          <button class="panel-tab" data-panel="vectors" title="标准向量批量比对（CSV/TSV/JSON/NIST RSP）">向量</button>
           <button class="panel-tab" data-panel="console" title="编译与仿真输出">控制台</button>
           <button class="panel-tab" data-panel="problems" title="编译诊断">问题 <span id="problem-count" class="badge">0</span></button>
           <span class="spacer"></span>
@@ -150,6 +151,64 @@
             </div>
             <div id="stim-editor" class="stim-editor">
               <div class="panel-hint">选择左侧输入端口编辑激励；输出端口仅观测，双向端口暂不支持自动激励。</div>
+            </div>
+          </div>
+        </div>
+        <div id="panel-vectors" class="panel-body panel-vectors" hidden>
+          <div class="vec-toolbar">
+            <label for="vec-top">顶层模块</label>
+            <select id="vec-top" class="select vec-top-select" title="被测试的设计模块（不是 testbench）"></select>
+            <button id="vec-ports" class="btn small" title="重新读取所选模块的端口">读取端口</button>
+            <span class="vec-sep"></span>
+            <label for="vec-file">向量文件</label>
+            <input id="vec-file" class="text-input mono vec-file" spellcheck="false" autocomplete="off" placeholder="vectors/aes.rsp 或 CSV/JSON">
+            <button id="vec-browse" class="btn small" title="选择向量文件">选择…</button>
+            <label for="vec-radix">数值进制</label>
+            <select id="vec-radix" class="select vec-small-select">
+              <option value="hex">十六进制</option>
+              <option value="bin">二进制</option>
+            </select>
+          </div>
+          <div class="vec-toolbar">
+            <label for="vec-map">端口映射</label>
+            <input id="vec-map" class="text-input mono vec-map" spellcheck="false" autocomplete="off" placeholder="可空，如 plaintext=PT, ciphertext=CT">
+            <span class="vec-sep"></span>
+            <label for="vec-clock">时钟</label>
+            <select id="vec-clock" class="select vec-small-select" title="时钟输入端口；自动识别名称类似 clk 的 1 位端口"></select>
+            <label for="vec-reset">复位</label>
+            <select id="vec-reset" class="select vec-small-select" title="复位输入端口"></select>
+            <select id="vec-reset-pol" class="select vec-small-select" title="复位有效电平">
+              <option value="auto">电平自动</option>
+              <option value="low">低有效</option>
+              <option value="high">高有效</option>
+            </select>
+            <label for="vec-period">周期</label>
+            <input id="vec-period" class="text-input vec-num" type="number" min="0.002" step="1" value="10" title="时钟周期 (ns)">
+            <span class="vec-unit">ns</span>
+            <label for="vec-reset-cycles">复位</label>
+            <input id="vec-reset-cycles" class="text-input vec-num" type="number" min="0" step="1" value="2" title="复位保持的时钟周期数">
+            <span class="vec-unit">周期</span>
+            <label for="vec-latency">等待</label>
+            <input id="vec-latency" class="text-input vec-num" type="number" min="0" step="1" value="1" title="有时钟时为每向量等待周期数；无时钟时为等待时间 (ns)">
+            <span class="vec-unit">周期/ns</span>
+            <span class="vec-spacer"></span>
+            <span id="vec-status" class="vec-status"></span>
+            <label class="vec-check" title="只显示失败或错误的向量"><input id="vec-only-failed" type="checkbox"> 仅失败</label>
+            <button id="vec-export" class="btn small" title="导出本次比对结果为 CSV" disabled>导出报告…</button>
+            <button id="vec-run" class="btn small primary" title="生成临时向量 testbench，一次仿真跑完全部向量并比对">运行比对</button>
+          </div>
+          <div class="vec-body">
+            <div id="vec-summary" class="vec-summary">选择顶层模块和向量文件，配置端口后点击「运行比对」。支持 CSV/TSV、JSON 与 NIST .rsp 标准向量。</div>
+            <div class="vec-main">
+              <div class="vec-list-wrap">
+                <div class="vec-list-header">
+                  <span class="c-index">#</span><span class="c-name">名称</span><span class="c-status">结果</span><span class="c-detail">说明</span>
+                </div>
+                <div id="vec-list" class="vec-list"></div>
+              </div>
+              <div id="vec-detail" class="vec-detail">
+                <div class="panel-hint">运行后点击左侧向量查看输入、期望输出、实际输出与位差异。</div>
+              </div>
             </div>
           </div>
         </div>

@@ -36,10 +36,20 @@
 - **无 TB 激励（小模块快速测试）**：底部「激励」页自动读取顶层模块端口，按名称生成时钟/复位默认激励；
   可编辑每个输入的时钟参数（周期/占空比/相位/初始电平）或时间线事件（时间 + 二进制值，支持 x/z）；
   实时校验并自动保存到 `stimulus/<顶层>.ivstim`。
+- **输出期望值比较**：在「激励」页选择某个输出端口并输入期望值（十六进制或二进制，`0x`/`0b` 前缀，
+  不带前缀默认十六进制；留空不比较）；运行到结束时间后自动比较实际输出与期望值，左侧端口列表和详情
+  显示通过/不匹配、期望/实际/差异 HEX 与首个差异位，结果随 `ivstim` 保存。适合针对某组输入激励检查
+  指定输出端口（如明密文算法的密文输出）。
 - **自动生成/预览/导出 TB**：生成标准 Verilog-2005 testbench（命名实例化、时钟发生器、时间线激励、
   `$dumpfile/$dumpvars`、`$finish`），可预览、复制、导出到项目；导出后的 TB 可独立用 iverilog/vvp 运行。
 - **无 TB 运行**：不用手写 testbench 即可把生成 TB 交给 Icarus 运行，波形、信号树、暂停/单步、断点
   （可设在 DUT 源码中）与普通 TB 仿真一致。
+- **标准向量比对（密码算法回归）**：底部「向量」页支持导入 CSV/TSV、JSON 与 NIST `.rsp` 标准向量
+  （如 `KEY`/`PT`/`CT`、`PLAINTEXT`/`CIPHERTEXT` 等字段），按模块端口自动匹配并支持自定义映射
+  （`port=field`）、时钟/复位端口自动识别与手动指定、固定等待周期/组合延时；自动生成一次仿真跑完
+  全部向量的 Verilog-2005 测试平台，位精确比较期望/实际输出（支持掩码、忽略位与 X/Z 检测）。
+  结果表汇总通过/失败数并可筛选失败项；详情显示输入、期望、实际、差异位与首个差异位；支持将本次
+  比对报告导出为 CSV。详见 [`docs/vector-testing.md`](docs/vector-testing.md)。
 - **完全离线、简体中文单语界面**；不发起网络请求，不包含遥测或自动更新。
 
 - **离线发行包**：`npm run package` 生成本地离线发行目录与压缩包；GitHub Actions 自动构建并提供
@@ -49,7 +59,8 @@
 
 完整设计见 [`docs/architecture.md`](docs/architecture.md)，验证记录见
 [`docs/m0-report.md`](docs/m0-report.md)、`docs/m1-report.md`、`docs/m2-report.md`、
-`docs/m3-report.md`、`docs/m4-report.md` 与 [`docs/packaging.md`](docs/packaging.md)。
+`docs/m3-report.md`、`docs/m4-report.md`、[`docs/vector-testing.md`](docs/vector-testing.md) 与
+[`docs/packaging.md`](docs/packaging.md)。
 
 ## 目录
 
@@ -64,7 +75,8 @@
 | `test/ivdbg-suite.ts` | 调试协议端到端测试（断点、单步、暂停、读写信号、`$stop`、自动 VCD） |
 | `test/session-suite.ts` | 主进程仿真会话集成测试（编译、断点映射、信号、VCD、错误诊断、未保存覆盖、自动 VCD 选择） |
 | `test/synthesis-suite.ts` | Yosys 脚本/诊断/统计/运行测试（含 QIS 可读性与门级/LUT4 模板） |
-| `test/stimulus-suite.ts` | 无 TB 激励模型、校验、TB 生成与独立运行、端口提取、SimSession 生成 TB 集成测试 |
+| `test/stimulus-suite.ts` | 无 TB 激励模型、输出期望值解析/校验、校验生成 TB 与独立运行、端口提取、SimSession 集成测试 |
+| `test/vector-suite.ts` | 标准向量解析（CSV/TSV/RSP/JSON）、端口映射、掩码、向量 TB 生成与 Icarus 端到端比对测试 |
 | `test/language-suite.ts` | Verilog-2005 项目符号索引与 slang lint 中文诊断测试 |
 | `test/suite.ts` | 参考项目原有网表/原理图/QIS 测试 |
 | `scripts/` | 构建、测试、离线打包脚本（`build.mjs`、`test-*.mjs`、`package.mjs`） |
@@ -89,6 +101,7 @@ npm run test:ivdbg    # 调试服务器端到端测试
 npm run test:session  # 仿真会话集成测试
 npm run test:synthesis # Yosys 综合脚本、统计与运行测试（需要 yosys）
 npm run test:stimulus  # 无 TB 激励、生成/导出 TB、端口提取与集成测试
+npm run test:vector    # 标准向量解析、映射、掩码与向量仿真比对测试
 npm run test:language  # 项目符号索引 / 语言服务数据与 slang lint 测试（需要 slang）
 npm run test:all      # 依次运行以上全部测试
 npm run build         # esbuild 打包到 dist/

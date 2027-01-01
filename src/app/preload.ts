@@ -3,7 +3,7 @@
  * Keep runtime imports limited to electron so it works in a sandboxed preload.
  */
 import { contextBridge, ipcRenderer } from 'electron';
-import type { IpcApi, SimEvent } from './protocol';
+import type { IpcApi, OpenFileRequest, SimEvent } from './protocol';
 
 const api: IpcApi = {
   appInfo: () => ipcRenderer.invoke('app:info'),
@@ -32,6 +32,8 @@ const api: IpcApi = {
   runLint: (buffers) => ipcRenderer.invoke('lint:run', buffers),
   extractPorts: (req) => ipcRenderer.invoke('stimulus:ports', req),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
+  openFile: (req?: OpenFileRequest) => ipcRenderer.invoke('dialog:openFile', req),
+  runVectors: (req) => ipcRenderer.invoke('vectors:run', req),
   onSimEvent: (callback: (event: SimEvent) => void) => {
     const listener = (_event: unknown, event: SimEvent) => callback(event);
     ipcRenderer.on('sim:event', listener);
