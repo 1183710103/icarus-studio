@@ -23,6 +23,9 @@
   条件编译（保持行列位置），并索引 function/task 的参数与局部变量、按函数/任务作用域解析引用与重命名；
   同时支持命名 `begin : name` 块与命名 generate 块内的局部声明（reg/integer/localparam/wire 等），
   嵌套命名块按由内到外遮蔽、同名局部互不干扰，块外引用仍解析到模块级信号。
+  支持预处理宏语言服务：索引 `` `define`` 定义（含参数宏与反斜杠多行续行、条件分支生效判定），
+  悬停显示宏参数与替换文本、跳转定义、查找引用/重命名、项目宏补全，并将
+  `` `ifdef``/`` `ifndef``/`` `elsif``/`` `undef`` 中的宏名解析到对应定义。
 - **双轨诊断**：Icarus Verilog 编译诊断 + slang lint（复用参考项目 250+ 规则中文释义），
   问题面板带来源标签（`iverilog` / `yosys` / `slang`），编辑器标记与源码跳转；保存时自动检查。
   项目设置中可切换 slang 检查模式（完整层次展开 / 快速 `--lint-only`）、严格程度（默认/严格/全部）
@@ -93,7 +96,7 @@
 | `test/session-suite.ts` | 主进程仿真会话集成测试（编译、断点映射、条件断点/日志点、信号、VCD、错误诊断、未保存覆盖、自动 VCD 选择） |
 | `test/synthesis-suite.ts` | Yosys 脚本/诊断/统计/运行测试（含 QIS 可读性与门级/LUT4 模板） |
 | `test/stimulus-suite.ts` | 无 TB 激励模型、输出期望值解析/校验、校验生成 TB 与独立运行、端口提取、SimSession 集成测试 |
-| `test/language-suite.ts` | Verilog-2005 项目符号索引（宏条件、函数/任务与命名块作用域）与 slang lint 中文诊断测试 |
+| `test/language-suite.ts` | Verilog-2005 项目符号索引（宏定义/条件、函数/任务与命名块作用域）与 slang lint 中文诊断测试 |
 | `test/suite.ts` | 参考项目原有网表/原理图/QIS 测试 |
 | `scripts/` | 构建、测试、离线打包脚本（`build.mjs`、`test-*.mjs`、`package.mjs`） |
 | `docs/` | 架构决策与阶段报告 |

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
-  modulePortsInOrder, occurrencesForTarget, type SymbolKind,
+  modulePortsInOrder, occurrencesForTarget, preprocessVerilog, type SymbolKind,
 } from '../src/app/verilog-index';
 import { runSlangLint } from '../src/app/lint';
 import { loadProject } from '../src/app/project';
@@ -248,6 +248,99 @@ endmodule
     const occ = findOccurrenceAt(idx, 'cond.v', line, col);
     assert.equal(occ?.name, 'fn_arg1');
     assert.ok(occ?.targetKey?.includes('f1'));
+  });
+
+  await test('index: preprocessor macros (parameters, continuations, conditionals, directives)', () => {
+    const text = `\`define WIDTH 8
+\`define ADD(a, b) ((a) + (b))
+\`define MULTI(x) \\
+  ((x) + \\
+   1)
+module macro_top(input [\`WIDTH-1:0] a, output [\`WIDTH-1:0] y);
+  assign y = \`ADD(a, 1);
+\`ifdef WIDTH
+  wire enabled;
+\`else
+  wire disabled;
+\`endif
+\`ifdef MISSING_FLAG
+\`define HIDDEN 1
+\`else
+\`define FALLBACK 2
+\`endif
+  wire [3:0] f = \`MULTI(\`FALLBACK);
+\`undef FALLBACK
+endmodule
+`;
+    // Continuation lines are blanked while offsets and line count stay intact.
+    const preprocessed = preprocessVerilog(text, new Set());
+    assert.equal(preprocessed.length, text.length);
+    assert.equal(preprocessed.split('\n').length, text.split('\n').length);
+    assert.ok(!preprocessed.includes('MISSING_FLAG'));
+    assert.ok(preprocessed.includes('macro_top'));
+
+    const idx = buildProjectIndex([{ path: 'macro.v', text }]);
+    const lines = text.split('\n');
+    const lineOf = (needle: string) => lines.findIndex(l => l.includes(needle)) + 1;
+    const macro = (name: string) => idx.symbols.get(`macro:${name}`)!;
+    const width = macro('WIDTH');
+    assert.equal(width.kind, 'macro');
+    assert.equal(width.file, 'macro.v');
+    assert.equal(width.line, lineOf('`define WIDTH 8'));
+    assert.equal(width.macroBody, '8');
+    assert.equal(width.macroParams, undefined);
+    const add = macro('ADD');
+    assert.equal(add.macroParams, 'a, b');
+    assert.equal(add.macroBody, '((a) + (b))');
+    const multi = macro('MULTI');
+    assert.equal(multi.line, lineOf('`define MULTI'));
+    assert.equal(multi.macroParams, 'x');
+    assert.match(multi.macroBody, /\(\(x\) \+/);
+    assert.match(multi.macroBody, /1\)/);
+
+    // Inactive branches do not define macros; active else/defined branches do.
+    assert.equal(idx.symbols.has('macro:HIDDEN'), false);
+    assert.ok(idx.symbols.has('macro:FALLBACK'));
+    const fallbackDefs = idx.occurrences.filter(o => o.name === 'FALLBACK' && o.role === 'decl');
+    assert.equal(fallbackDefs.length, 1);
+
+    // Macro usages in active code and names in `ifdef/`undef resolve to the macro symbol.
+    const widthOcc = occurrencesForTarget(idx, 'macro:WIDTH');
+    assert.equal(widthOcc.filter(o => o.role === 'decl').length, 1);
+    assert.equal(widthOcc.filter(o => o.role === 'ref').length, 3); // two ranges + `ifdef WIDTH
+    assert.ok(widthOcc.every(o => o.file === 'macro.v'));
+    const addOcc = occurrencesForTarget(idx, 'macro:ADD');
+    assert.equal(addOcc.filter(o => o.role === 'decl').length, 1);
+    assert.equal(addOcc.filter(o => o.role === 'ref').length, 1);
+    const multiOcc = occurrencesForTarget(idx, 'macro:MULTI');
+    assert.equal(multiOcc.filter(o => o.role === 'ref').length, 1);
+    const fallbackOcc = occurrencesForTarget(idx, 'macro:FALLBACK');
+    assert.equal(fallbackOcc.filter(o => o.role === 'ref').length, 2); // usage + `undef FALLBACK
+
+    // findOccurrenceAt resolves macro name text (not the backtick) and definitions.
+    const assignLine = lineOf('assign y = `ADD(a, 1)');
+    const assignCol = lines[assignLine - 1].indexOf('`ADD') + 2;
+    const addUse = findOccurrenceAt(idx, 'macro.v', assignLine, assignCol);
+    assert.equal(addUse?.name, 'ADD');
+    assert.equal(addUse?.targetKey, 'macro:ADD');
+    const defLine = lineOf('`define WIDTH 8');
+    const defCol = lines[defLine - 1].indexOf('WIDTH') + 1;
+    const widthDef = findOccurrenceAt(idx, 'macro.v', defLine, defCol);
+    assert.equal(widthDef?.role, 'decl');
+    assert.equal(widthDef?.targetKey, 'macro:WIDTH');
+    assert.equal(definitionForTarget(idx, 'macro:WIDTH')?.line, defLine);
+
+    // Project defines select macro definitions in conditional branches.
+    const cfgText = `\`ifdef FEATURE
+\`define FEATURE_MACRO 1
+\`else
+\`define OTHER_MACRO 2
+\`endif
+module cfg; endmodule
+`;
+    const cfg = buildProjectIndex([{ path: 'cfg.v', text: cfgText }], { defines: ['FEATURE'] });
+    assert.ok(cfg.symbols.has('macro:FEATURE_MACRO'));
+    assert.equal(cfg.symbols.has('macro:OTHER_MACRO'), false);
   });
 
   await test('index: named block/generate local scopes isolate declarations and nested shadowing', () => {

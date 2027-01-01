@@ -9,7 +9,7 @@
 
 export type SymbolKind =
   | 'module' | 'port' | 'wire' | 'reg' | 'integer' | 'genvar' | 'time' | 'real'
-  | 'event' | 'parameter' | 'localparam' | 'instance' | 'function' | 'task' | 'other';
+  | 'event' | 'parameter' | 'localparam' | 'instance' | 'function' | 'task' | 'macro' | 'other';
 
 export interface SymbolInfo {
   key: string;
@@ -27,6 +27,10 @@ export interface SymbolInfo {
   detail?: string;
   /** True for non-ANSI header ports whose body declaration has not been seen yet. */
   placeholder?: boolean;
+  /** Preprocessor macro parameter list (without parentheses). */
+  macroParams?: string;
+  /** Preprocessor macro replacement text. */
+  macroBody?: string;
 }
 
 export interface IndexedOccurrence {
@@ -328,49 +332,146 @@ export interface BuildIndexOptions {
 }
 
 /** Expand simple `define/undef/ifdef/ifndef/elsif/else/endif conditionals while preserving offsets. */
-export function preprocessVerilog(text: string, defines: Set<string>): string {
+export interface MacroDefinitionInfo {
+  name: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  start: number;
+  end: number;
+  params?: string;
+  body: string;
+}
+
+export interface MacroDirectiveRefInfo {
+  name: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  start: number;
+  end: number;
+}
+
+export interface PreprocessedVerilog {
+  text: string;
+  definitions: MacroDefinitionInfo[];
+  directiveRefs: MacroDirectiveRefInfo[];
+}
+
+/**
+ * Preprocess `define/undef/ifdef/ifndef/elsif/else/endif while preserving
+ * offsets, and collect active macro definitions plus conditional/undef
+ * directive references for language services.
+ */
+export function preprocessVerilogDetailed(text: string, defines: Set<string>): PreprocessedVerilog {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const stack: { parentActive: boolean; branchTaken: boolean }[] = [];
   let active: boolean = true;
   let blockComment = false;
   let out = '';
+  let offset = 0;
+  const definitions: MacroDefinitionInfo[] = [];
+  const directiveRefs: MacroDirectiveRefInfo[] = [];
   const blank = (line: string) => line.replace(/[^\r\n]/g, ' ');
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li];
+    const lineStart = offset;
+    offset += line.length;
     const raw = line.replace(/\r?\n$/, '');
     const match = !blockComment ? /^\s*`(ifdef|ifndef|elsif|else|endif|define|undef)\b(.*)$/.exec(raw) : null;
     if (match) {
       const kind = match[1];
-      const rest = match[2].replace(/\/\/.*$/, '').trim();
-      const name = rest.split(/[\s=,]/)[0] ?? '';
+      const restRaw = match[2];
+      const rest = restRaw.replace(/\/\/.*$/, '').trim();
+      const nameMatch = /^\s*([A-Za-z_][A-Za-z0-9_$]*)/.exec(restRaw);
+      const name = nameMatch ? nameMatch[1] : '';
+      const restStart = raw.length - restRaw.length;
+      const nameStartInRest = nameMatch ? nameMatch[0].length - nameMatch[1].length : 0;
+      const nameStartInRaw = restStart + nameStartInRest;
+      const column = nameStartInRaw + 1;
+      const pushDirectiveRef = () => {
+        if (!name) return;
+        directiveRefs.push({
+          name, line: li + 1, column, endColumn: column + name.length,
+          start: lineStart + nameStartInRaw, end: lineStart + nameStartInRaw + name.length,
+        });
+      };
       if (kind === 'ifdef' || kind === 'ifndef') {
+        pushDirectiveRef();
         const cond = defines.has(name);
         const take = kind === 'ifdef' ? cond : !cond;
         const parentActive: boolean = active;
         const branchTaken = parentActive && take;
         stack.push({ parentActive, branchTaken });
         active = parentActive && take;
-      } else if (kind === 'elsif') {
+        out += blank(line);
+        continue;
+      }
+      if (kind === 'elsif') {
+        pushDirectiveRef();
         const top = stack[stack.length - 1];
         if (top) {
           const take = !top.branchTaken && defines.has(name);
           active = top.parentActive && take;
           if (active) top.branchTaken = true;
         }
-      } else if (kind === 'else') {
+        out += blank(line);
+        continue;
+      }
+      if (kind === 'else') {
         const top = stack[stack.length - 1];
         if (top) {
           active = top.parentActive && !top.branchTaken;
           top.branchTaken = true;
         }
-      } else if (kind === 'endif') {
+        out += blank(line);
+        continue;
+      }
+      if (kind === 'endif') {
         const top = stack.pop();
         active = top ? top.parentActive : active;
-      } else if (kind === 'define') {
-        if (active && name) defines.add(name);
-      } else if (kind === 'undef') {
-        if (active && name) defines.delete(name);
+        out += blank(line);
+        continue;
       }
-      out += blank(line);
+      if (kind === 'undef') {
+        pushDirectiveRef();
+        if (active && name) defines.delete(name);
+        out += blank(line);
+        continue;
+      }
+      // `define, including backslash-continued macro bodies.
+      const collected = [restRaw];
+      let consumed = 1;
+      let currentRaw = raw;
+      while (/\\[ \t]*$/.test(currentRaw) && li + consumed < lines.length) {
+        const nextLine = lines[li + consumed];
+        offset += nextLine.length;
+        currentRaw = nextLine.replace(/\r?\n$/, '');
+        collected.push(currentRaw);
+        consumed += 1;
+      }
+      if (active && name) {
+        defines.add(name);
+        const combined = collected.map(part => part.replace(/\\[ \t]*$/, '')).join('\n');
+        let afterName = combined.slice(nameStartInRest + name.length);
+        let params: string | undefined;
+        if (afterName.startsWith('(')) {
+          const close = afterName.indexOf(')');
+          if (close >= 0) {
+            params = afterName.slice(1, close).trim();
+            afterName = afterName.slice(close + 1);
+          }
+        }
+        const body = afterName.trim();
+        definitions.push({
+          name, line: li + 1, column, endColumn: column + name.length,
+          start: lineStart + nameStartInRaw, end: lineStart + nameStartInRaw + name.length,
+          ...(params !== undefined ? { params } : {}),
+          body,
+        });
+      }
+      for (let ci = 0; ci < consumed; ci += 1) out += blank(lines[li + ci]);
+      li += consumed - 1;
       continue;
     }
     out += active ? line : blank(line);
@@ -394,7 +495,12 @@ export function preprocessVerilog(text: string, defines: Set<string>): string {
       }
     }
   }
-  return out;
+  return { text: out, definitions, directiveRefs };
+}
+
+/** Expand simple `define/undef/ifdef/ifndef/elsif/else/endif conditionals while preserving offsets. */
+export function preprocessVerilog(text: string, defines: Set<string>): string {
+  return preprocessVerilogDetailed(text, defines).text;
 }
 
 export function buildProjectIndex(files: { path: string; text: string }[], options: BuildIndexOptions = {}): ProjectIndex {
@@ -420,10 +526,57 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
     start: tok.start, end: tok.end, moduleName, role, ...extra,
   });
 
-  for (const source of files) {
+  const prepared = files.map(source => {
+    const result = preprocessVerilogDetailed(source.text, new Set(projectDefines));
+    return { source, result, tokens: lexVerilog(result.text) };
+  });
+
+  // Index project macros first so references in all files and `ifdef directives resolve.
+  const macroKeys = new Set<string>();
+  for (const { source, result } of prepared) {
+    for (const def of result.definitions) {
+      const key = `macro:${def.name}`;
+      macroKeys.add(key);
+      if (!index.symbols.has(key)) {
+        const symbol: SymbolInfo = {
+          key, kind: 'macro', name: def.name, moduleName: '', file: source.path,
+          line: def.line, column: def.column, endColumn: def.endColumn,
+          detail: '预处理器宏', macroParams: def.params, macroBody: def.body,
+        };
+        index.symbols.set(key, symbol);
+      }
+    }
+  }
+  for (const { source, result, tokens } of prepared) {
     const file = source.path;
-    const defines = new Set(projectDefines);
-    const tokens = lexVerilog(preprocessVerilog(source.text, defines));
+    for (const def of result.definitions) {
+      addOccurrence({
+        name: def.name, file, line: def.line, column: def.column, endColumn: def.endColumn,
+        start: def.start, end: def.end, moduleName: '', role: 'decl', targetKey: `macro:${def.name}`,
+      });
+    }
+    for (const ref of result.directiveRefs) {
+      const key = `macro:${ref.name}`;
+      if (!macroKeys.has(key)) continue;
+      addOccurrence({
+        name: ref.name, file, line: ref.line, column: ref.column, endColumn: ref.endColumn,
+        start: ref.start, end: ref.end, moduleName: '', role: 'ref', targetKey: key,
+      });
+    }
+    for (const tok of tokens) {
+      if (tok.kind !== 'directive') continue;
+      const name = tok.text.slice(1);
+      const key = `macro:${name}`;
+      if (!macroKeys.has(key)) continue;
+      addOccurrence({
+        name, file, line: tok.line, column: tok.column + 1, endColumn: tok.column + 1 + name.length,
+        start: tok.start + 1, end: tok.start + 1 + name.length, moduleName: '', role: 'ref', targetKey: key,
+      });
+    }
+  }
+
+  for (const { source, tokens } of prepared) {
+    const file = source.path;
     let cursor = 0;
     while (cursor < tokens.length) {
       // Find next module / macromodule keyword.

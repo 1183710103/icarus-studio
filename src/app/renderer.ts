@@ -188,6 +188,15 @@ function setupMonaco(): void {
           detail: '项目模块', range,
         });
       }
+      for (const symbol of verilogIndex.symbols.values()) {
+        if (symbol.kind !== 'macro') continue;
+        suggestions.push({
+          label: '`' + symbol.name, kind: monaco.languages.CompletionItemKind.Constant,
+          insertText: '`' + symbol.name,
+          detail: symbol.macroParams !== undefined ? `宏(${symbol.macroParams})` : '项目宏',
+          range,
+        });
+      }
       const rel = model.uri.path.replace(/^\//, '');
       for (const symbol of fileSymbolsForCompletion(rel, position.lineNumber)) {
         suggestions.push({
@@ -3401,7 +3410,8 @@ function bindStimulusPanel(): void {
 const KIND_LABELS: Record<SymbolKind, string> = {
   module: '模块', port: '端口', wire: '线网 (wire)', reg: '寄存器 (reg)', integer: '整数',
   genvar: '生成变量 (genvar)', time: '时间变量', real: '实数', event: '事件',
-  parameter: '参数', localparam: '局部参数', instance: '实例', function: '函数', task: '任务', other: '符号',
+  parameter: '参数', localparam: '局部参数', instance: '实例', function: '函数', task: '任务',
+  macro: '预处理器宏', other: '符号',
 };
 
 function directionZh(direction: string | undefined): string {
@@ -3433,7 +3443,7 @@ function completionKindForSymbol(symbol: SymbolInfo): monaco.languages.Completio
     case 'module': return monaco.languages.CompletionItemKind.Module;
     case 'instance': return monaco.languages.CompletionItemKind.Variable;
     case 'function': case 'task': return monaco.languages.CompletionItemKind.Function;
-    case 'parameter': case 'localparam': return monaco.languages.CompletionItemKind.Constant;
+    case 'parameter': case 'localparam': case 'macro': return monaco.languages.CompletionItemKind.Constant;
     default: return monaco.languages.CompletionItemKind.Variable;
   }
 }
@@ -3578,20 +3588,31 @@ function registerLanguageProviders(): void {
       } else if (occ.targetKey) {
         const symbol = verilogIndex.symbols.get(occ.targetKey);
         if (!symbol) return null;
-        lines.push(`**${KIND_LABELS[symbol.kind] ?? symbol.kind}** \`${symbol.name}\``);
-        lines.push('');
-        const details: string[] = [];
-        if (symbol.kind === 'port' || symbol.direction) {
-          details.push(`方向：${directionZh(symbol.direction) || '—'}`);
-          if (symbol.detail) details.push(`类型：${symbol.detail}`);
-        } else if (symbol.detail) {
-          details.push(`说明：${symbol.detail}`);
+        if (symbol.kind === 'macro') {
+          lines.push(`**预处理器宏** \`${symbol.name}\``);
+          lines.push('');
+          if (symbol.macroParams !== undefined) lines.push(`参数：\`(${symbol.macroParams})\``);
+          lines.push('替换为：');
+          lines.push('```verilog');
+          lines.push(symbol.macroBody || '（空）');
+          lines.push('```');
+          lines.push(`定义：${symbol.file}:${symbol.line}`);
+        } else {
+          lines.push(`**${KIND_LABELS[symbol.kind] ?? symbol.kind}** \`${symbol.name}\``);
+          lines.push('');
+          const details: string[] = [];
+          if (symbol.kind === 'port' || symbol.direction) {
+            details.push(`方向：${directionZh(symbol.direction) || '—'}`);
+            if (symbol.detail) details.push(`类型：${symbol.detail}`);
+          } else if (symbol.detail) {
+            details.push(`说明：${symbol.detail}`);
+          }
+          if (symbol.rangeText) details.push(`范围：\`${symbol.rangeText}\``);
+          if (symbol.signed !== undefined) details.push(symbol.signed ? '有符号' : '无符号');
+          if (symbol.kind !== 'module') details.push(`所属模块：\`${symbol.moduleName}\``);
+          if (details.length) { lines.push(details.join(' · ')); lines.push(''); }
+          lines.push(`定义：${symbol.file}:${symbol.line}`);
         }
-        if (symbol.rangeText) details.push(`范围：\`${symbol.rangeText}\``);
-        if (symbol.signed !== undefined) details.push(symbol.signed ? '有符号' : '无符号');
-        if (symbol.kind !== 'module') details.push(`所属模块：\`${symbol.moduleName}\``);
-        if (details.length) { lines.push(details.join(' · ')); lines.push(''); }
-        lines.push(`定义：${symbol.file}:${symbol.line}`);
       } else {
         lines.push(`未在项目索引中找到 \`${occ.name}\` 的声明`);
       }
@@ -3659,7 +3680,12 @@ function registerLanguageProviders(): void {
       if (targetKey.startsWith('mod:') && verilogIndex.modules.has(newName)) {
         throw new Error(`模块名“${newName}”已存在`);
       }
-      if (oldSymbol && oldSymbol.kind !== 'module') {
+      if (targetKey.startsWith('macro:')) {
+        const newKey = `macro:${newName}`;
+        if (newKey !== targetKey && verilogIndex.symbols.has(newKey)) {
+          throw new Error(`宏“${newName}”已存在`);
+        }
+      } else if (oldSymbol && oldSymbol.kind !== 'module') {
         const targetModule = verilogIndex.modules.get(oldSymbol.moduleName);
         if (targetModule && targetModule.symbols.has(`sym:${oldSymbol.moduleName}#${newName}`)) {
           throw new Error(`模块“${oldSymbol.moduleName}”中已存在符号“${newName}”`);
