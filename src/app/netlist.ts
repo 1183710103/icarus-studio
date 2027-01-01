@@ -6,13 +6,14 @@
  */
 import {
   compile, formatValue as formatDesignValue, parseValue as parseDesignValue, logicState,
-  type Design, type Part, type Radix as DesignRadix, type Scope, type Signal,
+  type Design, type Part, type Radix as DesignRadix, type Scope, type Signal, type Vector,
 } from '../design';
 import { Schematic, defaultPalette } from '../schematic';
 import { criticalPath } from '../critical-path';
 import { errorMessage, translate, type Message } from '../i18n';
 import type { Frame, Request } from '../sim-worker';
 import type { Netlist } from '../protocol';
+import type { Deposit, Memory } from '../memory';
 import type { ProjectData, SynthResult, SynthStats, TimingSettings } from './protocol';
 import { defaultDelay } from '../simulation';
 import { formatTimePs } from './vcd';
@@ -87,6 +88,12 @@ export class NetlistController {
   private criticalLevels: number | undefined;
   private selectedPart: Part | null = null;
   private selectedSignal: Signal | null = null;
+  private memoryDeposits: Deposit[] = [];
+  private selectedMemoryId = '';
+  private memoryPage = 0;
+  private memorySelectedAddress: number | null = null;
+  private memoryRadix: DesignRadix = 'hex';
+  private readonly memoryPageSize = 32;
   private criticalEnabled = false;
   private needsFitOnShow = false;
 
@@ -259,16 +266,21 @@ export class NetlistController {
 
   private bindSideTabs(): void {
     document.querySelectorAll<HTMLButtonElement>('.netlist-side-tab').forEach(btn => {
-      btn.onclick = () => this.selectSideTab(btn.dataset.netSide === 'signal' ? 'signal' : 'stats');
+      btn.onclick = () => {
+        const side = btn.dataset.netSide;
+        this.selectSideTab(side === 'signal' ? 'signal' : side === 'memory' ? 'memory' : 'stats');
+      };
     });
   }
 
-  private selectSideTab(tab: 'stats' | 'signal'): void {
+  private selectSideTab(tab: 'stats' | 'signal' | 'memory'): void {
     document.querySelectorAll<HTMLButtonElement>('.netlist-side-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.netSide === tab);
     });
     byId('netlist-side-stats').hidden = tab !== 'stats';
     byId('netlist-side-signal').hidden = tab !== 'signal';
+    byId('netlist-side-memory').hidden = tab !== 'memory';
+    if (tab === 'memory') this.renderMemoryPanel();
   }
 
   clear(): void {
@@ -284,6 +296,10 @@ export class NetlistController {
     this.simulationError = '';
     this.selectedPart = null;
     this.selectedSignal = null;
+    this.memoryDeposits = [];
+    this.selectedMemoryId = '';
+    this.memoryPage = 0;
+    this.memorySelectedAddress = null;
     this.scopes = [];
     this.signalsById.clear();
     this.interactive = false;
@@ -298,6 +314,7 @@ export class NetlistController {
     byId('netlist-breadcrumb').replaceChildren();
     byId('netlist-side-stats').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
     byId('netlist-side-signal').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
+    byId('netlist-side-memory').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
     byId('netlist-status').textContent = '尚未综合';
     byId('netlist-status').className = 'netlist-status';
     const host = byId('schematic');
@@ -332,9 +349,15 @@ export class NetlistController {
       this.options.notify(`网表 JSON 解析失败：${(error as Error).message}`, 'error');
       return false;
     }
+    let source: Netlist | undefined;
+    if (result.sourceJson) {
+      try {
+        source = JSON.parse(result.sourceJson) as Netlist;
+      } catch { source = undefined; }
+    }
     let design: Design;
     try {
-      design = compile(parsed as Netlist, result.top);
+      design = compile(parsed as Netlist, result.top, source ?? parsed as Netlist);
     } catch (error) {
       this.options.notify(`网表编译失败：${errorText(error)}`, 'error');
       this.options.log(`[网表] 编译失败：${errorText(error)}\n`, 'stderr');
@@ -357,6 +380,11 @@ export class NetlistController {
     this.cursor = 0;
     this.selectedPart = null;
     this.selectedSignal = null;
+    this.memoryDeposits = [];
+    this.selectedMemoryId = '';
+    this.memoryPage = 0;
+    this.memorySelectedAddress = null;
+    this.memoryRadix = 'hex';
     this.scopes = [design.root];
     this.signalsById.clear();
     for (const signal of design.signals) this.signalsById.set(signal.id, signal);
@@ -379,6 +407,7 @@ export class NetlistController {
     byId('netlist-play').textContent = '播放';
     this.renderStats();
     this.renderSignalDetailPlaceholder();
+    this.renderMemoryPanel();
     this.selectSideTab('stats');
     byId('netlist-side-stats').scrollTop = 0;
 
@@ -484,6 +513,7 @@ export class NetlistController {
     const values = this.frame?.values ?? [];
     this.schematic.update(values, this.palette, signal => signal.width === 1 ? 'bin' : 'hex', '');
     this.updateSelectedValue();
+    this.updateMemoryValues();
     if (this.interactive && this.frame && this.frame.computed >= this.endTicks) {
       if (!this.simulationError) this.setNetlistStatus('快速仿真就绪', 'ok');
     }
@@ -648,6 +678,207 @@ export class NetlistController {
       container.append(makeEl('div', 'netlist-empty',
         '左侧电路图可点击输入端口翻转电平（单位输入左键直接翻转，多位输入在「选中项」中修改）。时间轴按 1 ns 时钟周期、100 ns 窗口计算，点击「播放」自动推进。'));
     }
+  }
+
+  private memorySize(memory: Memory): number {
+    return memory.initial.length || memory.words.length || 0;
+  }
+
+  private memoryAddressText(memory: Memory, offset: number): string {
+    const address = memory.start + offset;
+    return address >= 0 ? `0x${address.toString(16).toUpperCase()}` : String(address);
+  }
+
+  private memoryWordAt(memory: Memory, offset: number): Vector | null {
+    if (!memory.native) return memory.initial[offset] ?? Array(memory.width).fill('x');
+    if (!this.frame || this.frame.cursor !== this.cursor || this.frame.computed < this.cursor) return null;
+    const change = this.frame.memory?.get(memory.id)?.get(offset);
+    if (change) return change.value;
+    return memory.initial[offset] ?? Array(memory.width).fill('x');
+  }
+
+  private renderMemoryPanel(): void {
+    const container = byId('netlist-side-memory');
+    container.replaceChildren();
+    if (!this.design) {
+      container.append(makeEl('div', 'netlist-empty', '尚未综合。'));
+      return;
+    }
+    const memories = this.design.memories ?? [];
+    if (!memories.length) {
+      container.append(makeEl('div', 'netlist-empty', '当前综合结果中没有存储器。'));
+      return;
+    }
+    if (!this.selectedMemoryId || !memories.some(m => m.id === this.selectedMemoryId)) {
+      this.selectedMemoryId = (memories.find(m => m.native) ?? memories[0]).id;
+      this.memoryPage = 0;
+      this.memorySelectedAddress = null;
+    }
+    const memory = memories.find(m => m.id === this.selectedMemoryId) ?? memories[0];
+    const size = this.memorySize(memory);
+    const pageCount = Math.max(1, Math.ceil(size / this.memoryPageSize));
+    this.memoryPage = Math.max(0, Math.min(pageCount - 1, this.memoryPage));
+
+    const header = makeEl('div', 'memory-header');
+    header.append(makeEl('div', 'memory-title', '存储器查看 / 编辑'));
+    header.append(makeEl('div', 'netlist-empty',
+      '显示 QIS 快速仿真中存储器的当前字值；修改会在当前光标时刻写入并保持。'));
+
+    const toolbar = makeEl('div', 'memory-toolbar');
+    const select = makeEl('select', 'select memory-select') as HTMLSelectElement;
+    for (const item of memories) {
+      const opt = document.createElement('option');
+      opt.value = item.id;
+      const kind = item.native ? (item.rom ? 'ROM' : 'RAM') : '展开/只读';
+      opt.textContent = `${item.label} · ${item.width}×${this.memorySize(item)} · ${kind}`;
+      select.append(opt);
+    }
+    select.value = memory.id;
+    select.onchange = () => {
+      this.selectedMemoryId = select.value;
+      this.memoryPage = 0;
+      this.memorySelectedAddress = null;
+      this.renderMemoryPanel();
+    };
+    const radix = makeEl('select', 'select memory-radix') as HTMLSelectElement;
+    for (const [value, label] of [['hex', 'HEX'], ['bin', 'BIN'], ['uint', 'DEC'], ['int', 'SDEC']]) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      radix.append(opt);
+    }
+    radix.value = this.memoryRadix;
+    radix.onchange = () => {
+      this.memoryRadix = radix.value as DesignRadix;
+      this.renderMemoryPanel();
+    };
+    toolbar.append(select, radix);
+    const meta = makeEl('div', 'memory-meta');
+    const rangeStart = memory.start;
+    const rangeEnd = memory.start + Math.max(0, size - 1);
+    const kind = memory.native ? (memory.rom ? 'ROM' : 'RAM') : '已展开/只读';
+    meta.textContent = `${memory.label} · 位宽 ${memory.width} · 深度 ${size} · 地址 ${this.memoryAddressText(memory, 0)} ~ ${rangeEnd >= 0 ? '0x' + rangeEnd.toString(16).toUpperCase() : rangeEnd} · ${kind}${this.interactive ? '' : '（交互仿真已关闭）'}`;
+
+    const pager = makeEl('div', 'memory-pager');
+    const prev = makeEl('button', 'btn small', '上一页') as HTMLButtonElement;
+    prev.type = 'button';
+    prev.disabled = this.memoryPage <= 0;
+    prev.onclick = () => { this.memoryPage -= 1; this.renderMemoryPanel(); };
+    const pageLabel = makeEl('span', 'memory-page-label',
+      `第 ${this.memoryPage + 1} / ${pageCount} 页 · 地址 ${this.memoryAddressText(memory, this.memoryPage * this.memoryPageSize)} 起`);
+    const next = makeEl('button', 'btn small', '下一页') as HTMLButtonElement;
+    next.type = 'button';
+    next.disabled = this.memoryPage >= pageCount - 1;
+    next.onclick = () => { this.memoryPage += 1; this.renderMemoryPanel(); };
+    pager.append(prev, pageLabel, next);
+
+    const grid = makeEl('div', 'memory-grid');
+    const startOffset = this.memoryPage * this.memoryPageSize;
+    const endOffset = Math.min(size, startOffset + this.memoryPageSize);
+    for (let offset = startOffset; offset < endOffset; offset += 1) {
+      const value = this.memoryWordAt(memory, offset);
+      const cell = makeEl('button', 'memory-cell' + (this.memorySelectedAddress === offset ? ' selected' : '')) as HTMLButtonElement;
+      cell.type = 'button';
+      cell.dataset.address = String(offset);
+      cell.dataset.memoryId = memory.id;
+      cell.title = `地址 ${this.memoryAddressText(memory, offset)}（十进制 ${memory.start + offset}）`;
+      const addr = makeEl('span', 'memory-cell-addr', this.memoryAddressText(memory, offset));
+      const val = makeEl('span', 'memory-cell-value', value ? formatDesignValue(value, this.memoryRadix) : '…');
+      cell.append(addr, val);
+      cell.onclick = () => {
+        this.memorySelectedAddress = offset;
+        this.renderMemoryPanel();
+      };
+      grid.append(cell);
+    }
+
+    container.append(header, toolbar, meta, pager, grid);
+    if (startOffset >= size) {
+      container.append(makeEl('div', 'netlist-empty', '该地址范围为空。'));
+    }
+
+    const detail = makeEl('div', 'memory-detail');
+    const selected = this.memorySelectedAddress;
+    if (selected === null || selected < 0 || selected >= size) {
+      detail.append(makeEl('div', 'netlist-empty', '点击上方存储字可查看或修改该地址的值。'));
+    } else {
+      detail.append(makeEl('div', 'memory-detail-title',
+        `地址 ${this.memoryAddressText(memory, selected)}（十进制 ${memory.start + selected}）`));
+      const current = this.memoryWordAt(memory, selected);
+      const currentLine = makeEl('div', 'netlist-detail-meta');
+      currentLine.append('当前值：');
+      const code = makeEl('code', '', current ? formatDesignValue(current, this.memoryRadix) : '—（计算中）');
+      code.id = 'netlist-memory-current';
+      currentLine.append(code);
+      detail.append(currentLine);
+      const writable = !!memory.native && !!memory.writable[selected] && !memory.rom;
+      if (writable && this.interactive && !this.simulationError) {
+        detail.append(makeEl('div', 'netlist-detail-section', `写入新值（在 ${formatTimePs(this.cursor * STEP_PS)} 写入并保持）`));
+        const row = makeEl('div', 'netlist-value-row');
+        const input = makeEl('input', 'text-input memory-edit-input') as HTMLInputElement;
+        input.spellcheck = false;
+        input.autocomplete = 'off';
+        input.value = current ? formatDesignValue(current, this.memoryRadix) : '';
+        const apply = makeEl('button', 'btn small primary', '写入') as HTMLButtonElement;
+        apply.type = 'button';
+        const errorLine = makeEl('div', 'detail-error');
+        apply.onclick = () => {
+          errorLine.textContent = '';
+          try {
+            const bits = parseDesignValue(input.value.trim(), memory.width, this.memoryRadix);
+            this.postMemoryEdit(memory, selected, bits);
+            this.options.notify(`已写入存储器 ${memory.label}[${this.memoryAddressText(memory, selected)}]`, 'success');
+          } catch (error) {
+            errorLine.textContent = errorText(error);
+          }
+        };
+        input.addEventListener('keydown', event => {
+          if (event.key === 'Enter') { event.preventDefault(); apply.click(); }
+        });
+        row.append(input, apply);
+        detail.append(row, errorLine);
+      } else {
+        const reason = !memory.native ? '该存储器在当前网表中已展开/映射，只能查看初始值。'
+          : memory.rom ? 'ROM 为只读存储器。'
+            : !memory.writable[selected] ? '该地址不可写（可能由多个驱动或非寄存器存储单元组成）。'
+              : !this.interactive ? '当前设计规模较大，交互快速仿真已关闭。'
+                : '快速仿真不可用，无法写入。';
+        detail.append(makeEl('div', 'netlist-detail-meta', reason));
+      }
+    }
+    container.append(detail);
+  }
+
+  private updateMemoryValues(): void {
+    const container = document.getElementById('netlist-side-memory');
+    if (!container || !this.design || !this.selectedMemoryId) return;
+    const memory = (this.design.memories ?? []).find(m => m.id === this.selectedMemoryId);
+    if (!memory) return;
+    const cells = container.querySelectorAll<HTMLElement>('.memory-cell');
+    cells.forEach(cell => {
+      const offset = Number(cell.dataset.address);
+      const value = this.memoryWordAt(memory, offset);
+      const valEl = cell.querySelector<HTMLElement>('.memory-cell-value');
+      if (valEl) valEl.textContent = value ? formatDesignValue(value, this.memoryRadix) : '…';
+    });
+    if (this.memorySelectedAddress !== null) {
+      const current = this.memoryWordAt(memory, this.memorySelectedAddress);
+      const code = document.getElementById('netlist-memory-current');
+      if (code && current) code.textContent = formatDesignValue(current, this.memoryRadix);
+      const input = container.querySelector<HTMLInputElement>('.memory-edit-input');
+      if (input && current && document.activeElement !== input) {
+        input.value = formatDesignValue(current, this.memoryRadix);
+      }
+    }
+  }
+
+  private postMemoryEdit(memory: Memory, offset: number, value: Vector): void {
+    if (!this.interactive || this.simulationError) return;
+    const event: Deposit = { id: memory.id, index: offset, time: this.cursor, value };
+    this.memoryDeposits = this.memoryDeposits.filter(item =>
+      !(item.id === event.id && item.index === event.index && item.time === event.time));
+    this.memoryDeposits.push(event);
+    this.sendRequest({ type: 'deposits', events: this.memoryDeposits });
   }
 
   private renderSignalDetailPlaceholder(): void {

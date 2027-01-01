@@ -228,6 +228,8 @@ export interface SynthResult {
   log: string;
   diagnostics: Diagnostic[];
   netlistJson?: string;
+  /** Optional pre-memory-mapping netlist used to recover memory metadata for QIS. */
+  sourceJson?: string;
   top?: string;
   stats?: SynthStats;
   error?: string;

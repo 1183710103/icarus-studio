@@ -104,6 +104,10 @@ export async function runSynthesis(project: ProjectData, yosysPath: string, req:
         error: '综合脚本没有生成 design.json（需要 write_json design.json）',
       };
     }
+    let sourceJson: string | undefined;
+    try {
+      sourceJson = await fs.readFile(path.join(overlay.root, '.ivstudio_source.json'), 'utf8');
+    } catch { /* optional: only templates that retain memories emit this file */ }
     let stats;
     let log = result.log;
     try {
@@ -111,7 +115,7 @@ export async function runSynthesis(project: ProjectData, yosysPath: string, req:
     } catch (error) {
       log += `\n[提示] 无法计算资源统计：${(error as Error).message}\n`;
     }
-    return { ok: true, log, diagnostics, netlistJson, top, stats };
+    return { ok: true, log, diagnostics, netlistJson, top, stats, ...(sourceJson ? { sourceJson } : {}) };
   } finally {
     await overlay.cleanup();
   }

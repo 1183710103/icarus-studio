@@ -12,6 +12,7 @@ export interface SynthTemplate {
 
 export const SYNTH_TEMPLATES: SynthTemplate[] = [
   { id: 'rtl-debug', label: 'RTL · 信号调试', description: '保留层次与可读的 RTL 运算单元，保留源码信号名，适合对照源码调试。' },
+  { id: 'rtl-mem', label: 'RTL · 保留存储器', description: '保留 $mem 存储器单元不展开为触发器，适合在 QIS 中查看与编辑 RAM/ROM。' },
   { id: 'rtl-opt', label: 'RTL · 深度优化', description: '执行 memory_map 与 opt -full，简化组合逻辑，但仍保留 RTL 运算单元。' },
   { id: 'gate-std', label: '门级 · 标准综合（无 ABC）', description: '执行 synth -noabc -nofsm，映射为内部逻辑门与触发器，适合快速网表仿真。' },
   { id: 'gate-abc', label: '门级 · ABC 映射', description: '执行 synth -nofsm（含 ABC），映射为 ABC 优化后的门级网表。' },
@@ -42,6 +43,8 @@ export interface SynthesisScriptInputs {
 /** Commands after hierarchy for each built-in template. */
 export function templateCommands(template: string): string[] {
   switch (template) {
+    case 'rtl-mem':
+      return ['proc', 'write_json .ivstudio_source.json', 'opt -keepdc', 'memory_collect', 'opt -keepdc', 'check', 'stat'];
     case 'rtl-opt':
       return ['proc', 'memory_map', 'opt -full'];
     case 'gate-std':

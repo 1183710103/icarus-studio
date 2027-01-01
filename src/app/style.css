@@ -1330,3 +1330,38 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .ref-badge.missing { color: #ffd699; border-color: #6b5430; }
 .ref-badge.width { color: #d2b8ff; border-color: #5f4b8f; }
 .ref-note { color: var(--muted-2); font-size: 11px; margin-top: 2px; }
+
+/* ---------- netlist memory viewer ---------- */
+
+.memory-header { padding: 10px 12px 4px; display: flex; flex-direction: column; gap: 4px; }
+.memory-title { font-size: 12px; font-weight: 600; color: #dbe8f6; }
+.memory-toolbar { display: flex; gap: 6px; padding: 4px 12px; align-items: center; }
+.memory-select { flex: 1; min-width: 0; height: 25px; font-size: 11.5px; }
+.memory-radix { width: 68px; flex: none; height: 25px; font-size: 11.5px; }
+.memory-meta { padding: 2px 12px 6px; color: var(--muted-2); font-size: 11px; line-height: 1.45; word-break: break-all; }
+.memory-pager { display: flex; align-items: center; gap: 6px; padding: 4px 12px; }
+.memory-page-label { flex: 1; min-width: 0; color: var(--muted); font-size: 11px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px 12px 8px; }
+.memory-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: #0f1620;
+  color: #cfe0f5;
+  cursor: pointer;
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.memory-cell:hover { border-color: #3a506a; background: #162231; }
+.memory-cell.selected { border-color: var(--accent); background: rgba(90, 233, 189, 0.12); color: #eafff9; }
+.memory-cell-addr { color: var(--muted); font-size: 9.5px; }
+.memory-cell-value { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-detail { border-top: 1px solid var(--border-soft); padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+.memory-detail-title { font-size: 12px; color: #e3eefb; font-family: var(--font-mono); }
+.memory-edit-input { flex: 1; min-width: 0; height: 26px; font-size: 11.5px; }

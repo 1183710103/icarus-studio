@@ -13,7 +13,7 @@ import {
 import { runSynthesis } from '../src/app/synthesis-run';
 import { loadProject } from '../src/app/project';
 import { resolveToolchain } from '../src/app/toolchain';
-import { compile } from '../src/design';
+import { compile, formatValue as formatDesignValue, parseValue as parseDesignValue } from '../src/design';
 import { Simulation } from '../src/simulation';
 import type { Netlist } from '../src/protocol';
 
@@ -250,6 +250,47 @@ endmodule
       assert.ok(result.stats && result.stats.cells > 2, JSON.stringify(result.stats));
       // gate-abc uses ABC; make sure the generated log shows ABC ran.
       assert.match(result.log, /Executing ABC/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('runSynthesis: rtl-mem keeps memory cells and source metadata for QIS memory viewer', async () => {
+    const ram = `module ram(input clk, input we, input [1:0] addr, input [7:0] din, output [7:0] dout);
+  reg [7:0] mem [0:3];
+  initial begin
+    mem[0] = 8'h12;
+    mem[1] = 8'h34;
+    mem[2] = 8'h56;
+    mem[3] = 8'h78;
+  end
+  always @(posedge clk) if (we) mem[addr] <= din;
+  assign dout = mem[addr];
+endmodule
+`;
+    const { dir, project } = await makeProject({ 'rtl/ram.v': ram });
+    try {
+      const result = await runSynthesis(project, toolchain.yosys, { buffers: [], template: 'rtl-mem', script: '', top: 'ram' });
+      assert.equal(result.ok, true, result.error + '\n' + result.log.slice(-1200));
+      assert.ok(result.sourceJson, 'rtl-mem should emit .ivstudio_source.json');
+      const netlist = JSON.parse(result.netlistJson!) as Netlist;
+      const source = JSON.parse(result.sourceJson!) as Netlist;
+      const design = compile(netlist, 'ram', source);
+      const memory = design.memories!.find(m => m.name === 'mem');
+      assert.ok(memory, JSON.stringify(design.memories));
+      assert.ok(memory!.native);
+      assert.equal(memory!.width, 8);
+      assert.equal(memory!.initial.length, 4);
+      assert.equal(formatDesignValue(memory!.initial[0], 'hex'), '12');
+      assert.equal(formatDesignValue(memory!.initial[3], 'hex'), '78');
+      assert.ok(memory!.writable[2]);
+
+      const sim = new Simulation(design, { end: 20, period: 10 });
+      sim.setDelays(Object.fromEntries(design.cells.map(c => [c.type, 0])));
+      sim.replaceDeposits([{ id: memory!.id, index: 2, time: 0, value: parseDesignValue('AA', 8, 'hex') }]);
+      sim.advance(20);
+      const words = sim.memoryAt(20)!.get(memory!.id)!;
+      assert.equal(formatDesignValue(words.get(2)!.value, 'hex'), 'AA');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
