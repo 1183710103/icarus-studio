@@ -157,6 +157,99 @@ async function main(): Promise<void> {
     assert.equal(isValidIdentifier('1abc'), false);
   });
 
+  await test('index: preprocessor conditionals/defines and function/task local scopes', () => {
+    const text = `\`timescale 1ns/1ps
+\`define LOCAL_FLAG 1
+module cond(input wire clk, output wire y);
+  wire shared;
+\`ifdef FAST
+  wire fast_sig;
+\`else
+  wire slow_sig;
+\`endif
+\`ifdef LOCAL_FLAG
+  wire local_flag_sig;
+\`else
+  wire local_flag_off;
+\`endif
+\`ifndef NO_EXTRA
+  wire extra_sig;
+\`elsif OTHER
+  wire other_sig;
+\`else
+  wire fallback_sig;
+\`endif
+  function [7:0] f1;
+    input [7:0] fn_arg1;
+    reg [7:0] fn_local1;
+    integer i;
+    begin
+      fn_local1 = fn_arg1 + shared;
+      i = 0;
+      f1 = fn_local1;
+    end
+  endfunction
+  function [7:0] f2(input [7:0] fn_arg2, input [3:0] mode);
+    reg [7:0] fn_local2;
+    integer i;
+    begin
+      fn_local2 = fn_arg2 + mode;
+      i = 1;
+      f2 = fn_local2;
+    end
+  endfunction
+  task t1(input [7:0] task_arg);
+    reg [7:0] task_local;
+    begin
+      task_local = task_arg;
+    end
+  endtask
+  assign y = shared;
+endmodule
+`;
+    const withDefines = buildProjectIndex([{ path: 'cond.v', text }], { defines: ['FAST'] });
+    const names = new Set([...withDefines.symbols.values()].map(s => s.name));
+    assert.ok(names.has('fast_sig'));
+    assert.ok(!names.has('slow_sig'));
+    assert.ok(names.has('local_flag_sig')); // defined with `define inside the file
+    assert.ok(!names.has('local_flag_off'));
+    assert.ok(names.has('extra_sig'));
+    assert.ok(!names.has('other_sig') && !names.has('fallback_sig'));
+
+    const noFast = buildProjectIndex([{ path: 'cond.v', text }], { defines: ['NO_EXTRA'] });
+    const names2 = new Set([...noFast.symbols.values()].map(s => s.name));
+    assert.ok(names2.has('slow_sig') && !names2.has('fast_sig'));
+    assert.ok(!names2.has('extra_sig'));
+    assert.ok(names2.has('fallback_sig'));
+
+    // Function/task declarations and local scoped references.
+    const idx = withDefines;
+    assert.equal(idx.symbols.get('sym:cond#f1')?.kind, 'function');
+    assert.equal(idx.symbols.get('sym:cond#f2')?.kind, 'function');
+    assert.equal(idx.symbols.get('sym:cond#t1')?.kind, 'task');
+    for (const name of ['fn_arg1', 'fn_local1', 'fn_arg2', 'mode', 'fn_local2', 'task_arg', 'task_local']) {
+      const occs = idx.occurrences.filter(o => o.name === name && o.targetKey);
+      assert.ok(occs.some(o => o.role === 'decl'), `decl ${name}`);
+      assert.ok(occs.some(o => o.role === 'ref'), `ref ${name}`);
+      assert.ok(!occs.some(o => o.targetKey === `sym:cond#${name}`), `local should not use module key: ${name}`);
+    }
+    // Same local name in two functions resolves to distinct scoped symbols.
+    const intDecls = idx.occurrences.filter(o => o.name === 'i' && o.role === 'decl');
+    assert.equal(intDecls.length, 2);
+    assert.notEqual(intDecls[0].targetKey, intDecls[1].targetKey);
+    const iRefs = idx.occurrences.filter(o => o.name === 'i' && o.role === 'ref');
+    assert.equal(new Set(iRefs.map(o => o.targetKey)).size, 2);
+    // Module signals referenced inside a function still resolve to the module symbol.
+    const sharedRefs = idx.occurrences.filter(o => o.name === 'shared' && o.role === 'ref' && o.targetKey === 'sym:cond#shared');
+    assert.ok(sharedRefs.length >= 2, JSON.stringify(sharedRefs));
+    // Cursor lookup inside a function returns the scoped local key.
+    const line = text.split('\n').findIndex(l => l.includes('fn_local1 = fn_arg1')) + 1;
+    const col = text.split('\n')[line - 1].indexOf('fn_arg1') + 2;
+    const occ = findOccurrenceAt(idx, 'cond.v', line, col);
+    assert.equal(occ?.name, 'fn_arg1');
+    assert.ok(occ?.targetKey?.includes('f1'));
+  });
+
   await test('index tolerates incomplete/editing code without throwing', () => {
     const bad = buildProjectIndex([
       { path: 'a.v', text: 'module a(input wire clk, output reg [7:0] q);\n  always @(posedge clk) q <= ' },

@@ -945,6 +945,7 @@ async function saveSettingsDialog(event: Event): Promise<void> {
     renderProject();
     $dialog('settings-dialog').close();
     showToast('项目设置已保存', 'success');
+    void refreshProjectIndex();
     void runCheck(false);
   } catch (error) {
     showToast(`保存设置失败：${errorText(error)}`, 'error');
@@ -2926,7 +2927,7 @@ function scheduleIndexRebuild(): void {
 function rebuildIndexNow(): void {
   for (const doc of docs.values()) indexTexts.set(doc.relPath, doc.model.getValue());
   if (!indexTexts.size) { verilogIndex = buildProjectIndex([]); return; }
-  verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })));
+  verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })), { defines: project?.config.defines ?? [] });
 }
 
 async function refreshProjectIndex(): Promise<void> {
@@ -2948,7 +2949,7 @@ async function refreshProjectIndex(): Promise<void> {
   for (const entry of entries) if (entry) map.set(entry.path, entry.text);
   for (const doc of docs.values()) map.set(doc.relPath, doc.model.getValue());
   indexTexts = map;
-  verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })));
+  verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })), { defines: project.config.defines });
 }
 
 async function ensureDocLoaded(relPath: string): Promise<boolean> {

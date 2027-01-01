@@ -322,13 +322,93 @@ function symbolKey(moduleName: string, name: string): string {
   return `sym:${moduleName}#${name}`;
 }
 
-export function buildProjectIndex(files: { path: string; text: string }[]): ProjectIndex {
+export interface BuildIndexOptions {
+  /** Preprocessor macro names enabled for the project (e.g. config.defines). */
+  defines?: string[];
+}
+
+/** Expand simple `define/undef/ifdef/ifndef/elsif/else/endif conditionals while preserving offsets. */
+export function preprocessVerilog(text: string, defines: Set<string>): string {
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const stack: { parentActive: boolean; branchTaken: boolean }[] = [];
+  let active: boolean = true;
+  let blockComment = false;
+  let out = '';
+  const blank = (line: string) => line.replace(/[^\r\n]/g, ' ');
+  for (const line of lines) {
+    const raw = line.replace(/\r?\n$/, '');
+    const match = !blockComment ? /^\s*`(ifdef|ifndef|elsif|else|endif|define|undef)\b(.*)$/.exec(raw) : null;
+    if (match) {
+      const kind = match[1];
+      const rest = match[2].replace(/\/\/.*$/, '').trim();
+      const name = rest.split(/[\s=,]/)[0] ?? '';
+      if (kind === 'ifdef' || kind === 'ifndef') {
+        const cond = defines.has(name);
+        const take = kind === 'ifdef' ? cond : !cond;
+        const parentActive: boolean = active;
+        const branchTaken = parentActive && take;
+        stack.push({ parentActive, branchTaken });
+        active = parentActive && take;
+      } else if (kind === 'elsif') {
+        const top = stack[stack.length - 1];
+        if (top) {
+          const take = !top.branchTaken && defines.has(name);
+          active = top.parentActive && take;
+          if (active) top.branchTaken = true;
+        }
+      } else if (kind === 'else') {
+        const top = stack[stack.length - 1];
+        if (top) {
+          active = top.parentActive && !top.branchTaken;
+          top.branchTaken = true;
+        }
+      } else if (kind === 'endif') {
+        const top = stack.pop();
+        active = top ? top.parentActive : active;
+      } else if (kind === 'define') {
+        if (active && name) defines.add(name);
+      } else if (kind === 'undef') {
+        if (active && name) defines.delete(name);
+      }
+      out += blank(line);
+      continue;
+    }
+    out += active ? line : blank(line);
+    if (!blockComment) {
+      let inString = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        const next = line[i + 1];
+        if (inString) {
+          if (ch === '\\') i += 1;
+          else if (ch === '"') inString = false;
+          continue;
+        }
+        if (blockComment) {
+          if (ch === '*' && next === '/') { blockComment = false; i += 1; }
+          continue;
+        }
+        if (ch === '"') { inString = true; continue; }
+        if (ch === '/' && next === '/') break;
+        if (ch === '/' && next === '*') { blockComment = true; i += 1; }
+      }
+    }
+  }
+  return out;
+}
+
+export function buildProjectIndex(files: { path: string; text: string }[], options: BuildIndexOptions = {}): ProjectIndex {
   const index: ProjectIndex = {
     modules: new Map(),
     symbols: new Map(),
     occurrences: [],
     byFile: new Map(),
   };
+  const projectDefines = new Set<string>();
+  for (const def of options.defines ?? []) {
+    const name = def.trim().split(/[=:]/)[0].trim();
+    if (name) projectDefines.add(name);
+  }
   const addOccurrence = (occ: IndexedOccurrence) => {
     index.occurrences.push(occ);
     const list = index.byFile.get(occ.file) ?? [];
@@ -342,7 +422,8 @@ export function buildProjectIndex(files: { path: string; text: string }[]): Proj
 
   for (const source of files) {
     const file = source.path;
-    const tokens = lexVerilog(source.text);
+    const defines = new Set(projectDefines);
+    const tokens = lexVerilog(preprocessVerilog(source.text, defines));
     let cursor = 0;
     while (cursor < tokens.length) {
       // Find next module / macromodule keyword.
@@ -378,6 +459,7 @@ export function buildProjectIndex(files: { path: string; text: string }[]): Proj
       }
       const excluded = new Set<number>();
       excluded.add(nameTok.index);
+      const localScopes: { start: number; end: number; keys: Map<string, string> }[] = [];
       const symbols = moduleInfo.symbols;
       const portNames = moduleInfo.portNames;
 
@@ -609,19 +691,23 @@ export function buildProjectIndex(files: { path: string; text: string }[]): Proj
         }
         if (tok.kind === 'keyword' && (tok.text === 'function' || tok.text === 'task')) {
           const endKeyword = tok.text === 'function' ? 'endfunction' : 'endtask';
-          let j = k + 1;
-          // Skip function type/range before the name; name is first identifier after prefix/ranges.
+          let e = k + 1;
+          for (; e < modEnd; e += 1) {
+            if (tokens[e].kind === 'keyword' && tokens[e].text === endKeyword) break;
+          }
+          const j = k + 1;
+          // Skip function/task type/range before the name; name is the first identifier
+          // before the header '(' or ';' (ignoring ranges).
           const semiOrParen = (() => {
             let depth = 0;
-            for (let i = j; i < modEnd; i += 1) {
+            for (let i = j; i < e; i += 1) {
               const t = tokens[i].text;
               if (depth === 0 && (t === '(' || t === ';')) return i;
               if (t === '(' || t === '[') depth += 1;
               else if (t === ')' || t === ']') depth = Math.max(0, depth - 1);
             }
-            return modEnd;
+            return e;
           })();
-          // Name is the last identifier before '(' or ';' (skipping range brackets and keywords).
           let nameTokFn: Token | undefined;
           {
             let depth = 0;
@@ -633,11 +719,103 @@ export function buildProjectIndex(files: { path: string; text: string }[]): Proj
             }
           }
           if (nameTokFn) defineSymbol(nameTokFn, tok.text === 'function' ? 'function' : 'task', { detail: tok.text }, 'decl');
-          // Jump to matching endfunction/endtask.
-          let e = k + 1;
-          for (; e < modEnd; e += 1) {
-            if (tokens[e].kind === 'keyword' && tokens[e].text === endKeyword) break;
+          const fnName = nameTokFn?.text ?? (tok.text === 'function' ? '$function' : '$task');
+          const localPrefix = `sym:${moduleName}::${fnName}:${nameTokFn?.line ?? tok.line}#`;
+          const localKeys = new Map<string, string>();
+          const defineLocal = (nt: Token, kind: SymbolKind, extra: Partial<SymbolInfo> = {}) => {
+            excluded.add(nt.index);
+            const key = localPrefix + nt.text;
+            const existing = index.symbols.get(key);
+            if (existing) {
+              if (extra.direction) existing.direction = extra.direction;
+              if (extra.detail) existing.detail = extra.detail;
+              existing.rangeText = extra.rangeText ?? existing.rangeText;
+              existing.signed = extra.signed ?? existing.signed;
+              if (existing.kind === 'other' && kind !== 'other') existing.kind = kind;
+            } else {
+              const symbol: SymbolInfo = {
+                key, kind, name: nt.text, moduleName, file,
+                line: nt.line, column: nt.column, endColumn: nt.column + nt.text.length, ...extra,
+              };
+              index.symbols.set(key, symbol);
+              symbols.set(key, symbol);
+              localKeys.set(nt.text, key);
+            }
+            if (canDefine) addOccurrence(tokenOccurrence(nt, file, moduleName, 'decl', { targetKey: key }));
+          };
+          const parseLocalDecl = (from: number, to: number) => {
+            let p = from;
+            while (p < to) {
+              const t = tokens[p];
+              if (t.kind === 'keyword' && (DIRECTION.has(t.text) || NET_TYPES.has(t.text) || t.text === 'parameter' || t.text === 'localparam')) {
+                const semi = findSemicolon(tokens, p, to);
+                const endStmt = semi >= 0 ? semi : to;
+                if (DIRECTION.has(t.text)) {
+                  const prefix = parsePrefix(tokens, p, endStmt);
+                  const direction = prefix.direction ?? (t.text as 'input' | 'output' | 'inout');
+                  const declarators = splitTopLevel(tokens, prefix.next, endStmt);
+                  for (const [ds, de] of declarators) {
+                    const eq = findTopLevel(tokens, ds, de, '=');
+                    const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+                    if (nt) defineLocal(nt, 'port', {
+                      direction, rangeText: prefix.rangeText, signed: prefix.signed,
+                      detail: prefix.typeText ?? (direction === 'output' ? '' : 'wire'),
+                    });
+                  }
+                } else if (NET_TYPES.has(t.text)) {
+                  const prefix = parsePrefix(tokens, p, endStmt);
+                  const kind = varKind(prefix.typeText ?? t.text);
+                  const declarators = splitTopLevel(tokens, prefix.next, endStmt);
+                  for (const [ds, de] of declarators) {
+                    const eq = findTopLevel(tokens, ds, de, '=');
+                    const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+                    if (nt) defineLocal(nt, kind, {
+                      rangeText: prefix.rangeText, signed: prefix.signed, detail: prefix.typeText ?? t.text,
+                    });
+                  }
+                } else {
+                  const kind: SymbolKind = t.text === 'localparam' ? 'localparam' : 'parameter';
+                  const prefix = parsePrefix(tokens, p + 1, endStmt);
+                  const declarators = splitTopLevel(tokens, prefix.next, endStmt);
+                  for (const [ds, de] of declarators) {
+                    const eq = findTopLevel(tokens, ds, de, '=');
+                    const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
+                    if (nt) defineLocal(nt, kind, { rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数' });
+                  }
+                }
+                p = endStmt + 1;
+                continue;
+              }
+              p += 1;
+            }
+          };
+          let headerEnd = semiOrParen;
+          if (tokens[semiOrParen]?.text === '(') {
+            const close = findMatching(tokens, semiOrParen, e, '(', ')');
+            if (close > 0) {
+              let ctx: PrefixInfo = { next: semiOrParen + 1 };
+              for (const [ps, pe] of splitTopLevel(tokens, semiOrParen + 1, close)) {
+                if (ps >= pe) continue;
+                const prefix = parsePrefix(tokens, ps, pe);
+                if (prefix.direction) ctx = prefix;
+                const eq = findTopLevel(tokens, prefix.next, pe, '=');
+                const nt = firstDeclaredIdent(tokens, prefix.next, eq >= 0 ? eq : pe);
+                if (nt) defineLocal(nt, 'port', {
+                  direction: prefix.direction ?? ctx.direction ?? 'input',
+                  rangeText: prefix.rangeText ?? (prefix.direction ? undefined : ctx.rangeText),
+                  signed: prefix.signed ?? (prefix.direction ? undefined : ctx.signed),
+                  detail: prefix.typeText ?? ctx.typeText ?? 'wire',
+                });
+              }
+              headerEnd = findSemicolon(tokens, close + 1, e);
+            } else {
+              headerEnd = semiOrParen;
+            }
+          } else if (tokens[headerEnd]?.text !== ';') {
+            headerEnd = findSemicolon(tokens, headerEnd, e);
           }
+          parseLocalDecl(headerEnd + 1, e);
+          if (localKeys.size) localScopes.push({ start: k, end: e, keys: localKeys });
           k = e + 1;
           continue;
         }
@@ -684,8 +862,12 @@ export function buildProjectIndex(files: { path: string; text: string }[]): Proj
           const t = tokens[i];
           if (t.kind !== 'ident' || excluded.has(t.index)) continue;
           if (i > 0 && tokens[i - 1].text === '.') continue;
-          const key = symbolKey(moduleName, t.text);
-          const targetKey = symbols.has(key) ? key : undefined;
+          const scope = localScopes.find(sc => i >= sc.start && i < sc.end);
+          let targetKey = scope?.keys.get(t.text);
+          if (!targetKey) {
+            const key = symbolKey(moduleName, t.text);
+            targetKey = symbols.has(key) ? key : undefined;
+          }
           addOccurrence(tokenOccurrence(t, file, moduleName, 'ref', { targetKey }));
         }
       }
