@@ -1,5 +1,8 @@
 # Icarus Studio（占位名）
 
+[GitHub 仓库](https://github.com/1183710103/icarus-studio) ·
+[GitHub Releases 离线发行包](https://github.com/1183710103/icarus-studio/releases)
+
 基于 Icarus Verilog 与 Yosys 的离线 Verilog-2001/2005 仿真与网表分析桌面 IDE（Electron）。
 
 当前已完成 **M0 技术验证**、**M1 核心工作台**、**M2 Yosys 综合 / 网表原理图**、**M3 无 TB 激励 / 导出 TB**、**M4 语言服务 / slang 实时检查** 与 **离线发行打包**：
@@ -39,8 +42,10 @@
   （可设在 DUT 源码中）与普通 TB 仿真一致。
 - **完全离线、简体中文单语界面**；不发起网络请求，不包含遥测或自动更新。
 
-- **离线发行包**：`npm run package` 生成自带补丁版 Icarus Verilog、Yosys/ABC、slang 的独立应用目录与压缩包，
-  并附带对应源码、许可证与哈希校验文件；运行时不访问网络、不依赖系统安装的工具链。
+- **离线发行包**：`npm run package` 生成本地离线发行目录与压缩包；GitHub Actions 自动构建并提供
+  Windows x64 与 Linux x64 发行包（GitHub Releases / Actions 工件）。压缩包自带 Electron、补丁版
+  Icarus Verilog、Yosys/ABC、slang、对应源码、许可证与 SHA-256 校验文件，解压即可离线运行，
+  不访问网络、不依赖系统安装的工具链。
 
 完整设计见 [`docs/architecture.md`](docs/architecture.md)，验证记录见
 [`docs/m0-report.md`](docs/m0-report.md)、`docs/m1-report.md`、`docs/m2-report.md`、
@@ -71,6 +76,8 @@
 - 构建补丁版 Icarus Verilog 需要：C/C++ 编译器、make、flex、bison、gperf
   （仅构建时需要；发行包运行时不需要）
 - 参考项目单元测试与 M2 综合测试需要 Yosys（`yosys` 在 PATH 或 `IVSTUDIO_YOSYS`），参考项目单元测试另需要 `slang`
+- Windows 构建补丁版 Icarus 需要 MSYS2 MinGW64（`gcc`、`make`、`flex`、`bison`、`gperf`、`patch`），
+  并由 GitHub Actions 自动完成
 
 ```sh
 npm ci
@@ -100,9 +107,26 @@ IVSTUDIO_PROJECT=/path/to/project npm start
 node_modules/electron/dist/electron . --no-sandbox
 ```
 
-## 离线打包
+## 获取离线发行包
 
-打包完全离线，不访问网络。需要本机已有：
+推荐直接从 GitHub Releases 下载对应平台压缩包（解压即用，无需安装或联网）：
+
+- Linux x64：`Icarus-Studio-<版本>-linux-x64.tar.gz`，解压后运行 `./icarus-studio`；
+- Windows x64：`Icarus-Studio-<版本>-win32-x64.zip`，解压后运行 `Icarus Studio.exe`。
+
+每个压缩包旁附带 `.sha256` 校验文件。压缩包内 `resources/toolchain/` 已包含全部运行时工具链，
+`resources/source/` 包含本项目与 Icarus Verilog 对应源码。在无网络环境中解压后可直接使用；
+Linux 下如需校验：`sha256sum -c Icarus-Studio-<版本>-linux-x64.tar.gz.sha256`，
+Windows 下可用 `Get-FileHash <文件> -Algorithm SHA256` 对照 `.sha256` 中的值。
+
+如未发布 Release，可在 GitHub Actions 的 `Offline packages` 工作流运行记录中下载
+`Icarus-Studio-linux-x64` 或 `Icarus-Studio-windows-x64` 工件。工作流在推送到 `main`、
+手动 `workflow_dispatch` 或推送 `v*` 标签时自动构建双平台发行包；推送版本标签还会自动创建
+GitHub Release。详见 [`docs/packaging.md`](docs/packaging.md)。
+
+## 本地离线打包
+
+打包过程完全离线，不访问网络。需要本机已有：
 
 - `vendor/iverilog/out`（先运行 `npm run ivdbg:build`）；
 - 一份 OSS CAD Suite（默认 `/opt/oss-cad-suite`，或用 `--toolchain` / `IVSTUDIO_OSS_CAD_SUITE` 指定）；
@@ -119,7 +143,9 @@ node scripts/package.mjs --platform linux --toolchain /opt/oss-cad-suite --elect
 Linux x64 发行目录约 494 MB、`.tar.gz` 约 187 MB（含 Electron、补丁版 Icarus、Yosys/ABC/slang
 运行库子集、Icarus/Yosys 源码与许可证）。打包产物保存在 `release/`（已 git 忽略）。
 已验证在清空工具链环境变量且 `PATH=/usr/bin:/bin` 时，发行包内的补丁版 Icarus、Yosys/ABC、slang
-可完成编译检查、综合、LUT4/ABC 映射、仿真与激励端口提取。详见 [`docs/packaging.md`](docs/packaging.md)。
+可完成编译检查、综合、LUT4/ABC 映射、仿真与激励端口提取。Windows x64 由 GitHub Actions 在
+`windows-latest` 上使用 MSYS2 MinGW64 构建补丁版 Icarus、打包并执行打包后工具链冒烟测试。
+详见 [`docs/packaging.md`](docs/packaging.md)。
 
 ## 许可证
 

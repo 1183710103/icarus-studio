@@ -1,7 +1,9 @@
-# 离线发行包（Linux x64 已验证）
+# 离线发行包（Linux x64 / Windows x64）
 
 日期：2027-01-01。`scripts/package.mjs` 把 Electron 应用、补丁版 Icarus Verilog、Yosys/ABC、slang
 以及对应源码和许可证打包成一个完全离线运行的发行目录/压缩包；打包过程本身也不访问网络。
+仓库：<https://github.com/1183710103/icarus-studio>。Linux x64 与 Windows x64 均已通过
+GitHub Actions 实际构建、打包和打包后工具链冒烟测试（见下文）。
 
 ## 打包前提
 
@@ -10,8 +12,10 @@
 2. 补丁版 Icarus 已构建到 `vendor/iverilog/out`（`npm run ivdbg:build`，产物含 `bin/iverilog`、
    `bin/vvp`、`lib/ivl`）。
 3. 本机有一份 OSS CAD Suite（默认 `/opt/oss-cad-suite`；`--toolchain <dir>` 或环境变量
-   `IVSTUDIO_OSS_CAD_SUITE` / `VERILOG_IDE_TOOLCHAIN` 可指定），提供 `bin/yosys`、`bin/yosys-abc`、
-   `bin/slang`、`share/yosys`、`libexec/*`、`lib/*` 等。
+   `IVSTUDIO_OSS_CAD_SUITE` / `VERILOG_IDE_TOOLCHAIN` 可指定）：
+   - Linux 提供 `bin/yosys`、`bin/yosys-abc`、`bin/slang`（包装脚本）、`libexec/*`、`share/yosys`、`lib/*`；
+   - Windows 提供 `bin/yosys.exe`、`bin/yosys-abc.exe`、`bin/slang.exe`、`bin`/`lib` 中的 MinGW 运行库 DLL、
+     `share/yosys`、`lib/tcl*` 等。
 4. 本机有 Electron 压缩包 `electron-v<版本>-<平台>-x64.zip`：
    - `--electron-zip <path>` 显式指定；或
    - 放到 `runtime/` 目录；或
@@ -26,14 +30,19 @@ npm run package        # 生成目录 + 压缩包 + .sha256
 npm run package:linux  # 显式指定 Linux x64
 # 等价直接调用：
 node scripts/package.mjs --platform linux --toolchain /opt/oss-cad-suite --electron-zip /path/electron.zip
+# Windows（在 Windows 环境中运行，需先构建 Windows 版补丁 Icarus）：
+node scripts/package.mjs --platform win32 --toolchain <OSS CAD Suite 解压目录> --electron-zip runtime/electron-v<VERSION>-win32-x64.zip
 # 其它选项：--output-dir <dir>  --skip-archive
 ```
 
 产物位于 `release/`（已加入 `.gitignore`）：
 
 - `release/Icarus-Studio-<version>-linux-x64/`：可运行目录（约 494 MB）
-- `release/Icarus-Studio-<version>-linux-x64.tar.gz`：压缩包（约 187 MB，最新实测 186.5 MB）
+- `release/Icarus-Studio-<version>-linux-x64.tar.gz`：压缩包（约 187 MB；GitHub Actions 实测 186.7 MB）
 - `release/Icarus-Studio-<version>-linux-x64.tar.gz.sha256`：SHA-256 校验文件
+- `release/Icarus-Studio-<version>-win32-x64/`：Windows 可运行目录
+- `release/Icarus-Studio-<version>-win32-x64.zip`：Windows 压缩包（GitHub Actions 实测 224.6 MB）
+- `release/Icarus-Studio-<version>-win32-x64.zip.sha256`：SHA-256 校验文件
 
 ## 发行目录结构
 
@@ -47,11 +56,13 @@ Icarus-Studio-0.1.0-linux-x64/
       package.json                    仅保留运行时字段（main: dist/main.cjs）
       dist/                           应用构建产物（含 workers、Monaco、ELK worker）
     toolchain/
-      iverilog/                       补丁版 Icarus Verilog（bin/iverilog、bin/vvp、lib/ivl、include…）
-      bin/                            yosys / yosys-abc / slang 启动包装脚本
-      libexec/                        yosys / yosys-abc / slang 实际二进制
-      lib/                            二进制依赖的共享库闭包（含 LibreOffice 无关项全部剔除）、
-                                      内嵌动态加载器 ld-linux-x86-64.so.2、Tcl 运行库、yosys-abc 符号链接
+      iverilog/                       补丁版 Icarus Verilog（Linux: bin/iverilog、bin/vvp；
+                                      Windows: bin/iverilog.exe、bin/vvp.exe；均含 lib/ivl、include…）
+      bin/                            Linux: yosys / yosys-abc / slang 启动包装脚本；
+                                      Windows: yosys.exe / yosys-abc.exe / slang.exe + 运行库 DLL
+      libexec/                        Linux: yosys / yosys-abc / slang 实际二进制
+      lib/                            Linux: 共享库闭包、内嵌动态加载器 ld-linux-x86-64.so.2、Tcl 运行库；
+                                      Windows: Tcl 运行库数据
       share/yosys/                     Yosys 技术映射/仿真等数据文件
       license/                         OSS CAD Suite 随附许可证
     source/
@@ -69,10 +80,25 @@ Icarus-Studio-0.1.0-linux-x64/
     `<resources>/toolchain/iverilog`（发行包）→ 系统 PATH；
   - Yosys / slang：`IVSTUDIO_YOSYS` / `IVSTUDIO_SLANG` → 开发目录 `vendor/oss-cad-suite` →
     `<resources>/toolchain/oss-cad-suite` → `<resources>/toolchain`（发行包平铺布局）→ 系统 PATH。
-- **OSS CAD Suite 只取必要子集**：复制 Yosys/ABC/slang 的包装脚本与 `libexec` 二进制、`share/yosys`、
-  许可证与 Tcl 数据；共享库不整目录复制，而是对三个 `libexec` 二进制运行 `ldd`（带套件 `lib` 的
-  `LD_LIBRARY_PATH`），收集依赖闭包并连同套件自带动态加载器一起复制。`lib/yosys-abc` 创建指向
-  `../bin/yosys-abc` 的符号链接，保证 Yosys 的 ABC 调用在发行包里可用。
+- **OSS CAD Suite 只取必要子集（Linux）**：复制 Yosys/ABC/slang 的包装脚本与 `libexec` 二进制、
+  `share/yosys`、许可证与 Tcl 数据；共享库不整目录复制，而是使用套件自带的
+  `lib/ld-linux-x86-64.so.2 --library-path <lib> --list <binary>` 查询三个 `libexec` 二进制的依赖闭包，
+  因此即使构建主机（如 ubuntu-22.04）的旧 glibc 无法直接运行为新 glibc 编译的套件二进制，也能准确收集
+  所需库并连同动态加载器一起复制。`lib/yosys-abc` 创建指向 `../bin/yosys-abc` 的符号链接，保证 Yosys
+  的 ABC 调用在发行包里可用。
+- **Windows 打包差异**：
+  - 补丁版 Icarus 在 `windows-latest` 的 MSYS2 MinGW64 中通过 `vendor/iverilog/build.sh` 从源码构建
+    （安装 `gcc`、`make`、`flex`、`bison`、`gperf`、`patch`、`zlib`、`bzip2`）；`build.sh` 兼容 `vvp.exe`
+    并用文件捕获版本输出，避免 Windows/MSYS2 下管道 SIGPIPE 导致误报失败。
+  - 构建后对 `out/bin/*.exe`、`out/lib/ivl/*.exe|*.vpi|*.vpl|*.dll` 执行 `ldd`，把依赖的 MinGW
+    运行库 DLL 复制到 `out/bin/` 与 `out/lib/ivl/`，随发行包一起分发。
+  - Yosys/ABC/slang 的 DLL 闭包由 `scripts/windows-libraries.mjs` 直接解析 PE 导入表得到，并复制到
+    `resources/toolchain/bin/` 让可执行文件同目录加载；Tcl 数据复制到 `resources/toolchain/lib/`。
+  - `src/app/toolchain.ts` 的 `applyToolchainEnv()` 在打包运行时把工具链 `bin`（及 Windows 的 `lib`）
+    加入子进程 `PATH`，并把 `TCL_LIBRARY`/`TK_LIBRARY` 指向发行包里的 Tcl 数据，保证 Yosys 的 Tcl
+    解释器在离线 Windows 环境可初始化。
+  - Windows 压缩包使用 PowerShell `Expand-Archive` / `Compress-Archive`；目录大小在 Node 中递归统计，
+    不依赖 `du`。
 - **源码合规**：发行包附带 `resources/source/app`（本项目源码）与 `resources/source/iverilog`
   （上游压缩包 + 补丁 + 构建脚本），满足 GPL 源码可获取要求；工具许可证一并保留。
 - **完全离线**：脚本不调用 curl/wget；Electron 仅使用本地校验过的压缩包；生成运行时 `package.json`
@@ -113,7 +139,7 @@ Icarus-Studio-0.1.0-linux-x64/
 ## 后续更新
 
 - 打包脚本补充跨平台工作（Windows 下不再依赖 `du` 统计大小、按平台检查 Icarus `.exe` 后缀），
-  重新打包验证仍在 Linux x64 通过；`README.md`、`docs/` 与对应源码一并更新进发行包。
+  并修复 Linux 构建主机 glibc 版本较旧时依赖库收集失败的问题；`README.md`、`docs/` 与对应源码一并更新进发行包。
 - 新增的 lint 设置（项目 `ivstudio.json` 中 `lint` 字段）与波形跳变导航/PNG 导出已包含在最新 `dist` 中；
   PNG 保存通过 Electron 原生保存对话框完成，权限与普通桌面应用一致。
 
@@ -121,28 +147,41 @@ Icarus-Studio-0.1.0-linux-x64/
 
 推送到 `main`、手动 `workflow_dispatch` 或推送 `v*` 标签时自动构建双平台离线包：
 
-- **Linux x64（ubuntu-22.04）**：安装 flex/bison/gperf/zip/unzip → `npm ci` → 构建补丁版 Icarus →
-  `typecheck` + `build` → 下载固定版本 OSS CAD Suite 与 Electron ZIP → 运行应用测试套件 →
-  `scripts/package.mjs --platform linux` → 上传 `Icarus-Studio-*-linux-x64.tar.gz(.sha256)` 工件。
-- **Windows x64（windows-latest）**：`msys2/setup-msys2` 安装 MinGW64 GCC、make、flex、bison、gperf →
-  MSYS2 中运行 `vendor/iverilog/build.sh` 构建补丁版 Icarus 并复制 MinGW 运行库 DLL（`ldd` 检测）到
-  `bin` 与 `lib/ivl` → `npm ci` / `typecheck` / `build` → 下载 OSS CAD Suite 与 Electron ZIP →
-  `scripts/package.mjs --platform win32`（PowerShell 解压/压缩）→ 上传
-  `Icarus-Studio-*-win32-x64.zip(.sha256)` 工件。
+- **Linux x64（ubuntu-22.04）**：安装 build-essential/flex/bison/gperf/unzip/zip → `npm ci` →
+  `npm run ivdbg:build` 构建补丁版 Icarus → `typecheck` + `build` → 下载固定版本 OSS CAD Suite
+  （`2027-01-01`）与 Electron ZIP → 设置 `PATH` 运行 `npm run test:all` → `scripts/package.mjs --platform linux`
+  → 在干净环境中冒烟测试打包后的 `iverilog`、`vvp -d`、`yosys`、`slang` 并实际编译运行 smoke TB、
+  用 Yosys 做一次 `synth` 生成 JSON → 上传 `Icarus-Studio-*-linux-x64.tar.gz(.sha256)` 工件。
+- **Windows x64（windows-latest）**：`msys2/setup-msys2` 安装 MinGW64 GCC、make、flex、bison、gperf、
+  diffutils、patch、zlib、bzip2 → 在 MSYS2 中运行 `vendor/iverilog/build.sh` 构建补丁版 Icarus，
+  收集 `.exe/.vpi/.vpl/.dll` 的 MinGW 运行库 DLL 到 `bin` 与 `lib/ivl` → `npm ci` / `typecheck` / `build`
+  → 下载 OSS CAD Suite 与 Electron ZIP → `scripts/package.mjs --platform win32`（PowerShell 解压/压缩）
+  → 冒烟测试打包后的 `iverilog.exe`、`vvp.exe -h`（含 `-d port`）、`yosys.exe`、`slang.exe`，
+  实际编译并运行 Windows smoke TB（输出 `SMOKE_OK 2`），用打包 Yosys 完成一次 `synth` 并生成 JSON
+  → 上传 `Icarus-Studio-*-win32-x64.zip(.sha256)` 工件。
 - **Release**：推送 `v*` 标签时，release job 下载两个平台的工件并通过 `softprops/action-gh-release`
-  生成 GitHub Release（含自动发布说明和全部压缩包/哈希）。
+  生成 GitHub Release（含自动发布说明、两个平台压缩包及 `.sha256`）。
 - 工具链版本通过 workflow 顶部环境变量固定：`OSS_CAD_SUITE_VERSION=2027-01-01`（Yosys/ABC/slang），
   Electron 版本由 `node_modules/electron/package.json` 动态读取并按 `checksums.json` 校验。
 
+### 已验证结果（Actions run 53151438060，提交 54f9703）
+
+- Linux x64 job 成功：`npm run test:all` 全部通过；打包产物 `Icarus-Studio-linux-x64` 工件
+  186.7 MB；打包后工具链冒烟测试通过。
+- Windows x64 job 成功：MSYS2 构建补丁版 Icarus 成功；打包产物 `Icarus-Studio-windows-x64` 工件
+  224.6 MB；打包后 `iverilog.exe -V`、`vvp.exe -h`（含 `-d port`）、`yosys.exe -V`、`slang.exe --version`、
+  smoke TB 编译运行（`SMOKE_OK 2`）、Yosys `synth` 写 JSON 全部通过。
+- 推送 `v0.1.0` 标签后 Release job 使用上述两个平台工件生成 GitHub Release。
+
 ## 已知限制
 
-1. **Windows 打包**：`scripts/package.mjs --platform win32` 分支已编写（复制窗口工具链二进制与 DLL、
-   PowerShell/zip 归档），但未在 Windows 环境验证；需使用 Windows 版 OSS CAD Suite 与 Windows 版
-   补丁版 Icarus 构建产物。
+1. **Windows 验证范围**：Windows x64 的构建、打包与打包后命令行工具链已由 GitHub Actions 实测通过
+   （见上）；尚未在 Windows 桌面环境人工操作 Electron GUI，Windows 界面交互与 Linux 同样需要实际桌面
+   会话验证。
 2. **Linux 运行环境依赖**：Electron 自身仍需要图形桌面会话及系统图形/X11 库（与一般 Electron 应用相同）；
    `chrome-sandbox` 的 setuid 权限依赖解压方式，容器/受限环境下仍需 `--no-sandbox`（开发/测试用）。
-3. **发行包体积**：约 494 MB（压缩 187 MB），主要来自 Electron、Icarus lib/ivl、Yosys/ABC 二进制与源码包；
-   未做进一步裁剪或拆分。
+3. **发行包体积**：Linux 目录约 494 MB（压缩约 187 MB），Windows 压缩包约 225 MB；主要来自 Electron、
+   Icarus 与 Yosys/ABC/slang 二进制及源码包，未做进一步裁剪或拆分。
 4. **架构**：仅 x64；不支持 arm64 或其他架构的交叉打包。
 5. **自动更新/安装器**：未提供；仅提供便携目录与压缩包，首次运行需手动指定项目目录。
 6. 参考项目旧界面/未使用文件已清理；`src/` 只保留当前应用实际使用或参考项目测试继续依赖的模块。

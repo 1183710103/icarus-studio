@@ -1,6 +1,7 @@
 # 架构与设计决策
 
-> 状态：2027-01-01，M4 语言服务、slang 检查、离线打包与旧文件清理完成后更新。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-01，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后更新。项目名 `Icarus Studio` 为占位名。
+> 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
 
@@ -111,19 +112,25 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
 - **M4 完善与打包（部分已交付，见 `docs/m4-report.md`）**：
   - 语言服务（已交付）：轻量项目符号索引（模块/端口/参数/信号/实例/函数/命名端口标签、跨文件解析、容错解析）；Monaco 悬停、跳转定义（跨文件）、查找引用、重命名（局部 + 跨文件模块/端口）、文档符号大纲、当前模块符号补全；
   - slang 实时检查（已交付）：严格预设 + 250+ 规则中文释义，与 Icarus/Yosys 诊断合并、带来源标签；
-  - 离线打包（已交付，Linux x64 已验证，见 `docs/packaging.md`）：`scripts/package.mjs` 生成发行目录与 tar.gz/zip，
-    内含 Electron、补丁版 Icarus（-B 可重定位）、Yosys/ABC/slang 依赖闭包、`share/yosys`、Tcl 数据、
-    本项目与 Icarus 对应源码、许可证与 SHA-256；完全离线不访问网络；
+  - 离线打包（已交付，Linux x64 与 Windows x64 均已由 GitHub Actions 验证，见 `docs/packaging.md`）：
+    `scripts/package.mjs` 生成发行目录与 tar.gz/zip，内含 Electron、补丁版 Icarus（-B 可重定位）、
+    Yosys/ABC/slang 依赖闭包、`share/yosys`、Tcl 数据、本项目与 Icarus 对应源码、许可证与 SHA-256；
+    完全离线不访问网络；
+  - GitHub Actions 双平台发行（已完成，`.github/workflows/offline-packages.yml`）：Linux x64 在 ubuntu-22.04
+    构建/测试/打包；Windows x64 在 windows-latest 用 MSYS2 MinGW64 构建补丁版 Icarus、收集 MinGW 运行库
+    DLL、打包并做打包后工具链冒烟测试；推送 `v*` 标签时发布 GitHub Release；
   - 清理（已完成）：删除参考项目旧界面与未使用文件（旧 renderer/main/preload、wave/tabs/workspace、
     memory-editor/palette-editor、synthesis-settings/lint-settings 等），仅保留当前应用使用及参考测试依赖的模块；
   - 波形查看器补充（已完成）：信号行选中、上一/下一跳变导航、PNG 导出（系统保存对话框）；
   - lint 预设 UI（已完成）：项目设置中可调检查模式（完整/快速）、严格程度（默认/严格/全部）与额外参数，配置写入 `ivstudio.json`；
-  - 未完成：波形协议解码器/虚拟信号/书签/CSV 导出、Windows 打包实测、Windows 构建验证；
+  - 未完成：波形协议解码器/虚拟信号/书签/CSV 导出、Windows 桌面 GUI 人工交互验证（Windows 构建、打包与
+    打包后工具链已由 CI 冒烟测试验证）；
   - 语言服务后续：宏/条件编译与 generate 展开、局部作用域精确解析、索引 Worker 化。
 
 ## 6. 待澄清/待验证
 
-- Windows 构建（MSYS2/MinGW 编译补丁版 Icarus、Winsock 调试通道、Electron 打包）尚未验证。
+- Windows 构建与打包（MSYS2/MinGW 编译补丁版 Icarus、运行库 DLL 收集、OSS CAD Suite 子集、Electron 打包、
+  打包后 iverilog/vvp/Yosys/ABC/slang 冒烟测试）已由 GitHub Actions 验证；Windows 桌面 GUI 的人工交互测试尚未进行。
 - 自动 VCD 转储：已采用“生成探针顶层模块”方案（`src/icarus-vcd.ts`，多根编译 `-s <top> -s __ivstudio_vcd_probe`），不修改用户 TB；M1 已接入并处理 TB 自身已有 `$dumpvars` 的情况（有 `$dumpfile` 时复用其文件）。
 - `step over/into/out` 与调用栈：需要评估补丁中暴露任务/函数调用帧的可行性，做不到则降级为语句/时间/时钟边沿步进。
 - 断点在同一行“延时 + 赋值”语句上可能命中两次（Icarus 以语句为单位发出 `%file_line`）；后续需结合程序计数器/基本块改进。
