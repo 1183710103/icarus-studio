@@ -16,8 +16,8 @@ import {
   synthesisInputFiles,
 } from './synthesis';
 import {
-  coerceStimulus, compareOutputBits, defaultStimulus, formatBitsDisplay, formatNs, generateTestbench,
-  parseExpectedSpec, uniqueTbModuleName, validateStimulus, type Stimulus,
+  coerceStimulus, compareOutputBits, defaultStimulus, formatBitsDisplay, formatNs, formatStimulusBits,
+  generateTestbench, parseExpectedSpec, parseStimulusBits, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from './stimulus';
 import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
@@ -311,6 +311,7 @@ interface StimCheckResult {
 const stimCheckResults = new Map<string, StimCheckResult>();
 let stimCheckRunning = false;
 let stimCheckBuffer = '';
+let stimInputError = '';
 
 let verilogIndex: ProjectIndex = buildProjectIndex([]);
 let indexTexts = new Map<string, string>();
@@ -2102,6 +2103,7 @@ function resetStimulusState(): void {
   stimCheckResults.clear();
   stimCheckRunning = false;
   stimCheckBuffer = '';
+  stimInputError = '';
   stimTop = '';
   stimPorts = [];
   stimModel = null;
@@ -2166,6 +2168,7 @@ async function loadStimulusPorts(): Promise<void> {
     stimCheckResults.clear();
     stimCheckRunning = false;
     stimCheckBuffer = '';
+    stimInputError = '';
     stimSelected = ports.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name
       ?? ports.find(p => p.direction === 'input')?.name
       ?? ports[0]?.name
@@ -2208,7 +2211,10 @@ function stimSummaryForPort(port: PortInfo): string {
   const signal = stimModel?.signals[port.name];
   if (!signal) return '—';
   if (signal.kind === 'clock') return `时钟 ${formatNs(signal.period)}ns`;
-  if (signal.events.length <= 1) return `常量 ${signal.events[0]?.value ?? '—'}`;
+  if (signal.events.length <= 1) {
+    const value = signal.events[0]?.value ?? '';
+    return `常量 ${value ? formatStimulusBits(value, port.width, port.width >= 16) : '—'}`;
+  }
   return `时间线 ${signal.events.length} 个事件`;
 }
 
@@ -2236,6 +2242,7 @@ function renderStimSignals(): void {
     row.append(badge, name, width, summary);
     row.onclick = () => {
       stimSelected = port.name;
+      stimInputError = '';
       renderStimSignals();
       renderStimEditor();
     };
@@ -2252,13 +2259,18 @@ function refreshStimValidation(): void {
   const validation = document.getElementById('stim-validation');
   if (!validation) return;
   const errors = stimValidationErrors();
-  validation.textContent = errors.slice(0, 8).join('\n') + (errors.length > 8 ? `\n…共 ${errors.length} 个问题` : '');
-  validation.hidden = errors.length === 0;
+  const all = stimInputError ? [stimInputError, ...errors] : errors;
+  validation.textContent = all.slice(0, 8).join('\n') + (all.length > 8 ? `\n…共 ${all.length} 个问题` : '');
+  validation.hidden = all.length === 0;
 }
 
 function setStimEditorError(message: string): void {
-  const validation = document.getElementById('stim-validation');
-  if (validation) { validation.textContent = message; validation.hidden = false; }
+  stimInputError = message;
+  refreshStimValidation();
+}
+
+function clearStimEditorError(): void {
+  stimInputError = '';
 }
 
 function markStimChanged(): void {
@@ -2487,12 +2499,15 @@ function renderStimEditor(): void {
       markStimChanged();
     };
     toolbar.append(sortBtn);
-    toolbar.append(el('span', 'stim-hint', `必须包含时间 0 的初始事件；值长度 ${port.width}，字符 0/1/x/z`));
+    const useHex = port.width >= 16;
+    toolbar.append(el('span', 'stim-hint', useHex
+      ? `必须包含时间 0 的初始事件；长位宽值使用十六进制输入（${port.width} 位，可省略 0x；0b 前缀按二进制）`
+      : `必须包含时间 0 的初始事件；值长度 ${port.width}，字符 0/1/x/z（也支持 0x 十六进制）`));
     container.append(toolbar);
 
     const table = el('div', 'stim-events');
     const header = el('div', 'stim-events-header');
-    header.append(el('span', 'c-time', '时间 (ns)'), el('span', 'c-value', '值（二进制）'), el('span', 'c-act', ''));
+    header.append(el('span', 'c-time', '时间 (ns)'), el('span', 'c-value', useHex ? '值（十六进制）' : '值（二进制）'), el('span', 'c-act', ''));
     table.append(header);
     signal.events.forEach((event, index) => {
       const row = el('div', 'stim-event-row');
@@ -2511,6 +2526,7 @@ function renderStimEditor(): void {
         const target = s.events[index];
         if (!target) return;
         target.time = parsed;
+        clearStimEditorError();
         markStimChanged();
       });
       const valueInput = document.createElement('input');
@@ -2518,15 +2534,21 @@ function renderStimEditor(): void {
       valueInput.className = 'text-input mono c-value';
       valueInput.spellcheck = false;
       valueInput.autocomplete = 'off';
-      valueInput.value = event.value;
+      valueInput.value = formatStimulusBits(event.value, port.width, useHex);
+      valueInput.placeholder = useHex ? '0x...' : '0101...';
       valueInput.addEventListener('input', () => {
         if (!stimModel) return;
         const s = stimModel.signals[port.name];
         if (s?.kind !== 'timeline') return;
         const target = s.events[index];
         if (!target) return;
-        target.value = valueInput.value.trim().toLowerCase();
-        markStimChanged();
+        try {
+          target.value = parseStimulusBits(valueInput.value, port.width, useHex);
+          clearStimEditorError();
+          markStimChanged();
+        } catch (error) {
+          setStimEditorError(`端口「${port.name}」值无效：${errorText(error)}`);
+        }
       });
       const remove = el('button', 'stim-remove', '×') as HTMLButtonElement;
       remove.type = 'button';
@@ -2553,7 +2575,7 @@ function ensureValidStimulus(): boolean {
     showToast('请先读取端口并配置激励', 'error');
     return false;
   }
-  const errors = stimValidationErrors();
+  const errors = [...(stimInputError ? [stimInputError] : []), ...stimValidationErrors()];
   if (errors.length) {
     showToast(errors[0], 'error');
     appendConsole(`[激励] 校验失败：\n${errors.join('\n')}\n`, 'stderr');

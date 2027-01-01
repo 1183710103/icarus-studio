@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   coerceStimulus, defaultStimulus, defaultTbModuleName, formatNs, generateTestbench,
-  isClockPort, parseExpectedBits, parseExpectedSpec, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
+  formatStimulusBits, isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
 import { extractTopPorts } from '../src/app/ports';
 import { loadProject } from '../src/app/project';
@@ -210,6 +210,17 @@ async function main(): Promise<void> {
     assert.deepEqual(parseExpectedSpec('0b1x0z', 4), { bits: '1000', mask: '1010' });
     assert.deepEqual(parseExpectedSpec('0x?f', 8), { bits: '00001111', mask: '00001111' });
     assert.deepEqual(parseExpectedSpec('0f', 8), { bits: '00001111', mask: '11111111' });
+
+    // Stimulus bus values: hex default for long widths, with 0x/0b prefixes.
+    assert.equal(parseStimulusBits('0x0f', 8, true), '00001111');
+    assert.equal(parseStimulusBits('0f', 8, true), '00001111');
+    assert.equal(parseStimulusBits('0b101', 8, true), '00000101');
+    assert.equal(parseStimulusBits('00112233445566778899aabbccddeeff', 128, true), '00000000000100010010001000110011010001000101010101100110011101111000100010011001101010101011101111001100110111011110111011111111');
+    assert.throws(() => parseStimulusBits('ff', 8, false), /二进制/);
+    assert.throws(() => parseStimulusBits('0x1ff', 8, true), /超出端口位宽/);
+    assert.equal(formatStimulusBits('00001111', 8, true), '0x0F');
+    assert.equal(formatStimulusBits('1'.repeat(128), 128, true), '0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF');
+    assert.equal(formatStimulusBits('00001111', 8, false), '00001111');
 
     const base = defaultStimulus('adder', PORTS);
     assert.deepEqual(base.expect, {});

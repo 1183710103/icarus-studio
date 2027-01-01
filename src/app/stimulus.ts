@@ -165,6 +165,57 @@ export function parseExpectedBits(rawInput: string, width: number): string {
   return bits;
 }
 
+/**
+ * Parse a stimulus bus value into a width-bit binary string (0/1/x/z).
+ * Hex is the default for long buses; 0x/0b prefixes always override.
+ */
+export function parseStimulusBits(rawInput: string, width: number, preferHex = false): string {
+  if (!Number.isInteger(width) || width <= 0) throw new Error(`位宽无效：${width}`);
+  let raw = rawInput.trim().replace(/[\s_:]+/g, '');
+  if (!raw) throw new Error('值不能为空');
+  let mode: 'bin' | 'hex';
+  if (/^0x/i.test(raw)) { mode = 'hex'; raw = raw.slice(2); }
+  else if (/^0b/i.test(raw)) { mode = 'bin'; raw = raw.slice(2); }
+  else mode = preferHex ? 'hex' : 'bin';
+  if (!raw) throw new Error('值不能为空');
+  let bits = '';
+  if (mode === 'bin') {
+    if (!/^[01xz]+$/i.test(raw)) throw new Error('二进制值只能包含 0/1/x/z');
+    bits = raw.toLowerCase();
+  } else {
+    if (!/^[0-9a-fxz]+$/i.test(raw)) throw new Error('十六进制值只能包含 0-9/a-f/x/z');
+    for (const ch of raw.toLowerCase()) {
+      if (ch === 'x') bits += 'xxxx';
+      else if (ch === 'z') bits += 'zzzz';
+      else bits += Number.parseInt(ch, 16).toString(2).padStart(4, '0');
+    }
+  }
+  if (bits.length < width) return '0'.repeat(width - bits.length) + bits;
+  if (bits.length > width) {
+    const extra = bits.slice(0, bits.length - width);
+    if (/^[0z]+$/.test(extra)) return bits.slice(bits.length - width);
+    throw new Error(`值超出端口位宽 ${width}`);
+  }
+  return bits;
+}
+
+/** Format a stimulus bus value for display/editing (hex for long buses). */
+export function formatStimulusBits(bits: string, width: number, preferHex = false): string {
+  if (!preferHex) return bits.toLowerCase();
+  let padded = bits.toLowerCase();
+  const rem = padded.length % 4;
+  if (rem) padded = '0'.repeat(4 - rem) + padded;
+  let hex = '';
+  for (let i = 0; i < padded.length; i += 4) {
+    const chunk = padded.slice(i, i + 4);
+    if (/^[01]{4}$/.test(chunk)) hex += Number.parseInt(chunk, 2).toString(16).toUpperCase();
+    else if (/^x{4}$/.test(chunk)) hex += 'X';
+    else if (/^z{4}$/.test(chunk)) hex += 'Z';
+    else return `0b${bits.toLowerCase()}`;
+  }
+  return `0x${hex.padStart(Math.ceil(width / 4), '0')}`;
+}
+
 export interface ParsedExpected {
   /** Concrete expected bits (wildcard bits normalized to 0). */
   bits: string;
