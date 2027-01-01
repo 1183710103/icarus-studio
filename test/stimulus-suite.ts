@@ -374,6 +374,57 @@ async function main(): Promise<void> {
     }
   });
 
+  await test('parameter overrides: validation, coercion, TB generation and runtime effect', async () => {
+    const paramV = `module sel #(parameter INVERT = 0) (
+  input wire a,
+  output wire y
+);
+  assign y = INVERT ? ~a : a;
+endmodule
+`;
+    const portList: PortInfo[] = [
+      { name: 'a', direction: 'input', width: 1, msb: 0, lsb: 0 },
+      { name: 'y', direction: 'output', width: 1, msb: 0, lsb: 0 },
+    ];
+    const stimulus = defaultStimulus('sel', portList);
+    (stimulus.signals.a as { events: { time: number; value: string }[] }).events = [{ time: 0, value: '0' }];
+    stimulus.stopTime = 10;
+    stimulus.expect = { y: '1' };
+    // Default INVERT=0 produces y=0, so the expectation fails without override.
+    const defaultTb = generateTestbench(stimulus, portList);
+    assert.doesNotMatch(defaultTb.source, /sel #\(/);
+    // With override, generated TB uses #(.INVERT(1)) and passes.
+    stimulus.params = { INVERT: '1' };
+    assert.deepEqual(validateStimulus(stimulus, portList), []);
+    const tb = generateTestbench(stimulus, portList);
+    assert.match(tb.source, /sel #\(\n    \.INVERT\(1\)\n  \) dut \(/);
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-param-'));
+    try {
+      await writeFile(path.join(dir, 'sel.v'), paramV);
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_sel', '-o', 'sim.vvp', 'sel.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+      const run = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      assert.match(run.stdout, /@@STIMEXP PASS y 1/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    const bad = defaultStimulus('sel', portList);
+    bad.params = { 'bad-name': '1', INVERT: '1); $display("bad")' };
+    const errors = validateStimulus(bad, portList);
+    assert.ok(errors.some(e => e.includes('参数名「bad-name」无效')), errors.join('\n'));
+    assert.ok(errors.some(e => e.includes('参数「INVERT」的值包含不支持的字符')), errors.join('\n'));
+
+    const coerced = coerceStimulus({
+      params: { WIDTH: ' 16 ', 'bad key': '1', EMPTY: '  ' },
+      expect: { y: '1' },
+    }, 'sel', portList);
+    assert.deepEqual(coerced.params, { WIDTH: '16' });
+    assert.deepEqual(generateTestbench(coerced, portList).source.match(/\.WIDTH\(16\)/) !== null, true);
+  });
+
   await test('batch regression runs stimulus/*.ivstim files and summarizes expectation pass/fail', async () => {
     const inv = 'module inv(input wire a, output wire y);\n  assign y = ~a;\nendmodule\n';
     const { dir, project } = await makeProject({ 'inv.v': inv });

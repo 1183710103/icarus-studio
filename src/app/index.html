@@ -144,6 +144,7 @@
             <select id="stim-top" class="select stim-top-select" title="要测试的模块（不是 testbench）"></select>
             <button id="stim-refresh" class="btn small" title="重新读取所选模块的端口">读取端口</button>
             <button id="stim-auto" class="btn small" title="按端口名重新生成时钟、复位和默认输入">默认激励</button>
+            <button id="stim-params" class="btn small" title="覆盖顶层模块的 parameter 参数" disabled>参数…</button>
             <button id="stim-regression" class="btn small" title="批量运行 stimulus/*.ivstim 并汇总输出比较结果" disabled>批量回归</button>
             <span class="stim-sep"></span>
             <label for="stim-stop">结束时间</label>
@@ -305,6 +306,24 @@
       <div class="dialog-footer">
         <button type="button" class="btn" id="settings-cancel">取消</button>
         <button type="submit" class="btn primary" id="settings-save">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="param-dialog" class="dialog small-dialog param-dialog">
+    <form id="param-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>顶层模块参数覆盖</h2>
+        <button type="button" class="icon-btn" id="param-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="param-note" class="dialog-note"></div>
+        <div id="param-list" class="param-list"></div>
+        <div class="dialog-error" id="param-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="param-cancel">取消</button>
+        <button type="submit" class="btn primary">保存参数</button>
       </div>
     </form>
   </dialog>

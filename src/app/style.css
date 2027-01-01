@@ -1428,3 +1428,12 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .regression-badge.fail { color: #ffb3bd; border-color: #7a4b54; }
 .regression-summary-text { margin-top: 4px; color: #cfdaea; font-size: 11.5px; line-height: 1.5; word-break: break-word; }
 .regression-log { margin: 6px 0 0; padding: 6px 8px; border-radius: 4px; background: #0a1119; color: #c7d4e4; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow: auto; }
+
+/* ---------- stimulus parameter dialog ---------- */
+
+.dialog.param-dialog { width: min(620px, calc(100vw - 48px)); }
+.param-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow: auto; }
+.param-row { display: grid; grid-template-columns: 120px 110px minmax(0, 1fr); align-items: center; gap: 8px; }
+.param-name { font-family: var(--font-mono); font-size: 11.5px; color: #cfe0f5; overflow: hidden; text-overflow: ellipsis; }
+.param-default { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; }
+.param-input { height: 26px; font-size: 11.5px; min-width: 0; }

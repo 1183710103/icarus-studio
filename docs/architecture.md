@@ -123,6 +123,8 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
   - 指定输出端口期望值比较：在激励面板选择输出端口输入期望值（HEX/BIN，支持 `x`/`z`/`?` 忽略位并带掩码
     比较，随 `ivstim` 保存），生成 TB 在结束时间比较并输出 `@@STIMEXP` 标记，渲染进程解析后显示通过/失败、
     期望/实际/掩码/差异 —— 已完成；
+  - 顶层参数覆盖（已完成）：`Stimulus.params` 随 `ivstim` 保存，生成 TB 实例化上写入 `#(.NAME(value))`，
+    激励面板「参数…」读取项目索引中的 parameter 默认值并校验后保存——已完成；
   - 自动生成标准 Verilog-2005 testbench（时钟发生器、时间线事件、$dumpfile/$dumpvars、$finish）——已完成；
   - 通过 SimSession `extraSources`/`topOverride` 在 IDE 内运行生成 TB，复用波形/信号树/调试——已完成；
   - 批量激励回归（已完成）：`src/app/regression.ts` 顺序读取 `stimulus/*.ivstim`，执行端口提取、TB 生成/仿真与

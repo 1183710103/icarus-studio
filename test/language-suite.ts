@@ -80,6 +80,7 @@ async function main(): Promise<void> {
     const width = sym('adder', 'WIDTH')!;
     assert.equal(width.kind, 'parameter');
     assert.equal(width.line, 2);
+    assert.equal(width.parameterValue, '8');
     const a = sym('adder', 'a')!;
     assert.equal(a.kind, 'port');
     assert.equal(a.direction, 'input');

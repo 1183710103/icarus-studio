@@ -2509,6 +2509,9 @@ function openWaveAddDialog(): void {
 /* ------------------------------------------------------------------ */
 
 function bindDialogs(): void {
+  $('param-close').addEventListener('click', () => $dialog('param-dialog').close());
+  $('param-cancel').addEventListener('click', () => $dialog('param-dialog').close());
+  $('param-form').addEventListener('submit', event => { void saveStimParamsDialog(event); });
   $('regression-close').addEventListener('click', () => $dialog('regression-dialog').close());
   $('regression-ok').addEventListener('click', () => $dialog('regression-dialog').close());
   $('regression-copy').addEventListener('click', () => {
@@ -3024,6 +3027,9 @@ function updateStimControls(): void {
   $button('stim-preview').disabled = !ready || busy;
   $button('stim-export').disabled = !ready || busy;
   $button('stim-run').disabled = !ready || busy;
+  $button('stim-params').disabled = !ready || busy;
+  const paramCount = Object.keys(stimModel?.params ?? {}).filter(name => (stimModel?.params?.[name] ?? '').trim()).length;
+  $button('stim-params').textContent = paramCount ? `参数(${paramCount})…` : '参数…';
   $button('stim-regression').disabled = !project || !project.modules.length || busy;
 }
 
@@ -3059,6 +3065,7 @@ async function loadStimulusPorts(): Promise<void> {
     stimLoadedTop = top;
     stimModel = raw ? coerceStimulus(raw, top, ports) : defaultStimulus(top, ports);
     if (!stimModel.expect) stimModel.expect = {};
+    if (!stimModel.params) stimModel.params = {};
     stimCheckResults.clear();
     stimCheckRunning = false;
     stimCheckBuffer = '';
@@ -3740,6 +3747,64 @@ async function runRegressionSuite(): Promise<void> {
   }
 }
 
+function moduleParametersForTop(top: string): SymbolInfo[] {
+  const mod = verilogIndex.modules.get(top);
+  if (!mod) return [];
+  return [...mod.symbols.values()]
+    .filter(symbol => symbol.kind === 'parameter')
+    .sort((a, b) => a.line - b.line || a.column - b.column);
+}
+
+function openStimParamsDialog(): void {
+  if (!project || !stimModel || !stimTop) return;
+  const params = moduleParametersForTop(stimTop);
+  if (!params.length) {
+    showToast(`顶层模块 ${stimTop} 没有可覆盖的 parameter 参数`, 'info');
+    return;
+  }
+  const list = $('param-list');
+  list.replaceChildren();
+  for (const param of params) {
+    const row = el('div', 'param-row');
+    row.append(el('span', 'param-name', param.name));
+    row.append(el('span', 'param-default', `默认 ${param.parameterValue ?? '—'}`));
+    const input = document.createElement('input');
+    input.className = 'text-input mono param-input';
+    input.dataset.param = param.name;
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    input.placeholder = param.parameterValue ? `默认 ${param.parameterValue}` : '使用默认值';
+    input.value = stimModel?.params?.[param.name] ?? '';
+    row.append(input);
+    list.append(row);
+  }
+  $('param-note').textContent = `参数覆盖写入生成 TB 的 ${stimTop} #(.参数(值)) 实例，留空使用模块默认值。若参数影响端口位宽，请重新读取端口并确保激励位宽匹配。`;
+  $('param-error').textContent = '';
+  $dialog('param-dialog').showModal();
+  list.querySelector<HTMLInputElement>('.param-input')?.focus();
+}
+
+async function saveStimParamsDialog(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!stimModel) return;
+  const params: Record<string, string> = {};
+  $('param-list').querySelectorAll<HTMLInputElement>('.param-input').forEach(input => {
+    const name = input.dataset.param ?? '';
+    const value = input.value.trim();
+    if (name && value) params[name] = value;
+  });
+  const errors = validateStimulus({ ...stimModel, params }, stimPorts).filter(error => error.startsWith('参数'));
+  if (errors.length) {
+    $('param-error').textContent = errors.join('；');
+    return;
+  }
+  stimModel.params = params;
+  $dialog('param-dialog').close();
+  markStimChanged();
+  updateStimControls();
+  showToast(Object.keys(params).length ? `已设置 ${Object.keys(params).length} 个参数覆盖` : '已恢复默认参数', 'success');
+}
+
 function bindStimulusPanel(): void {
   $select('stim-top').addEventListener('change', () => {
     if (stimBusy) return;
@@ -3757,12 +3822,15 @@ function bindStimulusPanel(): void {
     if (activePanel === 'stimulus') void loadStimulusPorts();
   });
   $button('stim-refresh').onclick = () => { void loadStimulusPorts(); };
+  $button('stim-params').onclick = openStimParamsDialog;
   $button('stim-regression').onclick = () => { void runRegressionSuite(); };
   $button('stim-auto').onclick = () => {
     if (!project || !stimPorts.length || !stimTop) { showToast('请先读取端口', 'error'); return; }
     const previousExpect = stimModel?.expect ? { ...stimModel.expect } : {};
+    const previousParams = stimModel?.params ? { ...stimModel.params } : {};
     stimModel = defaultStimulus(stimTop, stimPorts);
     stimModel.expect = previousExpect;
+    stimModel.params = previousParams;
     stimCheckResults.clear();
     if (!stimSelected || !stimPorts.some(p => p.name === stimSelected && p.direction === 'input')) {
       stimSelected = stimPorts.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name

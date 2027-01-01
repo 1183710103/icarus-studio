@@ -31,6 +31,8 @@ export interface SymbolInfo {
   macroParams?: string;
   /** Preprocessor macro replacement text. */
   macroBody?: string;
+  /** Default value expression of a parameter/localparam, when present. */
+  parameterValue?: string;
 }
 
 export interface IndexedOccurrence {
@@ -783,7 +785,11 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
             const eq = findTopLevel(tokens, prefix.next, pe, '=');
             const nameTokIn = firstDeclaredIdent(tokens, prefix.next, eq >= 0 ? eq : pe);
             if (nameTokIn) {
-              defineSymbol(nameTokIn, inheritedKind, { rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数' });
+              const parameterValue = eq >= 0 ? tokens.slice(eq + 1, pe).map(t => t.text).join(' ').trim() : undefined;
+              defineSymbol(nameTokIn, inheritedKind, {
+                rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数',
+                ...(parameterValue ? { parameterValue } : {}),
+              });
             }
           }
           h = close + 1;
@@ -935,7 +941,11 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
           for (const [ds, de] of declarators) {
             const eq = findTopLevel(tokens, ds, de, '=');
             const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
-            if (nt) defineSymbol(nt, kind, { rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数' });
+            const parameterValue = eq >= 0 ? tokens.slice(eq + 1, de).map(t => t.text).join(' ').trim() : undefined;
+            if (nt) defineSymbol(nt, kind, {
+              rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数',
+              ...(parameterValue ? { parameterValue } : {}),
+            });
           }
           k = stmtEnd + 1;
           continue;

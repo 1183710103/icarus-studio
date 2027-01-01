@@ -19,6 +19,8 @@ export interface Stimulus {
   signals: Record<string, StimulusSignal>;
   /** Optional expected values keyed by output port name (hex or binary text). */
   expect?: Record<string, string>;
+  /** Optional top-module parameter overrides passed via #(.NAME(value)). */
+  params?: Record<string, string>;
 }
 
 export function roundTime(ns: number): number {
@@ -68,7 +70,7 @@ export function defaultStimulus(top: string, ports: PortInfo[]): Stimulus {
     }
     signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
   }
-  return { version: 1, top, stopTime: 100, signals, expect: {} };
+  return { version: 1, top, stopTime: 100, signals, expect: {}, params: {} };
 }
 
 /** Merge a loaded/partial stimulus file with defaults for the given ports. */
@@ -83,6 +85,7 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
       ? input.stopTime : defaults.stopTime,
     signals: {},
     expect: {},
+    params: {},
   };
   const rawSignals = (input.signals && typeof input.signals === 'object') ? input.signals as Record<string, unknown> : {};
   for (const port of ports) {
@@ -122,6 +125,11 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
     if (port.direction !== 'output') continue;
     const raw = rawExpect[port.name];
     if (typeof raw === 'string' && raw.trim()) out.expect![port.name] = raw.trim();
+  }
+  const rawParams = (input.params && typeof input.params === 'object') ? input.params as Record<string, unknown> : {};
+  for (const [name, rawValue] of Object.entries(rawParams)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(name)) continue;
+    if (typeof rawValue === 'string' && rawValue.trim()) out.params![name] = rawValue.trim();
   }
   return out;
 }
@@ -339,6 +347,18 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
       errors.push(`输出端口「${port.name}」期望值无效：${(error as Error).message}`);
     }
   }
+  const params = stimulus.params ?? {};
+  for (const [name, rawValue] of Object.entries(params)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(name)) {
+      errors.push(`参数名「${name}」无效`);
+      continue;
+    }
+    if (typeof rawValue !== 'string' || !rawValue.trim()) continue;
+    const value = rawValue.trim();
+    if (!/^[A-Za-z0-9_$'()+\-*/%<>=!&|^~?:. \[\]]+$/.test(value) || value.includes('//') || value.includes('/*')) {
+      errors.push(`参数「${name}」的值包含不支持的字符`);
+    }
+  }
   return errors;
 }
 
@@ -475,7 +495,19 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
     lines.push(`  ${kind} ${declRange(port)}${port.name};`);
   }
   if (ports.length) lines.push('');
-  lines.push(`  ${top} dut (`);
+  const paramEntries = Object.entries(stimulus.params ?? {})
+    .map(([name, value]) => [name, value.trim()] as const)
+    .filter(([, value]) => value !== '');
+  if (paramEntries.length) {
+    lines.push(`  ${top} #(`);
+    paramEntries.forEach(([name, value], index) => {
+      const comma = index === paramEntries.length - 1 ? '' : ',';
+      lines.push(`    .${name}(${value})${comma}`);
+    });
+    lines.push('  ) dut (');
+  } else {
+    lines.push(`  ${top} dut (`);
+  }
   ports.forEach((port, index) => {
     const comma = index === ports.length - 1 ? '' : ',';
     lines.push(`    .${port.name}(${port.name})${comma}`);
