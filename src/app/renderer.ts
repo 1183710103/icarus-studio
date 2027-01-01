@@ -11,6 +11,7 @@ import type {
 import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
 import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
+import { replaceText, searchFiles, searchText, type SearchMatch, type SearchOptions } from './search';
 import { formatTimePs, formatValue, type VcdData } from './vcd';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText,
@@ -287,6 +288,7 @@ let execDecorations!: monaco.editor.IEditorDecorationsCollection;
 let waveView!: WaveformView;
 let referenceVcd: { data: VcdData; name: string } | null = null;
 let referenceComparison: ReferenceComparison | null = null;
+let searchMatches: SearchMatch[] = [];
 
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
@@ -1076,6 +1078,166 @@ async function saveActive(): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ */
+/* Project-wide search and replace                                     */
+/* ------------------------------------------------------------------ */
+
+function searchOptionsFromUi(): SearchOptions {
+  return {
+    caseSensitive: $input('search-case').checked,
+    wholeWord: $input('search-word').checked,
+    regex: $input('search-regex').checked,
+  };
+}
+
+async function collectSearchFiles(): Promise<{ path: string; text: string }[]> {
+  if (!project) return [];
+  const projectRef = project;
+  return Promise.all(projectRef.verilogFiles.map(async rel => {
+    const doc = docs.get(rel);
+    if (doc) return { path: rel, text: doc.model.getValue() };
+    const cached = indexTexts.get(rel);
+    if (cached !== undefined) return { path: rel, text: cached };
+    try {
+      return { path: rel, text: await api.readFile(rel) };
+    } catch {
+      return { path: rel, text: '' };
+    }
+  }));
+}
+
+function setSearchStatus(text: string, error = false): void {
+  const status = $('search-status');
+  status.textContent = text;
+  status.classList.toggle('error', error);
+}
+
+function renderSearchResults(result: { matches: SearchMatch[]; totalMatches: number; filesSearched: number; truncated: boolean }): void {
+  const results = $('search-results');
+  results.replaceChildren();
+  if (!result.totalMatches) {
+    setSearchStatus(`在 ${result.filesSearched} 个文件中未找到匹配项。`);
+    results.append(el('div', 'search-empty', '没有匹配结果'));
+    return;
+  }
+  const displayLimit = 500;
+  const shown = result.matches.slice(0, displayLimit);
+  const truncated = result.truncated || result.totalMatches > shown.length;
+  setSearchStatus(`共 ${result.totalMatches} 处匹配，${result.filesSearched} 个文件` +
+    (truncated ? `（仅显示前 ${shown.length} 处，可增加关键字缩小范围）` : ''));
+  for (const match of shown) {
+    const row = el('button', 'search-hit') as HTMLButtonElement;
+    row.type = 'button';
+    row.title = '点击跳转到匹配位置';
+    const loc = el('span', 'search-hit-loc', `${match.file}:${match.line}:${match.column}`);
+    const text = el('span', 'search-hit-text');
+    const start = Math.max(0, match.column - 1);
+    const end = Math.min(match.lineText.length, start + match.matchText.length);
+    if (start <= match.lineText.length && end >= start) {
+      text.append(
+        match.lineText.slice(0, start),
+        el('mark', '', match.lineText.slice(start, end) || match.matchText),
+        match.lineText.slice(end),
+      );
+    } else {
+      text.textContent = match.lineText;
+    }
+    row.append(loc, text);
+    row.onclick = () => {
+      $dialog('search-dialog').close();
+      void revealSearchMatch(match);
+    };
+    results.append(row);
+  }
+}
+
+async function revealSearchMatch(match: SearchMatch): Promise<void> {
+  await openFile(match.file, { line: match.line });
+  const doc = docs.get(match.file);
+  if (!doc) return;
+  const line = clamp(match.line, 1, doc.model.getLineCount());
+  const lineLength = doc.model.getLineContent(line).length;
+  const start = clamp(match.column, 1, lineLength + 1);
+  const end = clamp(match.endColumn, start, lineLength + 1);
+  editor.setSelection(new monaco.Range(line, start, line, end));
+  editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Smooth);
+  editor.focus();
+}
+
+async function runProjectSearch(): Promise<void> {
+  if (!project) return;
+  const query = $input('search-query').value;
+  const options = searchOptionsFromUi();
+  try {
+    const files = await collectSearchFiles();
+    const result = searchFiles(files, query, options);
+    searchMatches = result.matches;
+    renderSearchResults(result);
+  } catch (error) {
+    searchMatches = [];
+    $('search-results').replaceChildren(el('div', 'search-empty', '搜索表达式无效'));
+    setSearchStatus(errorText(error), true);
+  }
+}
+
+async function replaceAllInProject(): Promise<void> {
+  if (!project) return;
+  if (projectMutationBlocked()) return;
+  const query = $input('search-query').value;
+  const replacement = $input('search-replace').value;
+  const options = searchOptionsFromUi();
+  try {
+    const files = await collectSearchFiles();
+    // Validate the expression even when no match exists.
+    searchFiles(files, query, options);
+    const affected = files
+      .map(file => ({ file: file.path, matches: searchText(file.path, file.text, query, options) }))
+      .filter(item => item.matches.length > 0);
+    const total = affected.reduce((sum, item) => sum + item.matches.length, 0);
+    if (!total) {
+      setSearchStatus('未找到可替换的匹配项。');
+      return;
+    }
+    if (!window.confirm(`确定在 ${affected.length} 个文件中替换 ${total} 处匹配吗？`)) return;
+    let changedFiles = 0;
+    let changedMatches = 0;
+    for (const item of affected) {
+      if (!await ensureDocLoaded(item.file)) continue;
+      const doc = docs.get(item.file);
+      if (!doc) continue;
+      const result = replaceText(doc.model.getValue(), query, options, replacement);
+      if (!result.count) continue;
+      doc.model.setValue(result.text);
+      changedFiles += 1;
+      changedMatches += result.count;
+    }
+    showToast(`已替换 ${changedMatches} 处匹配（${changedFiles} 个文件）`, 'success');
+    void refreshProjectIndex();
+    await runProjectSearch();
+  } catch (error) {
+    setSearchStatus(errorText(error), true);
+  }
+}
+
+function openSearchDialog(): void {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  const selection = editor?.getSelection();
+  if (selection && !selection.isEmpty() && activePath) {
+    const selected = editor.getModel()?.getValueInRange(selection) ?? '';
+    if (selected && !/[\r\n]/.test(selected) && selected.length <= 240) {
+      $input('search-query').value = selected;
+    }
+  }
+  const dialog = $dialog('search-dialog');
+  if (!dialog.open) dialog.showModal();
+  const query = $input('search-query');
+  query.focus();
+  query.select();
+}
+
+/* ------------------------------------------------------------------ */
 /* Project open / settings / new file                                  */
 /* ------------------------------------------------------------------ */
 
@@ -1135,6 +1297,13 @@ function applyProject(next: ProjectData): void {
   referenceVcd = null;
   referenceComparison = null;
   waveView?.setReferenceData(null);
+  searchMatches = [];
+  const searchDialog = document.getElementById('search-dialog') as HTMLDialogElement | null;
+  if (searchDialog?.open) searchDialog.close();
+  const searchResultsEl = document.getElementById('search-results');
+  if (searchResultsEl) searchResultsEl.replaceChildren();
+  const searchStatusEl = document.getElementById('search-status');
+  if (searchStatusEl) searchStatusEl.textContent = '输入查找内容后点击「搜索」或按回车。';
   watchNames = [...(next.config.debug?.watches ?? [])];
   collapsedDirs.clear();
   $('welcome').hidden = false;
@@ -1419,6 +1588,7 @@ function updateControls(): void {
   $button('btn-settings').disabled = !hasProject;
   $button('btn-save').disabled = !activePath;
   $button('btn-check').disabled = !hasProject || busy || active;
+  $button('btn-search').disabled = !hasProject;
   $button('btn-synth').disabled = !hasProject || synthBusy || busy;
   $button('btn-synth-settings').disabled = !hasProject || synthBusy || busy;
   $button('btn-view-netlist').disabled = !netlistController?.hasDesign();
@@ -2227,6 +2397,16 @@ function openWaveAddDialog(): void {
 /* ------------------------------------------------------------------ */
 
 function bindDialogs(): void {
+  $('search-close').addEventListener('click', () => $dialog('search-dialog').close());
+  $('search-cancel').addEventListener('click', () => $dialog('search-dialog').close());
+  $('search-run').addEventListener('click', () => { void runProjectSearch(); });
+  $('search-replace-all').addEventListener('click', () => { void replaceAllInProject(); });
+  $('search-query').addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); void runProjectSearch(); }
+  });
+  $('search-replace').addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); void replaceAllInProject(); }
+  });
   $('settings-close').addEventListener('click', () => $dialog('settings-dialog').close());
   $('settings-cancel').addEventListener('click', () => $dialog('settings-dialog').close());
   $('settings-form').addEventListener('submit', event => { void saveSettingsDialog(event); });
@@ -2272,6 +2452,7 @@ function bindToolbar(): void {
   $button('btn-settings').onclick = openSettingsDialog;
   $button('btn-save').onclick = () => { void saveActive(); };
   $button('btn-check').onclick = () => { void runCheck(true); };
+  $button('btn-search').onclick = openSearchDialog;
   $button('btn-synth').onclick = () => { void runSynthesisFlow(); };
   $button('btn-synth-settings').onclick = openSynthDialog;
   $button('btn-view-code').onclick = () => setView('code');
@@ -2371,6 +2552,11 @@ function bindKeyboard(): void {
     if (event.defaultPrevented) return;
     if (event.key === 'Escape') closeTreeMenu();
     const ctrl = event.ctrlKey || event.metaKey;
+    if (ctrl && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f') {
+      event.preventDefault();
+      openSearchDialog();
+      return;
+    }
     if (ctrl && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 's') {
       event.preventDefault();
       void saveActive();

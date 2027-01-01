@@ -20,6 +20,7 @@
       <button id="btn-settings" class="btn" title="项目设置" disabled>项目设置</button>
       <button id="btn-save" class="btn" title="保存当前文件 (Ctrl+S)" disabled>保存</button>
       <button id="btn-check" class="btn" title="使用 Icarus Verilog 编译检查" disabled>编译检查</button>
+      <button id="btn-search" class="btn" title="项目内搜索与替换 (Ctrl+Shift+F)" disabled>搜索</button>
     </div>
     <div class="toolbar-sep"></div>
     <div class="toolbar-group">
@@ -305,6 +306,37 @@
         <button type="submit" class="btn primary" id="settings-save">保存设置</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="search-dialog" class="dialog search-dialog">
+    <div class="dialog-form">
+      <div class="dialog-header">
+        <h2>项目内搜索与替换</h2>
+        <button type="button" class="icon-btn" id="search-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="search-row">
+          <input id="search-query" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="查找内容…（支持普通文本或正则）">
+          <button type="button" class="btn primary" id="search-run">搜索</button>
+        </div>
+        <div class="search-row">
+          <input id="search-replace" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="替换为…（正则模式支持 $1 捕获组）">
+          <button type="button" class="btn" id="search-replace-all">全部替换</button>
+        </div>
+        <div class="search-options">
+          <label><input type="checkbox" id="search-case"> 区分大小写</label>
+          <label><input type="checkbox" id="search-word"> 全词匹配</label>
+          <label><input type="checkbox" id="search-regex"> 正则表达式</label>
+          <span class="search-shortcut">Ctrl+Shift+F 打开</span>
+        </div>
+        <div id="search-status" class="search-status">输入查找内容后点击「搜索」或按回车。</div>
+        <div id="search-results" class="search-results"></div>
+      </div>
+      <div class="dialog-footer">
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="search-cancel">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="newfile-dialog" class="dialog small-dialog">

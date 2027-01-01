@@ -1379,3 +1379,36 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .qis-wave-chip button:hover { color: #ffb3bd; }
 .qis-wave-canvas-wrap { border: 1px solid var(--border-soft); border-radius: 5px; background: #101823; overflow: hidden; }
 .qis-wave-canvas { display: block; width: 100%; cursor: crosshair; }
+
+/* ---------- project search dialog ---------- */
+
+.dialog.search-dialog { width: min(780px, calc(100vw - 48px)); }
+.search-row { display: flex; gap: 8px; align-items: center; }
+.search-row .text-input { flex: 1; min-width: 0; height: 28px; font-size: 12px; }
+.search-row .btn { flex: none; min-width: 78px; }
+.search-options { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 11.5px; }
+.search-options label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.search-options input { accent-color: #2fbfa0; width: 13px; height: 13px; }
+.search-shortcut { margin-left: auto; color: var(--muted-2); font-size: 10.5px; }
+.search-status { color: var(--muted); font-size: 11.5px; min-height: 17px; }
+.search-status.error { color: #ffb3bd; }
+.search-results { max-height: 340px; min-height: 100px; overflow: auto; border: 1px solid var(--border-soft); border-radius: 5px; background: #0f1620; }
+.search-empty { color: var(--muted-2); padding: 16px; font-size: 12px; text-align: center; }
+.search-hit {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-bottom: 1px solid rgba(126, 150, 180, 0.08);
+  background: transparent;
+  color: #d6e3f2;
+  cursor: pointer;
+  text-align: left;
+}
+.search-hit:hover { background: rgba(122, 162, 247, 0.12); }
+.search-hit-loc { color: var(--accent-2); font-family: var(--font-mono); font-size: 10.5px; }
+.search-hit-text { font-family: var(--font-mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: #cfdaea; }
+.search-hit-text mark { background: rgba(243, 185, 102, 0.3); color: #ffe2b3; border-radius: 2px; padding: 0 1px; }

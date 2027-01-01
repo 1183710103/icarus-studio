@@ -21,6 +21,7 @@ import { buildProjectIndex } from '../src/app/verilog-index';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText,
 } from '../src/app/waveform-compare';
+import { replaceText, searchFiles, searchText } from '../src/app/search';
 
 let passed = 0;
 const failures: string[] = [];
@@ -460,6 +461,54 @@ b11111111 "
     assert.match(report, /\[缺失\] tb\.onlycur/);
     assert.match(report, /\[位宽不同\] tb\.bus/);
     assert.match(report, /\[一致\] tb\.clk/);
+  });
+
+  await test('project search and replace: literal, case, whole-word, regex, captures and truncation', () => {
+    const text = 'module Counter;\n  wire counter = 1;\n  wire my_counter = Counter;\nendmodule\n';
+    assert.equal(searchText('a.v', text, 'counter').length, 4);
+    assert.equal(searchText('a.v', text, 'counter', { caseSensitive: true }).length, 2);
+    assert.equal(searchText('a.v', text, 'counter', { wholeWord: true }).length, 3);
+    assert.equal(searchText('a.v', text, 'counter', { wholeWord: true, caseSensitive: true }).length, 1);
+    const hit = searchText('a.v', text, 'wire', { caseSensitive: true })[1];
+    assert.deepEqual(hit, {
+      file: 'a.v', line: 3, column: 3, endColumn: 7,
+      lineText: '  wire my_counter = Counter;', matchText: 'wire',
+    });
+    const regexHits = searchText('a.v', text, 'wire\\s+(my_)?(\\w+)', { regex: true });
+    assert.equal(regexHits.length, 2);
+    assert.equal(regexHits[0].matchText, 'wire counter');
+    assert.equal(searchText('a.v', text, 'x*').length, 0);
+    assert.throws(() => searchText('a.v', text, '(', { regex: true }), /正则表达式无效/);
+    assert.throws(() => searchText('a.v', text, ''), /请输入查找内容/);
+
+    const replaced = replaceText(text, 'counter', {}, 'count');
+    assert.equal(replaced.count, 4);
+    assert.equal(replaced.text, 'module count;\n  wire count = 1;\n  wire my_count = count;\nendmodule\n');
+    const literalDollar = replaceText('a a', 'a', {}, '$1');
+    assert.equal(literalDollar.text, '$1 $1');
+    const regexReplace = replaceText(text, '(my_)?(counter)', { regex: true, caseSensitive: false }, '$1$2_x');
+    assert.equal(regexReplace.count, 4);
+    assert.match(regexReplace.text, /module Counter_x/);
+    assert.match(regexReplace.text, /wire counter_x/);
+    assert.match(regexReplace.text, /my_counter_x/);
+    const groupRef = replaceText('abc123', '(\\d+)', { regex: true }, '<$1>');
+    assert.equal(groupRef.text, 'abc<123>');
+    const dollar = replaceText('abc', 'b', {}, '$$');
+    assert.equal(dollar.text, 'a$$c');
+
+    const files = [
+      { path: 'a.v', text: 'x\nx\n' },
+      { path: 'b.v', text: 'x\n' },
+    ];
+    const result = searchFiles(files, 'x');
+    assert.equal(result.filesSearched, 2);
+    assert.equal(result.totalMatches, 3);
+    assert.equal(result.truncated, false);
+    const many = [{ path: 'big.v', text: 'x\n'.repeat(2100) }];
+    const capped = searchFiles(many, 'x');
+    assert.equal(capped.totalMatches, 2100);
+    assert.equal(capped.matches.length, 2000);
+    assert.equal(capped.truncated, true);
   });
 
   await test('module hierarchy separates testbenches, auto-detects top and expands instances', () => {
