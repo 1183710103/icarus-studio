@@ -94,6 +94,8 @@ export class NetlistController {
   private memorySelectedAddress: number | null = null;
   private memoryRadix: DesignRadix = 'hex';
   private readonly memoryPageSize = 32;
+  private waveSignalIds: string[] = [];
+  private waveSelectedSignalId = '';
   private criticalEnabled = false;
   private needsFitOnShow = false;
 
@@ -268,19 +270,24 @@ export class NetlistController {
     document.querySelectorAll<HTMLButtonElement>('.netlist-side-tab').forEach(btn => {
       btn.onclick = () => {
         const side = btn.dataset.netSide;
-        this.selectSideTab(side === 'signal' ? 'signal' : side === 'memory' ? 'memory' : 'stats');
+        this.selectSideTab(side === 'signal' ? 'signal' : side === 'memory' ? 'memory' : side === 'wave' ? 'wave' : 'stats');
       };
     });
   }
 
-  private selectSideTab(tab: 'stats' | 'signal' | 'memory'): void {
+  private selectSideTab(tab: 'stats' | 'signal' | 'memory' | 'wave'): void {
     document.querySelectorAll<HTMLButtonElement>('.netlist-side-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.netSide === tab);
     });
     byId('netlist-side-stats').hidden = tab !== 'stats';
     byId('netlist-side-signal').hidden = tab !== 'signal';
     byId('netlist-side-memory').hidden = tab !== 'memory';
+    byId('netlist-side-wave').hidden = tab !== 'wave';
     if (tab === 'memory') this.renderMemoryPanel();
+    if (tab === 'wave') {
+      this.renderQisWavePanel();
+      this.sendRequest();
+    }
   }
 
   clear(): void {
@@ -300,6 +307,8 @@ export class NetlistController {
     this.selectedMemoryId = '';
     this.memoryPage = 0;
     this.memorySelectedAddress = null;
+    this.waveSignalIds = [];
+    this.waveSelectedSignalId = '';
     this.scopes = [];
     this.signalsById.clear();
     this.interactive = false;
@@ -315,6 +324,7 @@ export class NetlistController {
     byId('netlist-side-stats').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
     byId('netlist-side-signal').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
     byId('netlist-side-memory').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
+    byId('netlist-side-wave').replaceChildren(makeEl('div', 'netlist-empty', '尚未综合。'));
     byId('netlist-status').textContent = '尚未综合';
     byId('netlist-status').className = 'netlist-status';
     const host = byId('schematic');
@@ -385,6 +395,10 @@ export class NetlistController {
     this.memoryPage = 0;
     this.memorySelectedAddress = null;
     this.memoryRadix = 'hex';
+    const defaultWaves = design.signals.filter(s => s.direction && s.bits && !s.name.includes('.')).slice(0, 8);
+    const fallbackWaves = design.signals.filter(s => s.bits).slice(0, 4);
+    this.waveSignalIds = (defaultWaves.length ? defaultWaves : fallbackWaves).map(s => s.id);
+    this.waveSelectedSignalId = design.signals[0]?.id ?? '';
     this.scopes = [design.root];
     this.signalsById.clear();
     for (const signal of design.signals) this.signalsById.set(signal.id, signal);
@@ -408,6 +422,7 @@ export class NetlistController {
     this.renderStats();
     this.renderSignalDetailPlaceholder();
     this.renderMemoryPanel();
+    this.renderQisWavePanel();
     this.selectSideTab('stats');
     byId('netlist-side-stats').scrollTop = 0;
 
@@ -500,10 +515,15 @@ export class NetlistController {
 
   private sendRequest(mutation?: Request['mutation']): void {
     if (!this.design || !this.worker || !this.interactive) return;
+    const watched: Request['view']['watched'] = [];
+    for (const id of this.waveSignalIds) {
+      const signal = this.signalsById.get(id);
+      if (signal?.bits) watched.push({ id: signal.id, bits: signal.bits });
+    }
     const data: Request = {
       version: ++this.version,
       mutation,
-      view: { cursor: this.cursor, start: 0, end: this.endTicks, watched: [] },
+      view: { cursor: this.cursor, start: 0, end: this.endTicks, watched },
     };
     this.worker.postMessage(data);
   }
@@ -514,6 +534,7 @@ export class NetlistController {
     this.schematic.update(values, this.palette, signal => signal.width === 1 ? 'bin' : 'hex', '');
     this.updateSelectedValue();
     this.updateMemoryValues();
+    this.drawQisWavePanel();
     if (this.interactive && this.frame && this.frame.computed >= this.endTicks) {
       if (!this.simulationError) this.setNetlistStatus('快速仿真就绪', 'ok');
     }
@@ -678,6 +699,279 @@ export class NetlistController {
       container.append(makeEl('div', 'netlist-empty',
         '左侧电路图可点击输入端口翻转电平（单位输入左键直接翻转，多位输入在「选中项」中修改）。时间轴按 1 ns 时钟周期、100 ns 窗口计算，点击「播放」自动推进。'));
     }
+  }
+
+  private addQisWave(id: string): void {
+    if (!this.signalsById.has(id)) return;
+    if (!this.waveSignalIds.includes(id)) this.waveSignalIds.push(id);
+    this.waveSelectedSignalId = id;
+    this.selectSideTab('wave');
+    this.drawQisWavePanel();
+    if (!this.interactive) this.options.notify('设计规模较大，交互快速仿真已关闭', 'info');
+  }
+
+  private renderQisWavePanel(): void {
+    const container = byId('netlist-side-wave');
+    container.replaceChildren();
+    if (!this.design) {
+      container.append(makeEl('div', 'netlist-empty', '尚未综合。'));
+      return;
+    }
+    const header = makeEl('div', 'qis-wave-header');
+    header.append(makeEl('div', 'qis-wave-title', 'QIS 波形'));
+    header.append(makeEl('div', 'netlist-empty',
+      '显示快速仿真当前时间范围内选中信号的时序波形；点击波形区域可移动时间光标。'));
+    container.append(header);
+
+    const signals = [...this.design.signals].filter(s => s.bits).sort((a, b) => {
+      const ad = a.direction ? 0 : 1;
+      const bd = b.direction ? 0 : 1;
+      return ad - bd || a.name.localeCompare(b.name);
+    });
+    const controls = makeEl('div', 'qis-wave-controls');
+    const select = makeEl('select', 'select qis-wave-select') as HTMLSelectElement;
+    for (const signal of signals) {
+      const opt = document.createElement('option');
+      opt.value = signal.id;
+      opt.textContent = `${signal.name} · ${signal.width} 位`;
+      select.append(opt);
+    }
+    if (!signals.some(s => s.id === this.waveSelectedSignalId)) {
+      this.waveSelectedSignalId = signals[0]?.id ?? '';
+    }
+    select.value = this.waveSelectedSignalId;
+    select.onchange = () => { this.waveSelectedSignalId = select.value; };
+    const add = makeEl('button', 'btn small primary', '添加') as HTMLButtonElement;
+    add.type = 'button';
+    add.disabled = !signals.length || !this.interactive;
+    add.onclick = () => { if (select.value) this.addQisWave(select.value); };
+    controls.append(select, add);
+    container.append(controls);
+
+    if (this.waveSignalIds.length) {
+      const chips = makeEl('div', 'qis-wave-chips');
+      for (const id of this.waveSignalIds) {
+        const signal = this.signalsById.get(id);
+        if (!signal) continue;
+        const chip = makeEl('span', 'qis-wave-chip');
+        const label = makeEl('span', '', signal.name);
+        label.title = signal.name;
+        const remove = makeEl('button', '', '×') as HTMLButtonElement;
+        remove.type = 'button';
+        remove.title = '从 QIS 波形移除';
+        remove.onclick = () => {
+          this.waveSignalIds = this.waveSignalIds.filter(item => item !== id);
+          this.renderQisWavePanel();
+          this.sendRequest();
+        };
+        chip.append(label, remove);
+        chips.append(chip);
+      }
+      container.append(chips);
+    }
+
+    const wrap = makeEl('div', 'qis-wave-canvas-wrap');
+    const canvas = makeEl('canvas', 'qis-wave-canvas') as HTMLCanvasElement;
+    wrap.append(canvas);
+    container.append(wrap);
+    if (!this.interactive) {
+      container.append(makeEl('div', 'netlist-empty', '当前设计规模较大，交互快速仿真已关闭，无法绘制 QIS 波形。'));
+    } else if (this.simulationError) {
+      container.append(makeEl('div', 'netlist-empty', '快速仿真不可用，无法绘制 QIS 波形。'));
+    }
+    canvas.addEventListener('click', event => {
+      if (!this.interactive) return;
+      const rect = canvas.getBoundingClientRect();
+      const left = 122;
+      const right = Math.max(left + 10, rect.width - 8);
+      const x = event.clientX - rect.left;
+      if (x < left || x > right) return;
+      this.stopPlaying();
+      this.setCursor(Math.round(((x - left) / (right - left)) * this.endTicks));
+    });
+    this.drawQisWavePanel();
+  }
+
+  private qisWaveValueAt(changes: { time: number; value: Vector }[], time: number, width: number): Vector {
+    if (!changes.length) return Array(width).fill('x');
+    let low = 0;
+    let high = changes.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (changes[mid].time <= time) low = mid + 1;
+      else high = mid;
+    }
+    return low === 0 ? Array(width).fill('x') : changes[low - 1].value;
+  }
+
+  private drawQisWavePanel(): void {
+    const canvas = document.querySelector<HTMLCanvasElement>('.qis-wave-canvas');
+    if (!canvas) return;
+    const wrap = canvas.parentElement as HTMLElement | null;
+    const cssWidth = Math.max(232, wrap?.clientWidth || 242);
+    const rows = this.waveSignalIds.map(id => this.signalsById.get(id)).filter((s): s is Signal => !!s);
+    const headerH = 18;
+    const rowH = 30;
+    const height = headerH + Math.max(1, rows.length) * rowH + 4;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.style.height = `${height}px`;
+    canvas.width = Math.max(1, Math.round(cssWidth * dpr));
+    canvas.height = Math.max(1, Math.round(height * dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, height);
+    ctx.fillStyle = '#101823';
+    ctx.fillRect(0, 0, cssWidth, height);
+    ctx.font = '10px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    const left = 122;
+    const right = Math.max(left + 10, cssWidth - 8);
+    if (!rows.length) {
+      ctx.fillStyle = '#7f93ab';
+      ctx.font = '11px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
+      ctx.fillText(this.interactive ? '添加信号以查看 QIS 波形' : '未选择波形信号', 12, 34);
+      return;
+    }
+    const span = Math.max(1, this.endTicks);
+    const xOf = (t: number) => left + (Math.min(span, Math.max(0, t)) / span) * (right - left);
+    // Time grid and labels.
+    ctx.strokeStyle = 'rgba(126, 150, 180, 0.14)';
+    ctx.lineWidth = 1;
+    for (const t of [0, span / 2, span]) {
+      const x = Math.round(xOf(t)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, headerH - 4);
+      ctx.lineTo(x, height - 2);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#8fa3bb';
+    ctx.font = '9.5px "Cascadia Code", "Consolas", monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('0', left, headerH / 2 + 1);
+    ctx.textAlign = 'right';
+    ctx.fillText(formatTimePs(this.endTicks * STEP_PS), right, headerH / 2 + 1);
+    ctx.textAlign = 'left';
+
+    const colors = ['#5ae9bd', '#7aa2f7', '#f3b966', '#bb9af7', '#f7768e', '#73daca', '#e0af68', '#9ece6a'];
+    const frameReady = !!this.frame && this.frame.cursor === this.cursor && this.frame.computed >= this.cursor;
+    for (let i = 0; i < rows.length; i += 1) {
+      const signal = rows[i];
+      const top = headerH + i * rowH;
+      const y1 = top + 5;
+      const y2 = top + rowH - 5;
+      const midY = (y1 + y2) / 2;
+      const color = colors[i % colors.length];
+      ctx.strokeStyle = 'rgba(126, 150, 180, 0.10)';
+      ctx.beginPath();
+      ctx.moveTo(0, top + rowH - 0.5);
+      ctx.lineTo(cssWidth, top + rowH - 0.5);
+      ctx.stroke();
+      const changes = frameReady ? this.frame?.waves?.[signal.id] ?? [] : [];
+      const radix: DesignRadix = signal.width === 1 ? 'bin' : 'hex';
+      // Name and current value text.
+      ctx.fillStyle = '#cfe0f5';
+      ctx.font = '10.5px "Cascadia Code", "Consolas", monospace';
+      let label = signal.name;
+      const maxLabelWidth = left - 12;
+      if (ctx.measureText(label).width > maxLabelWidth) {
+        while (label.length > 1 && ctx.measureText(label + '…').width > maxLabelWidth) label = label.slice(0, -1);
+        label += '…';
+      }
+      ctx.fillText(label, 8, top + 10);
+      if (frameReady && changes.length) {
+        let valueText = formatDesignValue(this.qisWaveValueAt(changes, this.cursor, signal.width), radix);
+        if (valueText.length > 14) valueText = valueText.slice(0, 13) + '…';
+        ctx.fillStyle = '#9adfcf';
+        ctx.font = '9px "Cascadia Code", "Consolas", monospace';
+        ctx.fillText(valueText, 8, top + 22);
+      } else {
+        ctx.fillStyle = '#7f93ab';
+        ctx.font = '9px "Cascadia Code", "Consolas", monospace';
+        ctx.fillText(frameReady ? '—' : '计算中…', 8, top + 22);
+      }
+      if (!changes.length) continue;
+
+      // Segments from the change list.
+      let idx = 0;
+      for (let j = 0; j < changes.length; j += 1) {
+        if (changes[j].time <= 0) idx = j;
+        else break;
+      }
+      let curValue = changes[idx]?.value ?? Array(signal.width).fill('x');
+      let curStart = 0;
+      const segs: { t0: number; t1: number; value: Vector }[] = [];
+      for (let j = idx + 1; j < changes.length; j += 1) {
+        const t = changes[j].time;
+        if (t > span) break;
+        if (t > curStart) segs.push({ t0: curStart, t1: t, value: curValue });
+        curStart = t;
+        curValue = changes[j].value;
+      }
+      segs.push({ t0: curStart, t1: span, value: curValue });
+
+      if (signal.width <= 1) {
+        let prevY: number | null = null;
+        let prevX = -Infinity;
+        for (const seg of segs) {
+          const x0 = xOf(seg.t0);
+          const x1 = xOf(seg.t1);
+          if (x1 < x0) continue;
+          const bit = seg.value[0]?.toLowerCase() ?? 'x';
+          const y = bit === '1' ? y1 : bit === '0' ? y2 : midY;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          if (prevY !== null && Math.abs(prevY - y) > 0.2 && x0 >= prevX) {
+            ctx.moveTo(x0, prevY);
+            ctx.lineTo(x0, y);
+          }
+          ctx.moveTo(x0, y);
+          ctx.lineTo(Math.max(x0, x1), y);
+          if (bit !== '0' && bit !== '1') ctx.setLineDash([3, 3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          prevY = y;
+          prevX = x1;
+        }
+      } else {
+        for (const seg of segs) {
+          const x0 = xOf(seg.t0);
+          const x1 = xOf(seg.t1);
+          const segW = x1 - x0;
+          if (segW < 0.4) continue;
+          const bitsText = seg.value.join('');
+          const unknown = /[xz]/i.test(bitsText);
+          const ins = Math.min(3, segW / 2);
+          ctx.beginPath();
+          if (segW >= 3) {
+            ctx.moveTo(x0, midY);
+            ctx.lineTo(x0 + ins, y1 + 1);
+            ctx.lineTo(x1 - ins, y1 + 1);
+            ctx.lineTo(x1, midY);
+            ctx.lineTo(x1 - ins, y2 - 1);
+            ctx.lineTo(x0 + ins, y2 - 1);
+            ctx.closePath();
+            ctx.fillStyle = unknown ? 'rgba(243, 185, 102, 0.12)' : 'rgba(90, 233, 189, 0.10)';
+            ctx.fill();
+          } else {
+            ctx.moveTo(x0, midY);
+            ctx.lineTo(x1, midY);
+          }
+          ctx.strokeStyle = unknown ? '#f3b966' : color;
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        }
+      }
+    }
+    // Cursor line.
+    const cx = Math.round(xOf(this.cursor)) + 0.5;
+    ctx.strokeStyle = '#5ae9bd';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx, headerH - 4);
+    ctx.lineTo(cx, height - 2);
+    ctx.stroke();
   }
 
   private memorySize(memory: Memory): number {
@@ -969,6 +1263,14 @@ export class NetlistController {
       code.id = 'netlist-selected-current';
       current.append(code);
       container.append(current);
+      if (signal.bits) {
+        const waveRow = makeEl('div', 'netlist-btn-row');
+        const waveBtn = makeEl('button', 'btn small ghost', '加入 QIS 波形') as HTMLButtonElement;
+        waveBtn.type = 'button';
+        waveBtn.onclick = () => { this.addQisWave(signal.id); };
+        waveRow.append(waveBtn);
+        container.append(waveRow);
+      }
 
       if (signal.editable && !signal.clock && this.interactive && !this.simulationError) {
         container.append(makeEl('div', 'netlist-detail-section', '修改输入值（在当前时间点写入并保持）'));
@@ -1090,6 +1392,7 @@ export class NetlistController {
     this.cursor = next;
     byId<HTMLInputElement>('netlist-time').value = String(next);
     this.updateTimeLabel();
+    this.drawQisWavePanel();
     if (this.interactive) this.sendRequest();
   }
 
