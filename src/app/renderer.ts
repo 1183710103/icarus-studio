@@ -660,6 +660,102 @@ function toggleDir(): void { /* handled in renderFileTree */ }
 /* Editor, tabs, diagnostics                                           */
 /* ------------------------------------------------------------------ */
 
+interface AutosaveStore {
+  version: 1;
+  files: Record<string, string>;
+}
+
+const autosaveTimers = new Map<string, number>();
+
+function autosaveKey(root: string): string {
+  return `ivstudio.autosave.${root}`;
+}
+
+function readAutosaveStore(root: string): AutosaveStore {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(autosaveKey(root)) ?? 'null') as unknown;
+    if (parsed && typeof parsed === 'object' && (parsed as AutosaveStore).version === 1
+        && (parsed as AutosaveStore).files && typeof (parsed as AutosaveStore).files === 'object') {
+      const files: Record<string, string> = {};
+      for (const [rel, text] of Object.entries((parsed as AutosaveStore).files)) {
+        if (typeof rel === 'string' && typeof text === 'string') files[rel] = text;
+      }
+      return { version: 1, files };
+    }
+  } catch { /* ignore corrupt autosave data */ }
+  return { version: 1, files: {} };
+}
+
+function writeAutosaveStore(root: string, store: AutosaveStore): void {
+  try {
+    if (!Object.keys(store.files).length) localStorage.removeItem(autosaveKey(root));
+    else localStorage.setItem(autosaveKey(root), JSON.stringify(store));
+  } catch { /* localStorage quota or disabled: autosave is best effort */ }
+}
+
+function scheduleAutosave(relPath: string, text: string): void {
+  if (!project) return;
+  const root = project.root;
+  const existing = autosaveTimers.get(relPath);
+  if (existing !== undefined) window.clearTimeout(existing);
+  const timer = window.setTimeout(() => {
+    autosaveTimers.delete(relPath);
+    if (!project || project.root !== root) return;
+    const store = readAutosaveStore(root);
+    store.files[relPath] = text;
+    writeAutosaveStore(root, store);
+  }, 500);
+  autosaveTimers.set(relPath, timer);
+}
+
+function clearAutosave(relPath: string): void {
+  const existing = autosaveTimers.get(relPath);
+  if (existing !== undefined) {
+    window.clearTimeout(existing);
+    autosaveTimers.delete(relPath);
+  }
+  if (!project) return;
+  const root = project.root;
+  const store = readAutosaveStore(root);
+  if (relPath in store.files) {
+    delete store.files[relPath];
+    writeAutosaveStore(root, store);
+  }
+}
+
+async function restoreAutosave(root: string): Promise<void> {
+  if (!project || project.root !== root) return;
+  const store = readAutosaveStore(root);
+  const entries = Object.entries(store.files);
+  if (!entries.length) return;
+  let restored = 0;
+  let changed = false;
+  for (const [rel, text] of entries) {
+    if (!project || project.root !== root) return;
+    if (!project.verilogFiles.includes(rel) || text.length > 4_000_000) {
+      delete store.files[rel];
+      changed = true;
+      continue;
+    }
+    if (!await ensureDocLoaded(rel)) {
+      delete store.files[rel];
+      changed = true;
+      continue;
+    }
+    const doc = docs.get(rel);
+    if (!doc) continue;
+    if (doc.model.getValue() === text) {
+      delete store.files[rel];
+      changed = true;
+      continue;
+    }
+    doc.model.setValue(text);
+    if (doc.dirty) restored += 1;
+  }
+  if (changed) writeAutosaveStore(root, store);
+  if (restored > 0) showToast(`已恢复 ${restored} 个自动保存的未保存文件`, 'info');
+}
+
 function renderTabs(): void {
   const tabsEl = $('tabs');
   tabsEl.innerHTML = '';
@@ -1019,6 +1115,8 @@ async function openFile(relPathInput: string, opts: { line?: number } = {}): Pro
         }
         indexTexts.set(relPath, model.getValue());
         scheduleIndexRebuild();
+        if (dirty) scheduleAutosave(relPath, model.getValue());
+        else clearAutosave(relPath);
       });
     }
   }
@@ -1039,6 +1137,7 @@ async function closeFile(relPath: string): Promise<void> {
   if (doc.dirty) {
     if (!window.confirm(`文件 ${relPath} 有未保存的修改，确定关闭吗？`)) return;
   }
+  clearAutosave(relPath);
   docs.delete(relPath);
   if (editor.getModel() === doc.model) editor.setModel(null);
   doc.model.dispose();
@@ -1068,6 +1167,7 @@ async function saveActive(): Promise<void> {
     await api.writeFile(doc.relPath, text);
     doc.savedText = text;
     doc.dirty = false;
+    clearAutosave(doc.relPath);
     renderTabs();
     renderFileTree();
     showToast(`已保存 ${doc.relPath}`, 'success');
@@ -1278,6 +1378,8 @@ function applyProject(next: ProjectData): void {
   void refreshProjectIndex();
   resetStimulusState();
   setView('code');
+  for (const timer of autosaveTimers.values()) window.clearTimeout(timer);
+  autosaveTimers.clear();
   for (const doc of docs.values()) doc.model.dispose();
   docs.clear();
   activePath = null;
@@ -1315,7 +1417,11 @@ function applyProject(next: ProjectData): void {
   $('project-name').textContent = next.name;
   // Open the first Verilog source file for convenience.
   const first = next.verilogFiles.find(f => f.toLowerCase().endsWith('.v'));
-  if (first) void openFile(first);
+  const root = next.root;
+  void (async () => {
+    if (first) await openFile(first);
+    if (project && project.root === root) await restoreAutosave(root);
+  })();
 }
 
 async function openProjectFlow(): Promise<void> {
@@ -1483,6 +1589,7 @@ function openRenameDialog(relPath: string): void {
 }
 
 function closeDocForRemovedPath(relPath: string): void {
+  clearAutosave(relPath);
   const doc = docs.get(relPath);
   if (!doc) return;
   docs.delete(relPath);
@@ -3755,6 +3862,8 @@ async function ensureDocLoaded(relPath: string): Promise<boolean> {
     }
     indexTexts.set(relPath, model.getValue());
     scheduleIndexRebuild();
+    if (dirty) scheduleAutosave(relPath, model.getValue());
+    else clearAutosave(relPath);
   });
   renderTabs();
   applyDiagnostics();
