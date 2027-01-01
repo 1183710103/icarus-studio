@@ -11,7 +11,11 @@ import type {
 import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
 import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
-import { formatValue } from './vcd';
+import { formatTimePs, formatValue, type VcdData } from './vcd';
+import {
+  compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText,
+  type ReferenceComparison,
+} from './waveform-compare';
 import { NetlistController } from './netlist';
 import {
   SYNTH_TEMPLATES, buildSynthesisScript, pickSynthesisTop, synthTemplate,
@@ -272,6 +276,8 @@ let editor!: monaco.editor.IStandaloneCodeEditor;
 let bpDecorations!: monaco.editor.IEditorDecorationsCollection;
 let execDecorations!: monaco.editor.IEditorDecorationsCollection;
 let waveView!: WaveformView;
+let referenceVcd: { data: VcdData; name: string } | null = null;
+let referenceComparison: ReferenceComparison | null = null;
 
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
@@ -1092,6 +1098,8 @@ function applyProject(next: ProjectData): void {
   breakpoints = new Map();
   editingBreakpoint = null;
   renderBreakpointList();
+  referenceVcd = null;
+  referenceComparison = null;
   // watchNames are kept only within the same project; clear on switch.
   watchNames = [];
   collapsedDirs.clear();
@@ -2050,6 +2058,127 @@ async function exportWaveformCsv(): Promise<void> {
   }
 }
 
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall back below */ }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.left = '-9999px';
+  area.style.top = '0';
+  document.body.append(area);
+  area.focus();
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  area.remove();
+  return ok;
+}
+
+function renderReferenceDialog(result: ReferenceComparison): void {
+  const summary = $('wave-ref-summary');
+  const issues = result.differentSignals + result.missingSignals + result.widthMismatchSignals;
+  summary.className = `ref-summary ${issues ? 'bad' : 'ok'}`;
+  summary.textContent = issues
+    ? `发现差异：一致 ${result.matchedSignals}，差异 ${result.differentSignals}，缺失 ${result.missingSignals}，位宽不同 ${result.widthMismatchSignals}（共 ${result.totalMismatchEpisodes} 个差异区间）`
+    : `对比通过：${result.matchedSignals} 个信号全部一致`;
+  $('wave-ref-range').textContent =
+    `参考文件：${result.fileName} · 对比区间 ${formatTimePs(result.startTimePs)} ~ ${formatTimePs(result.endTimePs)}`
+    + ` · 当前结束 ${formatTimePs(result.currentEndTimePs)}，参考结束 ${formatTimePs(result.referenceEndTimePs)}`
+    + (result.rangeLimited ? '（结束时间不同，仅比较重叠区间）' : '');
+
+  const tbody = $('wave-ref-rows');
+  tbody.replaceChildren();
+  for (const item of result.signals) {
+    const tr = el('tr', `ref-row ${item.status}`);
+    const pathTd = el('td');
+    pathTd.append(el('div', 'ref-path', item.displayPath));
+    if (item.message) pathTd.append(el('div', 'ref-note', item.message));
+    const statusTd = el('td');
+    const statusText = item.status === 'match' ? '一致'
+      : item.status === 'mismatch' ? '差异'
+        : item.status === 'missing' ? '缺失' : '位宽不同';
+    statusTd.append(el('span', `ref-badge ${item.status}`, statusText));
+    const timeTd = el('td', 'ref-time', item.firstMismatchTimePs !== undefined ? formatTimePs(item.firstMismatchTimePs) : '—');
+    const refTd = el('td', 'ref-value', item.status === 'mismatch'
+      ? formatCompareValue(item.referenceValue, item.referenceWidth ?? item.currentWidth, item.real) : '—');
+    const curTd = el('td', 'ref-value', item.status === 'mismatch'
+      ? formatCompareValue(item.currentValue, item.currentWidth, item.real) : '—');
+    const countTd = el('td', 'ref-time', item.status === 'mismatch' ? String(item.mismatchCount)
+      : item.status === 'match' ? '0' : '—');
+    if (item.status === 'mismatch' && item.firstMismatchTimePs !== undefined) {
+      const mismatchTime = item.firstMismatchTimePs;
+      tr.classList.add('clickable');
+      tr.title = '点击将波形光标跳到首次差异时间';
+      tr.onclick = () => {
+        waveView.setCursorByTimePs(mismatchTime);
+        $dialog('wave-ref-dialog').close();
+        showToast(`波形光标已跳到首次差异时间 ${formatTimePs(mismatchTime)}：${item.displayPath}`, 'info');
+      };
+    }
+    tr.append(pathTd, statusTd, timeTd, refTd, curTd, countTd);
+    tbody.append(tr);
+  }
+}
+
+function showReferenceComparison(): void {
+  if (!referenceVcd) return;
+  const vars = waveView.addedVars();
+  if (!vars.length) {
+    showToast('请先向波形区添加至少一个信号，再与参考 VCD 对比', 'error');
+    return;
+  }
+  referenceComparison = compareWaveforms(waveView.getVcdData(), referenceVcd.data, vars, referenceVcd.name);
+  renderReferenceDialog(referenceComparison);
+  const dialog = $dialog('wave-ref-dialog');
+  if (!dialog.open) dialog.showModal();
+}
+
+function applyReferenceVcdText(name: string, text: string): void {
+  const data = parseVcdText(text);
+  if (!data.headerDone || !data.vars.length) throw new Error('文件中没有有效的 VCD 信号定义');
+  referenceVcd = { data, name };
+  showReferenceComparison();
+  showToast(`已加载参考 VCD：${name}`, 'success');
+}
+
+async function pickReferenceVcd(): Promise<void> {
+  if (!waveView.hasData()) {
+    showToast('请先运行仿真生成波形，再选择参考 VCD', 'error');
+    return;
+  }
+  let file;
+  try {
+    file = await api.openReferenceVcd();
+  } catch (error) {
+    showToast(`读取参考 VCD 失败：${errorText(error)}`, 'error');
+    return;
+  }
+  if (!file) return;
+  try {
+    applyReferenceVcdText(file.name, file.text);
+  } catch (error) {
+    showToast(`解析参考 VCD 失败：${errorText(error)}`, 'error');
+  }
+}
+
+async function loadReferenceVcdFile(file: File): Promise<void> {
+  if (!waveView.hasData()) {
+    showToast('请先运行仿真生成波形，再导入参考 VCD', 'error');
+    return;
+  }
+  try {
+    const text = await file.text();
+    applyReferenceVcdText(file.name, text);
+  } catch (error) {
+    showToast(`解析参考 VCD 失败：${errorText(error)}`, 'error');
+  }
+}
+
 function openWaveAddDialog(): void {
   $input('wave-add-search').value = '';
   renderWaveAddList();
@@ -2073,6 +2202,19 @@ function bindDialogs(): void {
 
   $('wave-add-close').addEventListener('click', () => $dialog('wave-add-dialog').close());
   $input('wave-add-search').addEventListener('input', renderWaveAddList);
+
+  $('wave-ref-close').addEventListener('click', () => $dialog('wave-ref-dialog').close());
+  $('wave-ref-ok').addEventListener('click', () => $dialog('wave-ref-dialog').close());
+  $('wave-ref-pick').addEventListener('click', () => {
+    $dialog('wave-ref-dialog').close();
+    void pickReferenceVcd();
+  });
+  $('wave-ref-copy').addEventListener('click', () => {
+    if (!referenceComparison) return;
+    void copyToClipboard(comparisonReportText(referenceComparison)).then(ok => {
+      showToast(ok ? '已复制参考 VCD 对比报告' : '复制失败：无法访问剪贴板', ok ? 'success' : 'error');
+    });
+  });
 
   $('bp-close').addEventListener('click', () => $dialog('bp-dialog').close());
   $('bp-cancel').addEventListener('click', () => $dialog('bp-dialog').close());
@@ -3591,6 +3733,11 @@ async function init(): Promise<void> {
     onRequestAddSignal: openWaveAddDialog,
     onExportPng: () => { void exportWaveformPng(); },
     onExportCsv: () => { void exportWaveformCsv(); },
+    onCompareReference: () => {
+      if (referenceVcd) showReferenceComparison();
+      else void pickReferenceVcd();
+    },
+    onReferenceVcdFile: file => { void loadReferenceVcdFile(file); },
     notify: (message, kind) => showToast(message, kind ?? 'success'),
     onDropSignal: (name, added) => {
       if (!added) showToast(`无法添加波形信号：${name}（当前没有波形数据）`, 'error');

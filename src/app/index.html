@@ -482,6 +482,41 @@
     </form>
   </dialog>
 
+  <dialog id="wave-ref-dialog" class="dialog ref-dialog">
+    <div class="dialog-form">
+      <div class="dialog-header">
+        <h2>参考 VCD 对比</h2>
+        <button type="button" class="icon-btn" id="wave-ref-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="wave-ref-summary" class="ref-summary"></div>
+        <div id="wave-ref-range" class="dialog-note"></div>
+        <div class="ref-table-wrap">
+          <table class="ref-table">
+            <thead>
+              <tr>
+                <th>信号</th>
+                <th>结果</th>
+                <th>首次差异时间</th>
+                <th>参考值</th>
+                <th>当前值</th>
+                <th>差异区间</th>
+              </tr>
+            </thead>
+            <tbody id="wave-ref-rows"></tbody>
+          </table>
+        </div>
+        <div class="dialog-note">按信号层次名匹配，对比区间为两份 VCD 时间范围的交集（自动换算不同时间精度）。点击「差异」行可将波形光标跳到首次差异时间。也可直接把参考 VCD 文件拖到波形区。</div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="wave-ref-copy">复制报告</button>
+        <button type="button" class="btn" id="wave-ref-pick">重新选择参考 VCD…</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn primary" id="wave-ref-ok">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="wave-add-dialog" class="dialog">
     <form method="dialog" class="dialog-form">
       <div class="dialog-header">

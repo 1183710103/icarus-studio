@@ -18,6 +18,9 @@ import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } 
 import { evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
 import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
 import { buildProjectIndex } from '../src/app/verilog-index';
+import {
+  compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText,
+} from '../src/app/waveform-compare';
 
 let passed = 0;
 const failures: string[] = [];
@@ -299,6 +302,106 @@ async function main(): Promise<void> {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  await test('reference VCD comparison matches paths, normalizes timescales, reports diffs/missing/width', () => {
+    const currentVcd = `$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var reg 8 " count [7:0] $end
+$var wire 1 # valid $end
+$var reg 4 $ bus [3:0] $end
+$var wire 1 % onlycur $end
+$var real 64 & ratio $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b0 "
+0#
+b0 $
+0%
+r1.5 &
+#10
+1!
+b00001010 "
+1#
+#20
+0!
+b00001010 "
+#30
+1!
+b11111111 "
+0#
+#40
+0!
+b11111111 "
+`;
+    const referenceVcd = `$timescale 100ps $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var reg 8 " count [7:0] $end
+$var wire 1 # valid $end
+$var reg 8 $ bus [7:0] $end
+$var real 64 & ratio $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b0 "
+0#
+b0 $
+r1.50 &
+#100
+1!
+b00001011 "
+1#
+#200
+0!
+b00001010 "
+#300
+1!
+b11111111 "
+0#
+`;
+    const current = parseVcdText(currentVcd);
+    const reference = parseVcdText(referenceVcd);
+    const result = compareWaveforms(current, reference, current.vars, 'golden.vcd');
+    assert.equal(result.currentEndTimePs, 40_000);
+    assert.equal(result.referenceEndTimePs, 30_000);
+    assert.equal(result.endTimePs, 30_000);
+    assert.equal(result.rangeLimited, true);
+    assert.equal(result.matchedSignals, 3);
+    assert.equal(result.differentSignals, 1);
+    assert.equal(result.missingSignals, 1);
+    assert.equal(result.widthMismatchSignals, 1);
+    assert.equal(result.totalMismatchEpisodes, 1);
+
+    const byPath = new Map(result.signals.map(item => [item.path, item]));
+    assert.equal(byPath.get('tb.clk')!.status, 'match');
+    assert.equal(byPath.get('tb.valid')!.status, 'match');
+    const ratio = byPath.get('tb.ratio')!;
+    assert.equal(ratio.real, true);
+    assert.equal(ratio.status, 'match');
+    const count = byPath.get('tb.count')!;
+    assert.equal(count.status, 'mismatch');
+    assert.equal(count.firstMismatchTimePs, 10_000);
+    assert.equal(count.mismatchCount, 1);
+    assert.equal(count.referenceValue, '00001011');
+    assert.equal(count.currentValue, '00001010');
+    assert.equal(formatCompareValue(count.referenceValue, 8, false), 'B');
+    assert.equal(formatCompareValue(count.currentValue, 8, false), 'A');
+    assert.equal(byPath.get('tb.bus')!.status, 'width');
+    assert.match(byPath.get('tb.bus')!.message ?? '', /位宽不同/);
+    assert.equal(byPath.get('tb.onlycur')!.status, 'missing');
+
+    const report = comparisonReportText(result);
+    assert.match(report, /参考 VCD 对比报告/);
+    assert.match(report, /仅比较重叠区间/);
+    assert.match(report, /\[差异\] tb\.count\[7:0\]\s+首次差异 @ 10 ns\s+差异区间 1\s+参考=B 当前=A/);
+    assert.match(report, /\[缺失\] tb\.onlycur/);
+    assert.match(report, /\[位宽不同\] tb\.bus/);
+    assert.match(report, /\[一致\] tb\.clk/);
   });
 
   await test('module hierarchy separates testbenches, auto-detects top and expands instances', () => {

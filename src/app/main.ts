@@ -10,7 +10,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
-  LintResult, SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk,
+  LintResult, ReferenceVcdFile, SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult,
+  SynthRequest, SynthResult, VcdChunk,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -301,6 +302,26 @@ function registerIpc(): void {
       await writeFile(result.filePath, '');
     }
     return result.filePath;
+  });
+
+  handle('dialog:openReferenceVcd', async (): Promise<ReferenceVcdFile | null> => {
+    const options: Electron.OpenDialogOptions = {
+      title: '选择参考 VCD 波形',
+      properties: ['openFile'],
+      filters: [
+        { name: 'VCD 波形文件', extensions: ['vcd'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    };
+    const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths.length) return null;
+    const filePath = result.filePaths[0];
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) throw new Error('所选路径不是文件');
+    const maxBytes = 200 * 1024 * 1024;
+    if (stat.size > maxBytes) throw new Error('参考 VCD 文件超过 200 MB，无法加载');
+    const text = await fs.promises.readFile(filePath, 'utf8');
+    return { path: filePath, name: path.basename(filePath), text };
   });
 
   handle('stimulus:ports', async (event, req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]> => {

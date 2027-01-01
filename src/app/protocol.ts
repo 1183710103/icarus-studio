@@ -234,6 +234,12 @@ export interface LintResult {
   error?: string;
 }
 
+export interface ReferenceVcdFile {
+  path: string;
+  name: string;
+  text: string;
+}
+
 export interface SaveFileRequest {
   title?: string;
   defaultPath?: string;
@@ -280,6 +286,7 @@ export interface IpcApi {
   runLint(buffers: BufferInput[]): Promise<LintResult>;
   extractPorts(req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
+  openReferenceVcd(): Promise<ReferenceVcdFile | null>;
   onSimEvent(callback: (event: SimEvent) => void): () => void;
 }
 

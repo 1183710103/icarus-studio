@@ -35,6 +35,7 @@ const api: IpcApi = {
   runLint: (buffers) => ipcRenderer.invoke('lint:run', buffers),
   extractPorts: (req) => ipcRenderer.invoke('stimulus:ports', req),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
+  openReferenceVcd: () => ipcRenderer.invoke('dialog:openReferenceVcd'),
   onSimEvent: (callback: (event: SimEvent) => void) => {
     const listener = (_event: unknown, event: SimEvent) => callback(event);
     ipcRenderer.on('sim:event', listener);

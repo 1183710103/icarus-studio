@@ -19,6 +19,10 @@ export interface WaveformOptions {
   onExportPng?: () => void;
   /** Called when the user asks to export current signal values as CSV. */
   onExportCsv?: () => void;
+  /** Called when the user asks to compare against a reference VCD file. */
+  onCompareReference?: () => void;
+  /** Called when a VCD file is dropped onto the waveform area. */
+  onReferenceVcdFile?: (file: File) => void;
   /** Called when a signal name is dropped from the signal panel. */
   onDropSignal?: (name: string, added: boolean) => void;
   /** Show a transient UI notification (e.g. after copying a value). */
@@ -135,7 +139,9 @@ export class WaveformView {
       this.paint();
     }).observe(this.canvasWrap);
     this.host.addEventListener('dragover', event => {
-      if (!event.dataTransfer || ![...event.dataTransfer.types].includes('text/plain')) return;
+      if (!event.dataTransfer) return;
+      const types = [...event.dataTransfer.types];
+      if (!types.includes('Files') && !types.includes('text/plain')) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = 'copy';
       this.host.classList.add('drag-over');
@@ -148,6 +154,12 @@ export class WaveformView {
     this.host.addEventListener('drop', event => {
       event.preventDefault();
       this.host.classList.remove('drag-over');
+      const files = event.dataTransfer?.files;
+      if (files && files.length) {
+        const file = [...files].find(item => /\.vcd$/i.test(item.name)) ?? files[0];
+        this.options.onReferenceVcdFile?.(file);
+        return;
+      }
       const name = event.dataTransfer?.getData('text/plain') ?? '';
       if (!name) return;
       const added = this.addSignalByPath(name);
@@ -191,6 +203,9 @@ export class WaveformView {
       this.updateValues();
       this.paint();
     };
+    const refBtn = button('参考 VCD', 'wave-btn', toolbar);
+    refBtn.title = '选择参考/黄金 VCD，与当前添加的信号按时间对比';
+    refBtn.onclick = () => this.options.onCompareReference?.();
     const csvBtn = button('导出 CSV', 'wave-btn', toolbar);
     csvBtn.title = '导出所有已添加信号的变化时刻与值';
     csvBtn.onclick = () => this.options.onExportCsv?.();
@@ -306,6 +321,16 @@ export class WaveformView {
 
   availableVars(): VcdVar[] {
     return this.data.vars;
+  }
+
+  /** Variables currently shown in the waveform list, in row order. */
+  addedVars(): VcdVar[] {
+    return this.signals.map(s => s.var);
+  }
+
+  /** Current simulation VCD data (for reference comparison). */
+  getVcdData(): VcdData {
+    return this.data;
   }
 
   isAdded(v: VcdVar): boolean {
@@ -825,6 +850,13 @@ export class WaveformView {
 
   setCursorByTime(time: number): void {
     this.setCursor(time);
+  }
+
+  /** Move the cursor using a time in picoseconds (e.g. from VCD comparison). */
+  setCursorByTimePs(timePs: number): void {
+    const ticks = timePs / this.data.timescalePs;
+    this.ensureTimeVisible(ticks);
+    this.setCursor(ticks);
   }
 
   private updateHover(x: number, y: number, clientX: number, clientY: number): void {
