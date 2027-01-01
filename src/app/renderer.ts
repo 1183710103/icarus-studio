@@ -9,6 +9,7 @@ import type {
   ProjectData, SimEvent, SimState, SimTree, StopInfo, SynthResult, TimingSettings,
 } from './protocol';
 import { WaveformView } from './waveform';
+import { evaluateBreakpointCondition } from './breakpoints';
 import { formatValue } from './vcd';
 import { NetlistController } from './netlist';
 import {
@@ -274,7 +275,12 @@ let waveView!: WaveformView;
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
 let diagnostics: Diagnostic[] = [];
-let breakpoints = new Map<string, Set<number>>();
+interface BreakpointMeta {
+  condition?: string;
+  logMessage?: string;
+}
+let breakpoints = new Map<string, Map<number, BreakpointMeta>>();
+let editingBreakpoint: { file: string; line: number } | null = null;
 const collapsedDirs = new Set<string>();
 
 let simState: SimState = 'idle';
@@ -609,7 +615,13 @@ function collectBuffers(): BufferInput[] {
 function allBreakpoints(): BreakpointInput[] {
   const list: BreakpointInput[] = [];
   for (const [file, lines] of breakpoints) {
-    for (const line of lines) list.push({ file, line });
+    for (const [line, meta] of lines) {
+      list.push({
+        file, line,
+        ...(meta.condition ? { condition: meta.condition } : {}),
+        ...(meta.logMessage ? { logMessage: meta.logMessage } : {}),
+      });
+    }
   }
   return list;
 }
@@ -620,16 +632,120 @@ function refreshBpDecorations(): void {
   const lines = breakpoints.get(activePath);
   if (!lines || !lines.size) { bpDecorations.clear(); return; }
   const decorations: monaco.editor.IModelDeltaDecoration[] = [];
-  for (const line of lines) {
+  for (const [line, meta] of lines) {
+    const detail: string[] = [];
+    if (meta.condition) detail.push(`条件：${meta.condition}`);
+    if (meta.logMessage) detail.push(`日志：${meta.logMessage}`);
     decorations.push({
       range: new monaco.Range(line, 1, line, 1),
       options: {
         glyphMarginClassName: 'bp-glyph',
+        hoverMessage: detail.length ? { value: `断点\n\n${detail.join('\n\n')}` } : undefined,
         stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
       },
     });
   }
   bpDecorations.set(decorations);
+}
+
+function renderBreakpointList(): void {
+  const section = $('bp-section');
+  const entries: { file: string; line: number; meta: BreakpointMeta }[] = [];
+  for (const [file, lines] of breakpoints) {
+    for (const [line, meta] of lines) entries.push({ file, line, meta });
+  }
+  entries.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  section.replaceChildren();
+  if (!entries.length) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  section.append(el('div', 'watch-title', `断点 (${entries.length})`));
+  for (const { file, line, meta } of entries) {
+    const row = el('div', 'bp-row');
+    const label = el('span', 'bp-file', `${basename(file)}:${line}`);
+    label.title = `${file}:${line}`;
+    label.onclick = () => { void openFile(file, { line }); };
+    row.append(label);
+    if (meta.condition) {
+      const badge = el('span', 'bp-badge cond', '条件');
+      badge.title = meta.condition;
+      row.append(badge);
+    }
+    if (meta.logMessage) {
+      const badge = el('span', 'bp-badge log', '日志');
+      badge.title = meta.logMessage;
+      row.append(badge);
+    }
+    const edit = el('button', 'bp-icon', '✎') as HTMLButtonElement;
+    edit.type = 'button';
+    edit.title = '编辑断点条件/日志';
+    edit.onclick = (event) => { event.stopPropagation(); openBreakpointDialog(file, line); };
+    const remove = el('button', 'bp-icon', '×') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.title = '删除断点';
+    remove.onclick = (event) => { event.stopPropagation(); removeBreakpoint(file, line); };
+    row.append(edit, remove);
+    section.append(row);
+  }
+}
+
+function persistBreakpoints(): void {
+  refreshBpDecorations();
+  renderBreakpointList();
+  void api.setBreakpoints(allBreakpoints()).catch(() => undefined);
+}
+
+function openBreakpointDialog(file: string, line: number): void {
+  editingBreakpoint = { file, line };
+  const meta = breakpoints.get(file)?.get(line) ?? {};
+  $('bp-location').textContent = `${file}:${line}`;
+  $input('bp-condition').value = meta.condition ?? '';
+  $input('bp-log').value = meta.logMessage ?? '';
+  $('bp-error').textContent = '';
+  $dialog('bp-dialog').showModal();
+  $input('bp-condition').focus();
+}
+
+function removeBreakpoint(file: string, line: number): void {
+  const lines = breakpoints.get(file);
+  if (lines) {
+    lines.delete(line);
+    if (!lines.size) breakpoints.delete(file);
+  }
+  if (editingBreakpoint?.file === file && editingBreakpoint.line === line && $dialog('bp-dialog').open) {
+    $dialog('bp-dialog').close();
+  }
+  editingBreakpoint = null;
+  persistBreakpoints();
+}
+
+async function submitBreakpointDialog(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!editingBreakpoint) return;
+  const err = $('bp-error');
+  err.textContent = '';
+  const condition = $input('bp-condition').value.trim();
+  const logMessage = $input('bp-log').value.trim();
+  if (condition) {
+    const check = evaluateBreakpointCondition(condition, () => ({ bits: '0', width: 1 }));
+    if (!check.ok) {
+      err.textContent = `条件表达式错误：${check.error ?? '语法无效'}`;
+      return;
+    }
+  }
+  const { file, line } = editingBreakpoint;
+  let lines = breakpoints.get(file);
+  if (!lines) { lines = new Map<number, BreakpointMeta>(); breakpoints.set(file, lines); }
+  const meta: BreakpointMeta = {};
+  if (condition) meta.condition = condition;
+  if (logMessage) meta.logMessage = logMessage;
+  lines.set(line, meta);
+  editingBreakpoint = null;
+  $dialog('bp-dialog').close();
+  persistBreakpoints();
+  showToast(condition || logMessage ? '断点已更新' : '已恢复为普通断点', 'success');
 }
 
 function refreshExecDecoration(): void {
@@ -654,13 +770,12 @@ function refreshExecDecoration(): void {
 
 function toggleBreakpoint(file: string, line: number): void {
   if (line <= 0) return;
-  let set = breakpoints.get(file);
-  if (!set) { set = new Set<number>(); breakpoints.set(file, set); }
-  if (set.has(line)) set.delete(line);
-  else set.add(line);
-  if (!set.size) breakpoints.delete(file);
-  refreshBpDecorations();
-  void api.setBreakpoints(allBreakpoints()).catch(() => undefined);
+  let lines = breakpoints.get(file);
+  if (!lines) { lines = new Map<number, BreakpointMeta>(); breakpoints.set(file, lines); }
+  if (lines.has(line)) lines.delete(line);
+  else lines.set(line, {});
+  if (!lines.size) breakpoints.delete(file);
+  persistBreakpoints();
 }
 
 function showDoc(relPath: string): void {
@@ -823,6 +938,8 @@ function applyProject(next: ProjectData): void {
   editor.setModel(null);
   diagnostics = [];
   breakpoints = new Map();
+  editingBreakpoint = null;
+  renderBreakpointList();
   // watchNames are kept only within the same project; clear on switch.
   watchNames = [];
   collapsedDirs.clear();
@@ -1702,6 +1819,16 @@ function bindDialogs(): void {
 
   $('wave-add-close').addEventListener('click', () => $dialog('wave-add-dialog').close());
   $input('wave-add-search').addEventListener('input', renderWaveAddList);
+
+  $('bp-close').addEventListener('click', () => $dialog('bp-dialog').close());
+  $('bp-cancel').addEventListener('click', () => $dialog('bp-dialog').close());
+  $('bp-form').addEventListener('submit', event => { void submitBreakpointDialog(event); });
+  $('bp-delete').addEventListener('click', () => {
+    if (!editingBreakpoint) return;
+    removeBreakpoint(editingBreakpoint.file, editingBreakpoint.line);
+    $dialog('bp-dialog').close();
+    showToast('已删除断点', 'success');
+  });
 }
 
 function bindToolbar(): void {
@@ -1828,7 +1955,14 @@ function bindKeyboard(): void {
       event.preventDefault();
       if (!event.repeat && activePath) {
         const line = editor.getPosition()?.lineNumber;
-        if (line) toggleBreakpoint(activePath, line);
+        if (line) {
+          if (event.shiftKey) {
+            if (!breakpoints.get(activePath)?.has(line)) toggleBreakpoint(activePath, line);
+            openBreakpointDialog(activePath, line);
+          } else {
+            toggleBreakpoint(activePath, line);
+          }
+        }
       }
     }
   });

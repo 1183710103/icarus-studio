@@ -178,6 +178,7 @@
         <span id="sim-time" class="sim-time">仿真时间：—</span>
       </div>
       <div class="watch-section" id="watch-section" hidden></div>
+      <div class="bp-section" id="bp-section" hidden></div>
       <div class="signals-toolbar">
         <input id="signal-filter" class="text-input" placeholder="筛选信号名…" spellcheck="false" autocomplete="off" disabled>
         <button id="btn-signal-refresh" class="icon-btn" title="刷新信号值" disabled>⟳</button>
@@ -422,6 +423,35 @@
         <span class="dialog-spacer"></span>
         <button type="button" class="btn" id="timing-cancel">取消</button>
         <button type="submit" class="btn primary">应用</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="bp-dialog" class="dialog small-dialog">
+    <form id="bp-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>编辑断点</h2>
+        <button type="button" class="icon-btn" id="bp-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="bp-location" class="dialog-note"></div>
+        <label class="field">
+          <span class="field-label">条件（可空，满足时才暂停）</span>
+          <input id="bp-condition" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="如 count == 8'hFF 或 state != 0 &amp;&amp; valid">
+        </label>
+        <div class="dialog-note">支持 == != === !== &lt; &lt;= &gt; &gt;=、&amp;&amp; || ! 与括号；信号可写短名或完整层次名；数字支持十进制、0x、0b、8'hFF 等。</div>
+        <label class="field">
+          <span class="field-label">日志消息（可空；填写后命中时输出日志并自动继续，不暂停）</span>
+          <input id="bp-log" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="如 count={count:hex}, state={state}">
+        </label>
+        <div class="dialog-note">使用 {信号名}、{信号名:hex}、{信号名:bin}、{信号名:dec} 插入运行时值。</div>
+        <div id="bp-error" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="bp-delete">删除断点</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="bp-cancel">取消</button>
+        <button type="submit" class="btn primary">保存</button>
       </div>
     </form>
   </dialog>

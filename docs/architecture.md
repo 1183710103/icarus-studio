@@ -90,7 +90,10 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
   - 项目文件与运行配置、`iverilog` 编译诊断、`vvp` 运行、控制台（含标准输入行，非完整 PTY）——已完成；
   - 新波形引擎（VCD 流式读取、暂停/结束时刷新追加、光标/Shift 区间测量、进制、添加/拖拽信号、缩放平移）——已完成；
   - 调试面板接入 `IvdbgConnection`：断点、继续/暂停/单步/停止、信号树与值、force/deposit/release、观察列表、执行行高亮；自动 VCD 探针（无 `$dumpvars` 时生成探针顶层，已有 `$dumpfile` 时复用）——已完成；
-  - 未包含/后续：条件断点、logpoint、watchpoint、按时钟周期步进、`step over/into/out` 与调用栈。
+  - 条件断点与日志断点（已完成）：主进程在命中时读取层次信号求值条件表达式（支持比较/逻辑运算与
+    Verilog/十六进制/二进制字面量），日志点用 `{信号:hex/bin/dec}` 模板输出并自动继续；右侧断点列表
+    支持跳转、设置条件/日志、删除，`Shift+F9` 打开编辑对话框；
+  - 未包含/后续：watchpoint、按时钟周期步进、`step over/into/out` 与调用栈。
 - **M2 Yosys 网表（核心已交付，见 `docs/m2-report.md`）**：
   - 综合模板/可编辑脚本/快照内运行/日志/错误诊断（`src/app/synthesis.ts`、`synthesis-run.ts`）——已完成；
   - `write_json` 解析、参考项目 `compile()`、原理图渲染（SVG/正交布线/门符号）、子模块层次导航——已完成；

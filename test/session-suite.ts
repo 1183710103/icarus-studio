@@ -224,6 +224,72 @@ async function main(): Promise<void> {
     }
   });
 
+  await test('conditional breakpoints and logpoints evaluate signals and auto-continue', async () => {
+    const { dir, project } = await makeProject({ 'rtl/counter.v': COUNTER_V, 'tb/tb.v': TB_V });
+    try {
+      const bpLine = lineOf(TB_V, 'en = 1;');
+      // True condition stops at the line.
+      {
+        const log = makeLog();
+        const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+        try {
+          const result = await session.start({
+            buffers: [],
+            breakpoints: [{ file: 'tb/tb.v', line: bpLine, condition: 'tb.en == 0 && tb.rst_n == 1' }],
+          });
+          assert.equal(result.ok, true, result.error);
+          const stop = await log.waitFor(e => e.type === 'stop');
+          assert.ok(stop.type === 'stop' && stop.stop.line === bpLine);
+          await session.setBreakpoints([]);
+          await session.continueRun();
+          await log.waitFor(e => e.type === 'exit');
+        } finally {
+          await session.dispose();
+        }
+      }
+      // False condition auto-continues to exit without a stop event.
+      {
+        const log = makeLog();
+        const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+        try {
+          const result = await session.start({
+            buffers: [],
+            breakpoints: [{ file: 'tb/tb.v', line: bpLine, condition: 'tb.en == 1' }],
+          });
+          assert.equal(result.ok, true, result.error);
+          await log.waitFor(e => e.type === 'exit');
+          assert.equal(log.events.some(e => e.type === 'stop'), false, JSON.stringify(log.events));
+        } finally {
+          await session.dispose();
+        }
+      }
+      // Logpoint logs placeholders and auto-continues.
+      {
+        const log = makeLog();
+        const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+        try {
+          const result = await session.start({
+            buffers: [],
+            breakpoints: [{
+              file: 'tb/tb.v', line: bpLine,
+              condition: 'tb.en == 0',
+              logMessage: 'hit en={tb.en:hex} rst={tb.rst_n:dec}',
+            }],
+          });
+          assert.equal(result.ok, true, result.error);
+          await log.waitFor(e => e.type === 'exit');
+          assert.equal(log.events.some(e => e.type === 'stop'), false, JSON.stringify(log.events));
+          const output = log.events.filter(e => e.type === 'output').map(e => (e as Extract<SimEvent, { type: 'output' }>).text).join('');
+          assert.match(output, /\[日志点\] tb\/tb\.v:\d+ hit en=0 rst=1/);
+        } finally {
+          await session.dispose();
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('unrelated testbench files with $dumpvars do not disable automatic VCD for the top TB', async () => {
     const OTHER_TB = `\`timescale 1ns/1ps
 module other_tb;

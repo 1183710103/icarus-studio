@@ -15,6 +15,7 @@ import {
   safeResolve, saveProjectConfig,
 } from '../src/app/project';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
+import { evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
 
 let passed = 0;
 const failures: string[] = [];
@@ -207,6 +208,32 @@ async function main(): Promise<void> {
     assert.equal(verilogStringLiteral('a\\b'), '"a\\\\b"');
     assert.throws(() => vcdProbeSource({ top: 'bad-name', vcdPath: 'x' }), /unsupported top/);
     assert.throws(() => vcdProbeSource({ top: 'tb', vcdPath: 'x', depth: -1 }), /invalid depth/);
+  });
+
+  await test('breakpoint condition expressions and log templates', () => {
+    const values: Record<string, { bits: string; width: number }> = {
+      count: { bits: '11111111', width: 8 },
+      state: { bits: '0010', width: 4 },
+      valid: { bits: '1', width: 1 },
+      xval: { bits: '0000000x', width: 8 },
+    };
+    const lookup = (name: string) => values[name] ?? null;
+    assert.deepEqual(evaluateBreakpointCondition("count == 8'hFF", lookup), { ok: true, value: true });
+    assert.deepEqual(evaluateBreakpointCondition('count == 0xff && valid', lookup), { ok: true, value: true });
+    assert.deepEqual(evaluateBreakpointCondition('state != 2 || !valid', lookup), { ok: true, value: false });
+    assert.deepEqual(evaluateBreakpointCondition('(state == 2 || count < 10) && valid', lookup), { ok: true, value: true });
+    assert.deepEqual(evaluateBreakpointCondition('count >= 255 && state <= 2', lookup), { ok: true, value: true });
+    assert.deepEqual(evaluateBreakpointCondition('xval == 0', lookup), { ok: true, value: false });
+    assert.deepEqual(evaluateBreakpointCondition('xval !== 0', lookup), { ok: true, value: true });
+    assert.deepEqual(evaluateBreakpointCondition('count', lookup), { ok: true, value: true });
+    const missing = evaluateBreakpointCondition('missing == 1', lookup);
+    assert.equal(missing.ok, false);
+    assert.match(missing.error ?? '', /未找到信号/);
+    assert.equal(evaluateBreakpointCondition('count ==', lookup).ok, false);
+
+    const log = formatBreakpointLog('count={count:hex} state={state:bin} dec={count:dec} {missing}', lookup);
+    assert.match(log.text, /count=FF state=0010 dec=255/);
+    assert.ok(log.errors.some(e => e.includes('missing')));
   });
 
   await test('project model: discovery, top detection, config save/load, path safety', async () => {

@@ -1138,3 +1138,57 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .timing-cell-input { width: 96px; flex: none; height: 24px; font-size: 12px; padding: 0 5px; }
 .timing-cell-unit { display: none; }
 .timing-cell-default { width: 98px; flex: none; color: var(--muted-2); font-family: var(--font-mono); font-size: 11px; }
+
+/* ---------- breakpoint section ---------- */
+
+.bp-section {
+  flex: none;
+  max-height: 128px;
+  overflow: auto;
+  border-bottom: 1px solid var(--border-soft);
+  padding: 4px 0;
+  background: rgba(255, 107, 122, 0.035);
+}
+.bp-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 12px;
+  font-size: 11.5px;
+  min-height: 22px;
+}
+.bp-row:hover { background: rgba(126, 150, 180, 0.07); }
+.bp-file {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: #ffd1d7;
+  cursor: pointer;
+}
+.bp-badge {
+  flex: none;
+  font-size: 9.5px;
+  padding: 0 4px;
+  line-height: 14px;
+  border-radius: 3px;
+  border: 1px solid #38506b;
+  color: #b8d0e8;
+}
+.bp-badge.cond { color: #ffd699; border-color: #6b5430; }
+.bp-badge.log { color: #9adfcf; border-color: #2f6f62; }
+.bp-row .bp-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+.bp-row .bp-icon:hover { color: #eaf4ff; background: rgba(126, 150, 180, 0.16); }

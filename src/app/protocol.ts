@@ -77,6 +77,10 @@ export interface BufferInput {
 export interface BreakpointInput {
   file: string;
   line: number;
+  /** Optional condition expression evaluated when the line is hit. */
+  condition?: string;
+  /** Optional log template; when set the breakpoint logs and continues instead of stopping. */
+  logMessage?: string;
 }
 
 export interface Diagnostic {

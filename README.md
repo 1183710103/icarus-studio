@@ -23,8 +23,10 @@
   自动生成 VCD 探针模块（无需手写 `$dumpvars`），也支持 testbench 自己的 `$dumpfile/$dumpvars`；
   当 testbench 没有写 `$dumpvars` 时完全无需改动源码。
 - **调试**：基于随仓库补丁版 `vvp` 的调试服务器（`vvp -d <port>`）。支持源码断点（点击行号左侧
-  或 F9）、继续/暂停/单步/停止、`$stop` 暂停；暂停时读取层次信号、写入（deposit）、强制（force）、
-  释放（release）信号并观察；单步/断点后在编辑器高亮当前执行行。
+  或 F9；Shift+F9 编辑断点条件/日志）、继续/暂停/单步/停止、`$stop` 暂停；暂停时读取层次信号、
+  写入（deposit）、强制（force）、释放（release）信号并观察；单步/断点后在编辑器高亮当前执行行。
+  支持**条件断点**（如 `count == 8'hFF && valid`）与**日志断点**（如 `count={count:hex}`，命中时输出
+  日志并自动继续），右侧「断点」列表可跳转、编辑或删除断点。
 - **波形查看器**：自研 Canvas 波形引擎，支持 VCD 增量读取与运行中追加、信号树/添加信号对话框、
   从信号面板拖拽信号、光标与数值显示、Shift+点击区间测量、缩放/平移/适应、进制切换
   （二进制/十六进制/十进制/八进制）、总线值显示、x/z 配色、悬停提示；点击信号行选中后可用
@@ -75,7 +77,7 @@
 | `vendor/iverilog/` | Icarus Verilog v13_0 源码压缩包、IDE 调试补丁、构建脚本 |
 | `test/app-suite.ts` | VCD 解析/格式化、Icarus 诊断解析、项目模型、探针生成单元测试 |
 | `test/ivdbg-suite.ts` | 调试协议端到端测试（断点、单步、暂停、读写信号、`$stop`、自动 VCD） |
-| `test/session-suite.ts` | 主进程仿真会话集成测试（编译、断点映射、信号、VCD、错误诊断、未保存覆盖、自动 VCD 选择） |
+| `test/session-suite.ts` | 主进程仿真会话集成测试（编译、断点映射、条件断点/日志点、信号、VCD、错误诊断、未保存覆盖、自动 VCD 选择） |
 | `test/synthesis-suite.ts` | Yosys 脚本/诊断/统计/运行测试（含 QIS 可读性与门级/LUT4 模板） |
 | `test/stimulus-suite.ts` | 无 TB 激励模型、输出期望值解析/校验、校验生成 TB 与独立运行、端口提取、SimSession 集成测试 |
 | `test/language-suite.ts` | Verilog-2005 项目符号索引与 slang lint 中文诊断测试 |

@@ -12,6 +12,10 @@ import type {
   BreakpointInput, BufferInput, ProjectData, SignalResult, SimEvent, SimState,
   SimTree, StartSimRequest, StartSimResult, StopInfo, VcdChunk,
 } from './protocol';
+import {
+  conditionSignals, evaluateBreakpointCondition, formatBreakpointLog, logTemplateFields,
+  type BreakpointSignalValue,
+} from './breakpoints';
 import { compileFileList, toPosix } from './project';
 import { compileInOverlay, createOverlay, detectUserVcd, type Overlay } from './iverilog';
 
@@ -40,7 +44,9 @@ function normalizeBreakpoints(list: BreakpointInput[]): BreakpointInput[] {
     const key = `${file}:${bp.line}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ file, line: bp.line });
+    const condition = typeof bp.condition === 'string' && bp.condition.trim() ? bp.condition.trim() : undefined;
+    const logMessage = typeof bp.logMessage === 'string' && bp.logMessage.trim() ? bp.logMessage.trim() : undefined;
+    out.push({ file, line: bp.line, ...(condition ? { condition } : {}), ...(logMessage ? { logMessage } : {}) });
   }
   return out;
 }
@@ -296,6 +302,57 @@ export class SimSession {
     return this.bpChain;
   }
 
+  private async lookupStopSignals(names: string[]): Promise<Map<string, BreakpointSignalValue | null>> {
+    const out = new Map<string, BreakpointSignalValue | null>();
+    const vars = this.tree?.vars ?? [];
+    for (const name of [...new Set(names)]) {
+      let row = vars.find(v => v.name === name);
+      if (!row && !name.includes('.')) {
+        const matches = vars.filter(v => v.name === name || v.name.endsWith('.' + name));
+        if (matches.length === 1) row = matches[0];
+      }
+      if (!row || !this.conn) { out.set(name, null); continue; }
+      try {
+        const value = await this.conn.get(row.name);
+        if (value.kind !== 'bits') { out.set(name, null); continue; }
+        out.set(name, { bits: value.bits, width: row.width, signed: row.signed });
+      } catch {
+        out.set(name, null);
+      }
+    }
+    return out;
+  }
+
+  private async breakpointCondition(expr: string, cache: Map<string, BreakpointSignalValue | null>) {
+    let tokens: string[];
+    try {
+      tokens = conditionSignals(expr);
+    } catch (error) {
+      return { ok: false, value: false, error: (error as Error).message };
+    }
+    const missing = tokens.filter(name => !cache.has(name));
+    if (missing.length) {
+      const values = await this.lookupStopSignals(missing);
+      for (const [name, value] of values) cache.set(name, value);
+    }
+    return evaluateBreakpointCondition(expr, name => cache.get(name) ?? null);
+  }
+
+  private async breakpointLog(template: string, cache: Map<string, BreakpointSignalValue | null>) {
+    let fields;
+    try {
+      fields = logTemplateFields(template);
+    } catch (error) {
+      return { text: template, errors: [(error as Error).message] };
+    }
+    const missing = [...new Set(fields.map(f => f.name))].filter(name => !cache.has(name));
+    if (missing.length) {
+      const values = await this.lookupStopSignals(missing);
+      for (const [name, value] of values) cache.set(name, value);
+    }
+    return formatBreakpointLog(template, name => cache.get(name) ?? null);
+  }
+
   private async handleStop(event: StopEvent): Promise<void> {
     if (this.disposed || !this.conn) return;
     this.state = 'stopped';
@@ -304,6 +361,33 @@ export class SimSession {
     if (this.disposed || this.state !== 'stopped') return;
     let rel: string | null = null;
     if (event.file >= 0) rel = this.fileIndexToRel.get(event.file) ?? null;
+    // Conditional breakpoints and logpoints are evaluated in the main process.
+    if (rel && event.reason === 'breakpoint') {
+      const bp = this.breakpoints.find(item => item.file === rel && item.line === event.line);
+      if (bp && (bp.condition || bp.logMessage)) {
+        const cache = new Map<string, BreakpointSignalValue | null>();
+        let error = false;
+        if (bp.condition) {
+          const result = await this.breakpointCondition(bp.condition, cache);
+          if (this.disposed || this.state !== 'stopped') return;
+          if (!result.ok) {
+            this.emitSafe({ type: 'output', stream: 'stderr', text: `[断点] ${rel}:${event.line} 条件错误：${result.error ?? '未知错误'}\n` });
+            error = true;
+          } else if (!result.value) {
+            await this.continueRun();
+            return;
+          }
+        }
+        if (!error && bp.logMessage) {
+          const log = await this.breakpointLog(bp.logMessage, cache);
+          if (this.disposed || this.state !== 'stopped') return;
+          const suffix = log.errors.length ? `（${log.errors.join('；')}）` : '';
+          this.emitSafe({ type: 'output', stream: 'stdout', text: `[日志点] ${rel}:${event.line} ${log.text}${suffix}\n` });
+          await this.continueRun();
+          return;
+        }
+      }
+    }
     const stop: StopInfo = { reason: event.reason, file: rel, line: event.line, time: event.time };
     this.emitSafe({ type: 'stop', stop });
   }
