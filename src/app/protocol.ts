@@ -261,6 +261,8 @@ export interface IpcApi {
   writeFile(relPath: string, text: string): Promise<void>;
   saveConfig(config: ProjectConfig): Promise<ProjectData>;
   createFile(relPath: string, text?: string): Promise<ProjectData>;
+  renamePath(oldRelPath: string, newRelPath: string): Promise<ProjectData>;
+  deletePath(relPath: string): Promise<ProjectData>;
   check(buffers: BufferInput[]): Promise<CompileResult>;
   startSim(req: StartSimRequest): Promise<StartSimResult>;
   stopSim(): Promise<void>;

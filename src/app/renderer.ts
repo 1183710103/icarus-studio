@@ -399,6 +399,7 @@ function updateCursorStatus(): void {
 /* ------------------------------------------------------------------ */
 
 let treeMenu: HTMLDivElement | undefined;
+let renamingFile: string | null = null;
 
 function closeTreeMenu(): void {
   treeMenu?.remove();
@@ -492,8 +493,10 @@ function renderFileTree(): void {
           const parentDir = node.relPath.includes('/') ? node.relPath.slice(0, node.relPath.lastIndexOf('/')) : '';
           showTreeMenu(event.clientX, event.clientY, [
             { label: '在同目录新建 Verilog 文件…', action: () => openNewFileDialog(parentDir) },
+            { label: '重命名…', action: () => openRenameDialog(node.relPath) },
+            { label: '删除文件', action: () => { void deleteTreeFile(node.relPath); } },
             { label: '刷新文件树', action: () => { void refreshProject(); } },
-          ], 1);
+          ], 3);
         });
         parent.append(row);
       }
@@ -1154,6 +1157,99 @@ async function createNewFile(event: Event): Promise<void> {
     showToast(`已创建 ${rel}`, 'success');
   } catch (error) {
     errEl.textContent = errorText(error);
+  }
+}
+
+function openRenameDialog(relPath: string): void {
+  if (!project) return;
+  renamingFile = relPath;
+  $('rename-from').textContent = `原路径：${relPath}`;
+  $input('rename-path').value = relPath;
+  $('rename-error').textContent = '';
+  $dialog('rename-dialog').showModal();
+  $input('rename-path').focus();
+  $input('rename-path').select();
+}
+
+function closeDocForRemovedPath(relPath: string): void {
+  const doc = docs.get(relPath);
+  if (!doc) return;
+  docs.delete(relPath);
+  if (editor.getModel() === doc.model) editor.setModel(null);
+  doc.model.dispose();
+  if (activePath === relPath) activePath = null;
+}
+
+function projectMutationBlocked(): boolean {
+  if (simState === 'running' || simState === 'stopped' || simState === 'compiling' || simState === 'starting') {
+    showToast('请先停止仿真后再修改项目文件', 'error');
+    return true;
+  }
+  return false;
+}
+
+async function submitRenameDialog(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!project || !renamingFile) return;
+  if (projectMutationBlocked()) return;
+  const oldRel = renamingFile;
+  const newRel = $input('rename-path').value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const errEl = $('rename-error');
+  if (!newRel) { errEl.textContent = '请输入新路径'; return; }
+  if (!/\.(v|vh)$/i.test(newRel)) { errEl.textContent = '路径必须以 .v 或 .vh 结尾'; return; }
+  if (newRel === oldRel) { $dialog('rename-dialog').close(); renamingFile = null; return; }
+  const openDoc = docs.get(oldRel);
+  if (openDoc?.dirty && !window.confirm(`文件 ${oldRel} 有未保存修改，重命名后未保存内容将丢失，确定继续吗？`)) return;
+  try {
+    const updated = await api.renamePath(oldRel, newRel);
+    const oldBps = breakpoints.get(oldRel);
+    if (oldBps) {
+      breakpoints.delete(oldRel);
+      breakpoints.set(newRel, oldBps);
+    }
+    closeDocForRemovedPath(oldRel);
+    project = updated;
+    projectModules = [...updated.modules];
+    collapsedDirs.clear();
+    $dialog('rename-dialog').close();
+    renamingFile = null;
+    renderProject();
+    renderBreakpointList();
+    refreshBpDecorations();
+    refreshExecDecoration();
+    renderProblems();
+    void refreshProjectIndex();
+    await openFile(newRel);
+    showToast(`已重命名：${oldRel} → ${newRel}`, 'success');
+  } catch (error) {
+    errEl.textContent = errorText(error);
+  }
+}
+
+async function deleteTreeFile(relPath: string): Promise<void> {
+  if (!project) return;
+  if (projectMutationBlocked()) return;
+  const dirty = docs.get(relPath)?.dirty;
+  const message = `确定删除文件 ${relPath} 吗？此操作不可撤销。` + (dirty ? '\n该文件有未保存修改，修改也会丢失。' : '');
+  if (!window.confirm(message)) return;
+  try {
+    const updated = await api.deletePath(relPath);
+    closeDocForRemovedPath(relPath);
+    breakpoints.delete(relPath);
+    project = updated;
+    projectModules = [...updated.modules];
+    collapsedDirs.clear();
+    renderProject();
+    renderBreakpointList();
+    refreshBpDecorations();
+    refreshExecDecoration();
+    renderProblems();
+    renderTabs();
+    if (!activePath) $('welcome').hidden = docs.size > 0;
+    void refreshProjectIndex();
+    showToast(`已删除 ${relPath}`, 'success');
+  } catch (error) {
+    showToast(`删除失败：${errorText(error)}`, 'error');
   }
 }
 
@@ -1888,6 +1984,10 @@ function bindDialogs(): void {
     $dialog('bp-dialog').close();
     showToast('已删除断点', 'success');
   });
+
+  $('rename-close').addEventListener('click', () => $dialog('rename-dialog').close());
+  $('rename-cancel').addEventListener('click', () => $dialog('rename-dialog').close());
+  $('rename-form').addEventListener('submit', event => { void submitRenameDialog(event); });
 }
 
 function bindToolbar(): void {

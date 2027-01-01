@@ -14,7 +14,7 @@ import type {
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
-  scanProjectTree, discoverModules, writeProjectFile, CONFIG_FILE,
+  scanProjectTree, discoverModules, writeProjectFile, renameProjectFile, deleteProjectFile, CONFIG_FILE,
 } from './project';
 import { checkProject } from './iverilog';
 import { runSynthesis } from './synthesis-run';
@@ -177,6 +177,24 @@ function registerIpc(): void {
     const project = ensureProject();
     await createProjectFile(project.root, relPath, text ?? '');
     return reloadCurrentProject();
+  });
+
+  handle('project:renamePath', async (event, oldRelPath: string, newRelPath: string): Promise<ProjectData> => {
+    const project = ensureProject();
+    await renameProjectFile(project.root, oldRelPath, newRelPath);
+    await disposeSession();
+    const updated = await loadProject(project.root);
+    currentProject = updated;
+    return updated;
+  });
+
+  handle('project:deletePath', async (event, relPath: string): Promise<ProjectData> => {
+    const project = ensureProject();
+    await deleteProjectFile(project.root, relPath);
+    await disposeSession();
+    const updated = await loadProject(project.root);
+    currentProject = updated;
+    return updated;
   });
 
   handle('compile:check', async (event, buffers: BufferInput[]): Promise<CompileResult> => {

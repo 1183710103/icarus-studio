@@ -11,8 +11,8 @@ import {
 } from '../src/app/vcd';
 import { parseIcarusDiagnostics } from '../src/app/iverilog';
 import {
-  compileFileList, createProjectFile, defaultConfig, loadProject, normalizeTiming, pickDefaultTop,
-  safeResolve, saveProjectConfig,
+  compileFileList, createProjectFile, defaultConfig, deleteProjectFile, loadProject, normalizeTiming, pickDefaultTop,
+  renameProjectFile, safeResolve, saveProjectConfig,
 } from '../src/app/project';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
 import { evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
@@ -294,6 +294,36 @@ async function main(): Promise<void> {
       assert.ok(after.verilogFiles.includes('rtl/new.v'));
       assert.ok(after.modules.includes('new'));
       assert.equal(defaultConfig('x').standard, '2005');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('project rename/delete files update disk, config file order and guard paths', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-fs-'));
+    try {
+      await mkdir(path.join(dir, 'rtl'), { recursive: true });
+      await writeFile(path.join(dir, 'rtl', 'a.v'), 'module a; endmodule\n');
+      await writeFile(path.join(dir, 'rtl', 'b.v'), 'module b; endmodule\n');
+      await writeFile(path.join(dir, 'ivstudio.json'), JSON.stringify({ files: ['rtl/a.v', 'rtl/b.v'] }));
+      assert.equal((await loadProject(dir)).config.files.length, 2);
+
+      await renameProjectFile(dir, 'rtl/a.v', 'rtl/c.v');
+      const afterRename = await loadProject(dir);
+      assert.ok(afterRename.verilogFiles.includes('rtl/c.v'));
+      assert.ok(!afterRename.verilogFiles.includes('rtl/a.v'));
+      assert.deepEqual(afterRename.config.files, ['rtl/c.v', 'rtl/b.v']);
+      await assert.rejects(() => renameProjectFile(dir, 'rtl/c.v', 'rtl/b.v'), /目标文件已存在/);
+      await assert.rejects(() => renameProjectFile(dir, 'rtl/missing.v', 'rtl/x.v'), /文件不存在/);
+      await assert.rejects(() => renameProjectFile(dir, 'rtl/c.v', 'rtl/c.txt'), /只能重命名/);
+      await assert.rejects(() => renameProjectFile(dir, 'rtl/c.v', '../escape.v'), /超出项目目录/);
+
+      await deleteProjectFile(dir, 'rtl/c.v');
+      const afterDelete = await loadProject(dir);
+      assert.deepEqual(afterDelete.verilogFiles, ['rtl/b.v']);
+      await assert.rejects(() => deleteProjectFile(dir, 'rtl/c.v'), /文件不存在/);
+      await assert.rejects(() => deleteProjectFile(dir, '../outside.v'), /超出项目目录/);
+      await assert.rejects(() => deleteProjectFile(dir, 'README.md'), /只能删除/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

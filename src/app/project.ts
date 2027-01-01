@@ -280,6 +280,50 @@ export async function createProjectFile(root: string, relPath: string, text = ''
   }
 }
 
+function normalizeProjectRel(relPath: string): string {
+  const normalized = toPosix(relPath).replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!normalized) throw new Error('路径不能为空');
+  return normalized;
+}
+
+export async function renameProjectFile(root: string, oldInput: string, newInput: string): Promise<void> {
+  const oldRel = normalizeProjectRel(oldInput);
+  const newRel = normalizeProjectRel(newInput);
+  if (!isVerilogFile(oldRel) || !isVerilogFile(newRel)) throw new Error('只能重命名 .v 或 .vh 文件');
+  const oldAbs = safeResolve(root, oldRel);
+  const newAbs = safeResolve(root, newRel);
+  if (oldAbs === newAbs) return;
+  const oldStat = await fs.stat(oldAbs).catch(() => null);
+  if (!oldStat || !oldStat.isFile()) throw new Error(`文件不存在：${oldRel}`);
+  const targetStat = await fs.stat(newAbs).catch(() => null);
+  if (targetStat) throw new Error(`目标文件已存在：${newRel}`);
+  await fs.mkdir(path.dirname(newAbs), { recursive: true });
+  await fs.rename(oldAbs, newAbs);
+  // Keep explicit file order/config in sync when it referenced the old path.
+  const configPath = path.join(root, CONFIG_FILE);
+  try {
+    const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+    if (Array.isArray(raw.files)) {
+      let changed = false;
+      raw.files = raw.files.map(item => {
+        if (typeof item !== 'string') return item;
+        if (normalizeProjectRel(item) === oldRel) { changed = true; return newRel; }
+        return item;
+      });
+      if (changed) await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+    }
+  } catch { /* optional config update */ }
+}
+
+export async function deleteProjectFile(root: string, input: string): Promise<void> {
+  const rel = normalizeProjectRel(input);
+  if (!isVerilogFile(rel)) throw new Error('只能删除 .v 或 .vh 文件');
+  const abs = safeResolve(root, rel);
+  const st = await fs.stat(abs).catch(() => null);
+  if (!st || !st.isFile()) throw new Error(`文件不存在：${rel}`);
+  await fs.unlink(abs);
+}
+
 /** Compile inputs: explicit config.files, else all discovered .v files sorted. */
 export function compileFileList(config: ProjectConfig, verilogFiles: string[]): string[] {
   if (config.files.length) return config.files.filter(f => f.toLowerCase().endsWith('.v'));

@@ -320,6 +320,27 @@
     </form>
   </dialog>
 
+  <dialog id="rename-dialog" class="dialog small-dialog">
+    <form id="rename-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>重命名文件</h2>
+        <button type="button" class="icon-btn" id="rename-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="rename-from" class="dialog-note"></div>
+        <label class="field">
+          <span class="field-label">新路径（相对项目根目录，以 .v 或 .vh 结尾）</span>
+          <input id="rename-path" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="rtl/alu.v">
+        </label>
+        <div class="dialog-error" id="rename-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="rename-cancel">取消</button>
+        <button type="submit" class="btn primary">重命名</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="synth-dialog" class="dialog">
     <form id="synth-form" class="dialog-form">
       <div class="dialog-header">
