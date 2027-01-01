@@ -246,7 +246,7 @@ jobs:
               if (!rst_n) q <= 4'd0; else q <= q + 4'd1;
           endmodule
           VERILOG
-          LIBWIN="$(cd "$TC/iverilog/lib/ivl" && pwd -W)"
+          LIBWIN="$(cygpath -w "$TC_ABS/iverilog/lib/ivl")"
           (cd "$TMP" && "$TC_ABS/iverilog/bin/iverilog.exe" -B "$LIBWIN" -o smoke.vvp tb.v)
           OUTPUT="$(cd "$TMP" && "$TC_ABS/iverilog/bin/vvp.exe" smoke.vvp)"
           echo "$OUTPUT"
