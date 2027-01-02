@@ -1500,6 +1500,7 @@ function applyProject(next: ProjectData): void {
   synthDiagnostics = [];
   lintDiagnostics = [];
   netlistController?.clear();
+  netlistController?.setPalette(next.config.netlistPalette);
   if (indexTimer) { clearTimeout(indexTimer); indexTimer = undefined; }
   indexTexts = new Map();
   verilogIndex = buildProjectIndex([]);
@@ -1665,6 +1666,7 @@ async function saveSettingsDialog(event: Event): Promise<void> {
       extra: $input('set-lint-extra').value.trim(),
     },
     debug: project.config.debug,
+    netlistPalette: project.config.netlistPalette,
     referenceVcd: project.config.referenceVcd ?? '',
   };
   try {
@@ -1839,6 +1841,7 @@ function updateControls(): void {
   $button('btn-synth').disabled = !hasProject || synthBusy || busy;
   $button('btn-synth-settings').disabled = !hasProject || synthBusy || busy;
   $button('btn-view-netlist').disabled = !netlistController?.hasDesign();
+  $button('btn-locate-netlist').disabled = !hasProject || !netlistController?.hasDesign() || !activePath;
   $button('btn-run').disabled = !hasProject || busy || active;
   $button('btn-pause').disabled = simState !== 'running';
   $button('btn-continue').disabled = simState !== 'stopped';
@@ -3017,6 +3020,7 @@ function bindToolbar(): void {
   $button('btn-synth-settings').onclick = openSynthDialog;
   $button('btn-view-code').onclick = () => setView('code');
   $button('btn-view-netlist').onclick = () => { if (netlistController?.hasDesign()) setView('netlist'); };
+  $button('btn-locate-netlist').onclick = () => { locateCurrentSourceInNetlist(); };
   $button('btn-run').onclick = () => { void runSim(); };
   $button('btn-pause').onclick = () => { void pauseSim(); };
   $button('btn-continue').onclick = () => { void continueSim(); };
@@ -3098,6 +3102,14 @@ function bindEditor(): void {
   });
   bpDecorations = editor.createDecorationsCollection();
   execDecorations = editor.createDecorationsCollection();
+  editor.addAction({
+    id: 'ivstudio.locateSourceInNetlist',
+    label: '在网表中定位当前源码',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.5,
+    precondition: 'editorTextFocus',
+    run: () => { locateCurrentSourceInNetlist(); },
+  });
   editor.onDidChangeCursorPosition(() => updateCursorStatus());
   editor.onMouseDown(event => {
     const type = event.target.type;
@@ -3353,6 +3365,29 @@ function normalizeSynthSource(file: string): string | null {
   }
   cleaned = cleaned.replace(/^\.\//, '');
   return cleaned;
+}
+
+function locateCurrentSourceInNetlist(): void {
+  if (!project) return;
+  if (!activePath) {
+    showToast('请先打开一个源文件，再在网表中定位当前源码', 'info');
+    return;
+  }
+  if (!netlistController?.hasDesign()) {
+    showToast('请先综合生成网表，再在网表中定位当前源码', 'info');
+    return;
+  }
+  if (!editor) return;
+  let startLine = editor.getPosition()?.lineNumber ?? 1;
+  let endLine = startLine;
+  const selection = editor.getSelection();
+  if (selection && !selection.isEmpty()) {
+    startLine = selection.getStartPosition().lineNumber;
+    endLine = selection.getEndPosition().lineNumber;
+    if (endLine > startLine && selection.getEndPosition().column === 1) endLine -= 1;
+    if (endLine < startLine) endLine = startLine;
+  }
+  netlistController.locateSource(activePath, startLine, endLine);
 }
 
 async function runSynthesisFlow(): Promise<void> {
@@ -5217,6 +5252,7 @@ async function init(): Promise<void> {
       setView('code');
       void openFile(rel, { line });
     },
+    showNetlist: () => { setView('netlist'); },
     notify: (message, kind) => showToast(message, kind),
     setStatus: () => { /* netlist toolbar shows its own status */ },
     log: (text, kind) => appendConsole(text, kind === 'stderr' ? 'stderr' : 'sys'),
@@ -5226,11 +5262,19 @@ async function init(): Promise<void> {
       project = updated;
       projectModules = [...updated.modules];
     },
+    savePalette: async palette => {
+      if (!project) throw new Error('尚未打开项目');
+      const updated = await api.saveConfig({ ...project.config, netlistPalette: palette });
+      project = updated;
+      projectModules = [...updated.modules];
+    },
     loadStimulus: async top => {
       const text = await api.readFileOptional(`stimulus/${top}.ivstim`);
       if (text === null) return null;
       return JSON.parse(text);
     },
+    openTextFile: req => api.openTextFile(req),
+    saveFile: req => api.saveFile(req),
   });
   bindEditor();
   registerLanguageProviders();

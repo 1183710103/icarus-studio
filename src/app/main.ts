@@ -10,8 +10,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
-  LintResult, ReferenceVcdFile, RegressionResult, SaveFileRequest, SignalResult, SimEvent, SimTree,
-  StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk,
+  LintResult, OpenTextFileRequest, ReferenceVcdFile, RegressionResult, SaveFileRequest, SignalResult, SimEvent,
+  SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult, TextFile, VcdChunk,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -112,6 +112,19 @@ async function reloadCurrentProject(): Promise<ProjectData> {
 }
 
 const MAX_REFERENCE_VCD_BYTES = 200 * 1024 * 1024;
+const MAX_TEXT_IMPORT_BYTES = 48 * 1024 * 1024;
+
+function targetTextPath(filePath: string): string {
+  return path.resolve(filePath);
+}
+
+async function readTextFileForImport(filePath: string): Promise<TextFile> {
+  const stat = await fs.promises.stat(filePath).catch(() => null);
+  if (!stat || !stat.isFile()) throw new Error(`文件不存在：${filePath}`);
+  if (stat.size > MAX_TEXT_IMPORT_BYTES) throw new Error('文本文件超过 48 MB，无法导入');
+  const text = await fs.promises.readFile(filePath, 'utf8');
+  return { path: filePath, name: path.basename(filePath), text };
+}
 
 async function readReferenceVcdFile(filePath: string): Promise<ReferenceVcdFile> {
   const stat = await fs.promises.stat(filePath).catch(() => null);
@@ -334,6 +347,23 @@ function registerIpc(): void {
       await writeFile(result.filePath, '');
     }
     return result.filePath;
+  });
+
+  handle('dialog:openTextFile', async (event, req?: OpenTextFileRequest): Promise<TextFile | null> => {
+    const filters = Array.isArray(req?.filters) && req!.filters.length
+      ? req!.filters
+        .filter(item => item && typeof item.name === 'string' && Array.isArray(item.extensions))
+        .map(item => ({ name: item.name, extensions: item.extensions.filter(ext => typeof ext === 'string') }))
+      : [{ name: '所有文件', extensions: ['*'] }];
+    const options: Electron.OpenDialogOptions = {
+      title: typeof req?.title === 'string' && req.title.trim() ? req.title : '选择文本文件',
+      properties: ['openFile'],
+      filters,
+    };
+    const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths.length) return null;
+    const filePath = targetTextPath(result.filePaths[0]);
+    return readTextFileForImport(filePath);
   });
 
   handle('dialog:openReferenceVcd', async (): Promise<ReferenceVcdFile | null> => {

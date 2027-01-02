@@ -14,23 +14,47 @@ import { errorMessage, translate, type Message } from '../i18n';
 import type { Frame, Request } from '../sim-worker';
 import type { Netlist } from '../protocol';
 import type { Deposit, Memory } from '../memory';
-import type { ProjectData, SynthResult, SynthStats, TimingSettings } from './protocol';
+import type {
+  NetlistPalette, OpenTextFileRequest, ProjectData, SaveFileRequest, SynthResult, SynthStats,
+  TextFile, TimingSettings,
+} from './protocol';
 import { defaultDelay } from '../simulation';
 import { coerceStimulus, parseStimulusBits, validateStimulus } from './stimulus';
 import { formatTimePs } from './vcd';
+import {
+  DEFAULT_NETLIST_PALETTE, NETLIST_PALETTE_FIELDS, NETLIST_PALETTE_PRESETS, findPalettePreset,
+  normalizeNetlistPalette,
+} from '../netlist-palette';
+import {
+  createMemoryImageDeposits, formatMemoryAddress, parseMemoryImage, serializeMemoryImage,
+  type MemoryImageFormat,
+} from '../memory-image';
+import {
+  fullQisWaveView, normalizeQisWaveView, panQisWaveView, qisWaveTickToX, qisWaveXToTick,
+  zoomQisWaveView, type QisWaveView,
+} from './qis-wave-view';
+import {
+  findSourceProbeMatches, resolvePartSourceLocation, type SourceProbeMatch,
+} from './cross-probe';
+import {
+  LARGE_SCOPE_RENDER_LIMIT, qisInteractivePolicy, shouldDeferScopeRender,
+} from './netlist-scale';
 
 export interface NetlistControllerOptions {
   openSource(file: string, line: number): void;
+  showNetlist?(): void;
   notify(message: string, kind?: 'info' | 'success' | 'error'): void;
   setStatus(text: string, kind?: 'ok' | 'error' | ''): void;
   log(text: string, kind?: 'sys' | 'stderr'): void;
   saveTiming(timing: TimingSettings): Promise<void>;
+  savePalette(palette: NetlistPalette): Promise<void>;
   loadStimulus(top: string): Promise<unknown | null>;
+  openTextFile(req?: OpenTextFileRequest): Promise<TextFile | null>;
+  saveFile(req: SaveFileRequest): Promise<string | null>;
 }
 
 const STEP_PS = 50;
 const TICKS_PER_NS = 1000 / STEP_PS;
-const INTERACTIVE_MAX_PARTS = 20000;
 
 function formatDelayNs(ns: number): string {
   return String(Number(ns.toFixed(3)));
@@ -58,6 +82,17 @@ function pct(value: number): string {
   return `${Math.round(value * 100)}%`;
 }
 
+function colorAlpha(hex: string, alpha: number): string {
+  const raw = /^#[0-9a-f]{6}$/i.test(hex) ? hex.slice(1) : '5ae9bd';
+  const value = Number.parseInt(raw, 16);
+  return `rgba(${(value >> 16) & 0xff}, ${(value >> 8) & 0xff}, ${value & 0xff}, ${alpha})`;
+}
+
+function qisTickLabel(ticks: number): string {
+  const ps = ticks * STEP_PS;
+  return ps === 0 ? '0 ns' : formatTimePs(ps);
+}
+
 export class NetlistController {
   private readonly schematic: Schematic;
   private readonly options: NetlistControllerOptions;
@@ -70,7 +105,9 @@ export class NetlistController {
   private signalsById = new Map<string, Signal>();
   private scopes: string[] = [];
   private interactive = false;
+  private interactiveReason = '';
   private totalParts = 0;
+  private projectRoot = '';
 
   private worker: Worker | null = null;
   private version = 0;
@@ -81,7 +118,10 @@ export class NetlistController {
   private cursor = 0;
   private playing = false;
   private playTimer: ReturnType<typeof setInterval> | undefined;
-  private readonly palette = { ...defaultPalette };
+  private netlistPalette: NetlistPalette = { ...DEFAULT_NETLIST_PALETTE };
+  private palette = { ...defaultPalette };
+  private scopeDeferred = false;
+  private qisWaveView: QisWaveView = { start: 0, end: 1 };
   private cellDelays = new Map<string, number>();
   private timingConfig: TimingSettings = { clockPeriodNs: 1, endNs: 100, delaysNs: {} };
   private periodTicks = 20;
@@ -100,6 +140,15 @@ export class NetlistController {
   private waveSelectedSignalId = '';
   private criticalEnabled = false;
   private needsFitOnShow = false;
+  private importingMemoryId = '';
+  private exportingMemoryId = '';
+  private pendingImportFile: TextFile | null = null;
+  private paletteDialogOriginal: NetlistPalette | null = null;
+  private probeMatches: SourceProbeMatch[] = [];
+  private probeFile = '';
+  private probeStartLine = 1;
+  private probeEndLine = 1;
+  private activeProbeIndex = -1;
 
   constructor(options: NetlistControllerOptions) {
     this.options = options;
@@ -114,10 +163,22 @@ export class NetlistController {
     this.bindToolbar();
     this.bindSideTabs();
     this.bindTimingDialog();
+    this.bindMemoryDialogs();
+    this.bindPaletteDialog();
+    this.applyPalette(DEFAULT_NETLIST_PALETTE);
   }
 
   hasDesign(): boolean {
     return !!this.design;
+  }
+
+  /** Update the project palette immediately (used by project open and live preview). */
+  setPalette(palette: NetlistPalette): void {
+    this.applyPalette(palette);
+  }
+
+  getPalette(): NetlistPalette {
+    return { ...this.netlistPalette };
   }
 
   private bindToolbar(): void {
@@ -137,6 +198,7 @@ export class NetlistController {
       this.refreshCriticalPath();
     };
     byId<HTMLButtonElement>('netlist-timing').onclick = () => { this.openTimingDialog(); };
+    byId<HTMLButtonElement>('netlist-palette').onclick = () => { this.openPaletteDialog(); };
     byId<HTMLButtonElement>('netlist-stimulus').onclick = () => { void this.loadStimulusIntoQis(); };
   }
 
@@ -146,6 +208,151 @@ export class NetlistController {
     byId('timing-cancel').onclick = () => dialog.close();
     byId('timing-reset').onclick = () => this.resetTimingDialog();
     byId<HTMLFormElement>('timing-form').onsubmit = event => { void this.applyTimingDialog(event); };
+  }
+
+  private applyPalette(raw: NetlistPalette): void {
+    const palette = normalizeNetlistPalette(raw);
+    this.netlistPalette = palette;
+    this.palette = {
+      '0': palette.logic0, '1': palette.logic1, x: palette.logicX, z: palette.logicZ,
+    };
+    const host = byId('schematic');
+    const vars: [string, string][] = [
+      ['--other-stroke', palette.cellStroke],
+      ['--other-fill', palette.cellFill],
+      ['--input-stroke', palette.inputStroke],
+      ['--input-fill', palette.inputFill],
+      ['--output-stroke', palette.outputStroke],
+      ['--output-fill', palette.outputFill],
+      ['--inout-stroke', palette.inoutStroke],
+      ['--inout-fill', palette.inoutFill],
+      ['--bus-outline', palette.busOutline],
+      ['--diagram-background', palette.background],
+      ['--critical-color', palette.critical],
+    ];
+    for (const [name, value] of vars) host.style.setProperty(name, value);
+    if (this.design) {
+      this.schematic.update(this.frame?.values ?? [], this.palette, signal => signal.width === 1 ? 'bin' : 'hex', '');
+      this.drawQisWavePanel();
+    }
+  }
+
+  private bindMemoryDialogs(): void {
+    const importDialog = byId<HTMLDialogElement>('memory-import-dialog');
+    byId('memory-import-close').onclick = () => importDialog.close();
+    byId('memory-import-cancel').onclick = () => importDialog.close();
+    byId('memory-import-choose').onclick = () => { void this.chooseMemoryImportFile(); };
+    byId<HTMLFormElement>('memory-import-form').onsubmit = event => { this.applyMemoryImportDialog(event); };
+    byId('memory-import-time').addEventListener('change', () => this.updateMemoryImportTargetText());
+
+    const exportDialog = byId<HTMLDialogElement>('memory-export-dialog');
+    byId('memory-export-close').onclick = () => exportDialog.close();
+    byId('memory-export-cancel').onclick = () => exportDialog.close();
+    byId<HTMLFormElement>('memory-export-form').onsubmit = event => { void this.applyMemoryExportDialog(event); };
+  }
+
+  private bindPaletteDialog(): void {
+    const dialog = byId<HTMLDialogElement>('palette-dialog');
+    const presetSelect = byId<HTMLSelectElement>('palette-preset');
+    presetSelect.replaceChildren();
+    for (const preset of NETLIST_PALETTE_PRESETS) {
+      const opt = document.createElement('option');
+      opt.value = preset.id;
+      opt.textContent = preset.label;
+      presetSelect.append(opt);
+    }
+    const custom = document.createElement('option');
+    custom.value = 'custom';
+    custom.textContent = '自定义';
+    presetSelect.append(custom);
+    presetSelect.onchange = () => {
+      const preset = NETLIST_PALETTE_PRESETS.find(item => item.id === presetSelect.value);
+      if (!preset) return;
+      this.writePaletteInputs(preset.palette);
+      this.previewPaletteDialog();
+    };
+    const fields = byId('palette-fields');
+    fields.replaceChildren();
+    for (const field of NETLIST_PALETTE_FIELDS) {
+      const label = makeEl('label', 'palette-field');
+      const text = makeEl('span', 'palette-field-label', field.label);
+      const input = document.createElement('input');
+      input.type = 'color';
+      input.id = `palette-field-${field.key}`;
+      input.className = 'palette-color';
+      input.addEventListener('input', () => {
+        presetSelect.value = findPalettePreset(this.readPaletteInputs());
+        this.previewPaletteDialog();
+      });
+      label.append(text, input);
+      fields.append(label);
+    }
+    byId('palette-close').onclick = () => this.cancelPaletteDialog();
+    byId('palette-cancel').onclick = () => this.cancelPaletteDialog();
+    byId('palette-reset').onclick = () => {
+      this.writePaletteInputs(DEFAULT_NETLIST_PALETTE);
+      this.previewPaletteDialog();
+    };
+    byId<HTMLFormElement>('palette-form').onsubmit = event => { void this.applyPaletteDialog(event); };
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      this.cancelPaletteDialog();
+    });
+  }
+
+  private readPaletteInputs(): NetlistPalette {
+    const raw: Record<string, string> = {};
+    for (const field of NETLIST_PALETTE_FIELDS) {
+      const input = document.getElementById(`palette-field-${field.key}`) as HTMLInputElement | null;
+      raw[field.key] = input?.value ?? this.netlistPalette[field.key];
+    }
+    return normalizeNetlistPalette(raw);
+  }
+
+  private writePaletteInputs(palette: NetlistPalette): void {
+    const normalized = normalizeNetlistPalette(palette);
+    for (const field of NETLIST_PALETTE_FIELDS) {
+      const input = document.getElementById(`palette-field-${field.key}`) as HTMLInputElement | null;
+      if (input) input.value = normalized[field.key];
+    }
+  }
+
+  private previewPaletteDialog(): void {
+    byId('palette-error').textContent = '';
+    this.applyPalette(this.readPaletteInputs());
+  }
+
+  private openPaletteDialog(): void {
+    const dialog = byId<HTMLDialogElement>('palette-dialog');
+    this.paletteDialogOriginal = { ...this.netlistPalette };
+    this.writePaletteInputs(this.netlistPalette);
+    byId<HTMLSelectElement>('palette-preset').value = findPalettePreset(this.netlistPalette);
+    byId('palette-error').textContent = '';
+    if (!dialog.open) dialog.showModal();
+  }
+
+  private cancelPaletteDialog(): void {
+    if (this.paletteDialogOriginal) {
+      this.applyPalette(this.paletteDialogOriginal);
+      this.paletteDialogOriginal = null;
+    }
+    const dialog = byId<HTMLDialogElement>('palette-dialog');
+    if (dialog.open) dialog.close();
+  }
+
+  private async applyPaletteDialog(event: Event): Promise<void> {
+    event.preventDefault();
+    const palette = this.readPaletteInputs();
+    try {
+      await this.options.savePalette(palette);
+    } catch (error) {
+      byId('palette-error').textContent = errorText(error);
+      return;
+    }
+    this.applyPalette(palette);
+    this.paletteDialogOriginal = null;
+    byId<HTMLDialogElement>('palette-dialog').close();
+    this.options.notify('网表配色已保存并应用', 'success');
   }
 
   private openTimingDialog(): void {
@@ -258,6 +465,7 @@ export class NetlistController {
     input.max = String(this.endTicks);
     if (this.cursor > this.endTicks) this.cursor = this.endTicks;
     input.value = String(this.cursor);
+    this.qisWaveView = fullQisWaveView(this.endTicks);
     this.updateTimeLabel();
     if (this.interactive && this.worker) {
       this.sendRequest({
@@ -267,6 +475,7 @@ export class NetlistController {
       });
     }
     this.refreshCriticalPath();
+    this.drawQisWavePanel();
   }
 
   private bindSideTabs(): void {
@@ -315,9 +524,14 @@ export class NetlistController {
     this.scopes = [];
     this.signalsById.clear();
     this.interactive = false;
+    this.interactiveReason = '';
+    this.scopeDeferred = false;
+    this.qisWaveView = { start: 0, end: 1 };
     this.criticalEnabled = false;
     this.criticalTicks = undefined;
     this.criticalLevels = undefined;
+    this.probeMatches = [];
+    this.activeProbeIndex = -1;
     const criticalBtn = byId<HTMLButtonElement>('netlist-critical');
     criticalBtn.setAttribute('aria-pressed', 'false');
     criticalBtn.disabled = true;
@@ -340,6 +554,7 @@ export class NetlistController {
     byId<HTMLInputElement>('netlist-time').disabled = !interactive;
     byId<HTMLButtonElement>('netlist-play').disabled = !interactive;
     byId<HTMLButtonElement>('netlist-timing').disabled = !hasDesign;
+    byId<HTMLButtonElement>('netlist-palette').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-stimulus').disabled = !hasDesign || !this.interactive;
     byId<HTMLButtonElement>('netlist-fit').disabled = !hasDesign;
     byId<HTMLButtonElement>('netlist-zoom-in').disabled = !hasDesign;
@@ -383,6 +598,7 @@ export class NetlistController {
     this.worker = null;
     this.netlist = parsed as Netlist;
     this.design = design;
+    this.projectRoot = project.root;
     this.top = result.top;
     this.templateLabel = templateLabel;
     this.stats = result.stats ?? null;
@@ -407,8 +623,15 @@ export class NetlistController {
     this.signalsById.clear();
     for (const signal of design.signals) this.signalsById.set(signal.id, signal);
     this.totalParts = design.scopes.reduce((sum, scope) => sum + scope.parts.length, 0);
-    this.interactive = this.totalParts <= INTERACTIVE_MAX_PARTS;
+    const policy = qisInteractivePolicy({ totalParts: this.totalParts, bitCount: design.bitCount });
+    this.interactive = policy.interactive;
+    this.interactiveReason = policy.reason;
     this.applyTimingConfig(project.config.timing ?? { clockPeriodNs: 1, endNs: 100, delaysNs: {} });
+    this.qisWaveView = fullQisWaveView(this.endTicks);
+    this.scopeDeferred = false;
+    this.probeMatches = [];
+    this.activeProbeIndex = -1;
+    this.applyPalette(project.config.netlistPalette ?? DEFAULT_NETLIST_PALETTE);
     this.updateCriticalMetrics();
     this.criticalEnabled = false;
     const criticalBtn = byId<HTMLButtonElement>('netlist-critical');
@@ -439,7 +662,7 @@ export class NetlistController {
       });
       this.setNetlistStatus('快速仿真：加载中…');
     } else {
-      this.setNetlistStatus(`设计较大（${this.totalParts} 个图元），已关闭交互快速仿真`, '');
+      this.setNetlistStatus(`设计较大（${policy.reason}），已关闭交互快速仿真`, '');
     }
     this.showScope();
     return true;
@@ -574,6 +797,7 @@ export class NetlistController {
     this.endTicks = endTicks;
     this.timingConfig = { ...this.timingConfig, endNs: stimulus.stopTime };
     this.cursor = 0;
+    this.qisWaveView = fullQisWaveView(this.endTicks);
     this.memoryDeposits = [];
     const timeInput = byId<HTMLInputElement>('netlist-time');
     timeInput.max = String(this.endTicks);
@@ -581,6 +805,7 @@ export class NetlistController {
     this.updateTimeLabel();
     this.updateCriticalMetrics();
     this.sendRequest({ type: 'stimulus', timing, clocks, edits });
+    this.drawQisWavePanel();
     this.options.notify(`已载入激励 stimulus/${this.top}.ivstim 到快速仿真`, 'success');
   }
 
@@ -630,17 +855,92 @@ export class NetlistController {
     return this.design.scopes.find(scope => scope.id === id);
   }
 
-  private showScope(): void {
+  private showScope(preserveSide = false, forceRender = false): void {
     if (!this.design) return;
     const scope = this.currentScope();
     if (!scope) return;
+    if (!forceRender && shouldDeferScopeRender(scope.parts.length)) {
+      this.scopeDeferred = true;
+      this.schematic.clear();
+      this.renderBreadcrumb();
+      if (scope.parts.length <= 5000) this.refreshCriticalPath();
+      else {
+        byId<HTMLButtonElement>('netlist-critical').disabled = false;
+        byId('netlist-critical-label').textContent = '当前层级较大，按需渲染后可分析关键路径';
+      }
+      this.selectedPart = null;
+      this.selectedSignal = null;
+      if (!preserveSide) this.renderSignalDetailPlaceholder();
+      this.renderDeferredScope(scope);
+      return;
+    }
+    this.scopeDeferred = false;
+    if (!preserveSide) this.schematic.clearFocusParts();
     const signals = scope.signalIds.map(id => this.signalsById.get(id)).filter((s): s is Signal => !!s);
     this.schematic.show(scope, signals, this.design.scopes);
     this.renderBreadcrumb();
     this.refreshCriticalPath();
     this.selectedPart = null;
     this.selectedSignal = null;
-    this.renderSignalDetailPlaceholder();
+    if (!preserveSide) this.renderSignalDetailPlaceholder();
+  }
+
+  private renderDeferredScope(scope: Scope): void {
+    const host = byId('schematic');
+    const wrap = makeEl('div', 'scope-deferred');
+    wrap.append(makeEl('div', 'scope-deferred-title', `按需渲染：${scope.label}`));
+    wrap.append(makeEl('div', 'scope-deferred-note',
+      `该层级包含 ${scope.parts.length} 个图元，超过即时布局阈值 ${LARGE_SCOPE_RENDER_LIMIT}。为避免界面卡顿，已暂缓生成原理图；可筛选子模块直接进入，或按需渲染完整层级。`));
+    const actions = makeEl('div', 'scope-deferred-actions');
+    const render = makeEl('button', 'btn small primary', `渲染此层级（${scope.parts.length} 个图元）`) as HTMLButtonElement;
+    render.type = 'button';
+    render.onclick = () => {
+      this.scopeDeferred = false;
+      this.showScope(false, true);
+      this.options.notify('已开始渲染当前层级原理图', 'info');
+    };
+    actions.append(render);
+    wrap.append(actions);
+    const search = makeEl('input', 'text-input scope-deferred-search') as HTMLInputElement;
+    search.placeholder = '筛选图元名称或类型…';
+    search.autocomplete = 'off';
+    search.spellcheck = false;
+    const list = makeEl('div', 'scope-deferred-list');
+    const drawList = () => {
+      list.replaceChildren();
+      const query = search.value.trim().toLowerCase();
+      const items = scope.parts.filter(part => !query
+        || part.name.toLowerCase().includes(query) || part.type.toLowerCase().includes(query));
+      const shown = items.slice(0, 80);
+      if (!shown.length) {
+        list.append(makeEl('div', 'netlist-empty', '没有匹配的图元。'));
+        return;
+      }
+      for (const part of shown) {
+        const row = makeEl('div', 'scope-deferred-item');
+        const name = makeEl('span', 'scope-deferred-name', part.name);
+        name.title = `${part.name} · ${part.type}`;
+        const type = makeEl('span', 'scope-deferred-type', part.type);
+        row.append(name, type);
+        if (part.child) {
+          const enter = makeEl('button', 'btn small', '进入') as HTMLButtonElement;
+          enter.type = 'button';
+          enter.onclick = () => {
+            this.scopes.push(part.child!);
+            this.showScope();
+          };
+          row.append(enter);
+        }
+        list.append(row);
+      }
+      if (items.length > shown.length) {
+        list.append(makeEl('div', 'netlist-empty', `另有 ${items.length - shown.length} 个图元未列出，请细化筛选条件。`));
+      }
+    };
+    search.addEventListener('input', drawList);
+    drawList();
+    wrap.append(search, list);
+    host.replaceChildren(wrap);
   }
 
   private renderBreadcrumb(): void {
@@ -741,7 +1041,9 @@ export class NetlistController {
     }
     if (this.logicDepth !== undefined) addRow('最长逻辑级数', String(this.logicDepth));
     addRow('图元总数', String(this.totalParts));
-    if (!this.interactive) addRow('交互仿真', '已关闭（规模较大）');
+    addRow('交互仿真', this.interactive ? '已开启' : '已关闭（规模较大）');
+    if (this.interactiveReason) addRow('交互仿真上限', this.interactiveReason);
+    if (this.scopeDeferred) addRow('原理图渲染', `按需渲染（阈值 ${LARGE_SCOPE_RENDER_LIMIT} 图元）`);
     container.append(grid);
 
     container.append(makeEl('div', 'netlist-stats-title', '单元类型分布'));
@@ -791,7 +1093,7 @@ export class NetlistController {
     const header = makeEl('div', 'qis-wave-header');
     header.append(makeEl('div', 'qis-wave-title', 'QIS 波形'));
     header.append(makeEl('div', 'netlist-empty',
-      '显示快速仿真当前时间范围内选中信号的时序波形；点击波形区域可移动时间光标。'));
+      '显示快速仿真当前时间范围内选中信号的时序波形；点击波形区域可移动时间光标，滚轮缩放，拖动平移。'));
     container.append(header);
 
     const signals = [...this.design.signals].filter(s => s.bits).sort((a, b) => {
@@ -818,6 +1120,23 @@ export class NetlistController {
     add.onclick = () => { if (select.value) this.addQisWave(select.value); };
     controls.append(select, add);
     container.append(controls);
+
+    const nav = makeEl('div', 'qis-wave-nav');
+    const zoomIn = makeEl('button', 'btn small', '放大') as HTMLButtonElement;
+    zoomIn.type = 'button';
+    zoomIn.title = '放大 QIS 波形时间轴';
+    zoomIn.onclick = () => { this.zoomQisWavePanel(0.5); };
+    const zoomOut = makeEl('button', 'btn small', '缩小') as HTMLButtonElement;
+    zoomOut.type = 'button';
+    zoomOut.title = '缩小 QIS 波形时间轴';
+    zoomOut.onclick = () => { this.zoomQisWavePanel(2); };
+    const fit = makeEl('button', 'btn small', '适应') as HTMLButtonElement;
+    fit.type = 'button';
+    fit.title = '显示完整时间范围';
+    fit.onclick = () => { this.fitQisWavePanel(); };
+    const range = makeEl('span', 'qis-wave-range');
+    nav.append(zoomIn, zoomOut, fit, range);
+    container.append(nav);
 
     if (this.waveSignalIds.length) {
       const chips = makeEl('div', 'qis-wave-chips');
@@ -850,17 +1169,83 @@ export class NetlistController {
     } else if (this.simulationError) {
       container.append(makeEl('div', 'netlist-empty', '快速仿真不可用，无法绘制 QIS 波形。'));
     }
-    canvas.addEventListener('click', event => {
-      if (!this.interactive) return;
+    const plotBounds = () => {
       const rect = canvas.getBoundingClientRect();
       const left = 122;
       const right = Math.max(left + 10, rect.width - 8);
+      return { rect, left, right };
+    };
+    let suppressClick = false;
+    canvas.addEventListener('click', event => {
+      if (suppressClick) { suppressClick = false; return; }
+      if (!this.interactive) return;
+      const { rect, left, right } = plotBounds();
       const x = event.clientX - rect.left;
       if (x < left || x > right) return;
       this.stopPlaying();
-      this.setCursor(Math.round(((x - left) / (right - left)) * this.endTicks));
+      this.setCursor(qisWaveXToTick(x, left, right, this.qisWaveView, this.endTicks));
     });
+    canvas.addEventListener('wheel', event => {
+      if (!this.interactive || event.deltaY === 0) return;
+      event.preventDefault();
+      const { rect, left, right } = plotBounds();
+      const x = event.clientX - rect.left;
+      if (x < left || x > right) return;
+      const anchor = qisWaveXToTick(x, left, right, this.qisWaveView, this.endTicks);
+      const scale = event.deltaY < 0 ? 0.8 : 1.25;
+      this.qisWaveView = zoomQisWaveView(this.qisWaveView, scale, anchor, this.endTicks);
+      this.drawQisWavePanel();
+    }, { passive: false });
+    let drag: { id: number; startX: number; view: QisWaveView; moved: boolean } | null = null;
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !this.interactive) return;
+      suppressClick = false;
+      drag = { id: event.pointerId, startX: event.clientX, view: { ...this.qisWaveView }, moved: false };
+    });
+    canvas.addEventListener('pointermove', event => {
+      if (!drag || event.pointerId !== drag.id || !(event.buttons & 1) || !this.interactive) return;
+      const dx = event.clientX - drag.startX;
+      if (!drag.moved) {
+        if (Math.abs(dx) < 4) return;
+        drag.moved = true;
+        suppressClick = true;
+        canvas.setPointerCapture(event.pointerId);
+        canvas.classList.add('panning');
+      }
+      const { left, right } = plotBounds();
+      const span = drag.view.end - drag.view.start;
+      const deltaTicks = -(dx / Math.max(1, right - left)) * span;
+      this.qisWaveView = panQisWaveView(drag.view, deltaTicks, this.endTicks);
+      this.drawQisWavePanel();
+    });
+    const stopDrag = (event: PointerEvent) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      canvas.classList.remove('panning');
+      drag = null;
+    };
+    canvas.addEventListener('pointerup', stopDrag);
+    canvas.addEventListener('pointercancel', stopDrag);
     this.drawQisWavePanel();
+  }
+
+  private zoomQisWavePanel(scale: number): void {
+    const view = normalizeQisWaveView(this.qisWaveView, this.endTicks);
+    const anchor = (view.start + view.end) / 2;
+    this.qisWaveView = zoomQisWaveView(view, scale, anchor, this.endTicks);
+    this.drawQisWavePanel();
+  }
+
+  private fitQisWavePanel(): void {
+    this.qisWaveView = fullQisWaveView(this.endTicks);
+    this.drawQisWavePanel();
+  }
+
+  private updateQisWaveRangeLabel(): void {
+    const label = document.querySelector<HTMLElement>('.qis-wave-range');
+    if (!label) return;
+    const view = normalizeQisWaveView(this.qisWaveView, this.endTicks);
+    label.textContent = `可见 ${qisTickLabel(view.start)} ~ ${qisTickLabel(view.end)}`;
   }
 
   private qisWaveValueAt(changes: { time: number; value: Vector }[], time: number, width: number): Vector {
@@ -876,6 +1261,7 @@ export class NetlistController {
   }
 
   private drawQisWavePanel(): void {
+    if (byId('netlist-side-wave').hidden) return;
     const canvas = document.querySelector<HTMLCanvasElement>('.qis-wave-canvas');
     if (!canvas) return;
     const wrap = canvas.parentElement as HTMLElement | null;
@@ -892,24 +1278,28 @@ export class NetlistController {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssWidth, height);
-    ctx.fillStyle = '#101823';
+    ctx.fillStyle = this.netlistPalette.waveBackground;
     ctx.fillRect(0, 0, cssWidth, height);
     ctx.font = '10px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
     ctx.textBaseline = 'middle';
     const left = 122;
     const right = Math.max(left + 10, cssWidth - 8);
+    const view = normalizeQisWaveView(this.qisWaveView, this.endTicks);
+    this.qisWaveView = view;
+    this.updateQisWaveRangeLabel();
     if (!rows.length) {
       ctx.fillStyle = '#7f93ab';
       ctx.font = '11px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
       ctx.fillText(this.interactive ? '添加信号以查看 QIS 波形' : '未选择波形信号', 12, 34);
       return;
     }
-    const span = Math.max(1, this.endTicks);
-    const xOf = (t: number) => left + (Math.min(span, Math.max(0, t)) / span) * (right - left);
-    // Time grid and labels.
+    const span = Math.max(1, view.end - view.start);
+    const xOf = (t: number) => qisWaveTickToX(t, left, right, view, this.endTicks);
+    // Time grid and labels for the visible range.
     ctx.strokeStyle = 'rgba(126, 150, 180, 0.14)';
     ctx.lineWidth = 1;
-    for (const t of [0, span / 2, span]) {
+    const gridTicks = [view.start, (view.start + view.end) / 2, view.end];
+    for (const t of gridTicks) {
       const x = Math.round(xOf(t)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(x, headerH - 4);
@@ -919,12 +1309,14 @@ export class NetlistController {
     ctx.fillStyle = '#8fa3bb';
     ctx.font = '9.5px "Cascadia Code", "Consolas", monospace';
     ctx.textAlign = 'left';
-    ctx.fillText('0', left, headerH / 2 + 1);
+    ctx.fillText(qisTickLabel(view.start), left, headerH / 2 + 1);
+    ctx.textAlign = 'center';
+    ctx.fillText(qisTickLabel(Math.round((view.start + view.end) / 2)), (left + right) / 2, headerH / 2 + 1);
     ctx.textAlign = 'right';
-    ctx.fillText(formatTimePs(this.endTicks * STEP_PS), right, headerH / 2 + 1);
+    ctx.fillText(qisTickLabel(view.end), right, headerH / 2 + 1);
     ctx.textAlign = 'left';
 
-    const colors = ['#5ae9bd', '#7aa2f7', '#f3b966', '#bb9af7', '#f7768e', '#73daca', '#e0af68', '#9ece6a'];
+    const colors = [this.netlistPalette.logic1, '#7aa2f7', '#f3b966', '#bb9af7', '#f7768e', '#73daca', '#e0af68', '#9ece6a'];
     const frameReady = !!this.frame && this.frame.cursor === this.cursor && this.frame.computed >= this.cursor;
     for (let i = 0; i < rows.length; i += 1) {
       const signal = rows[i];
@@ -963,23 +1355,22 @@ export class NetlistController {
       }
       if (!changes.length) continue;
 
-      // Segments from the change list.
       let idx = 0;
       for (let j = 0; j < changes.length; j += 1) {
-        if (changes[j].time <= 0) idx = j;
+        if (changes[j].time <= view.start) idx = j;
         else break;
       }
       let curValue = changes[idx]?.value ?? Array(signal.width).fill('x');
-      let curStart = 0;
+      let curStart = view.start;
       const segs: { t0: number; t1: number; value: Vector }[] = [];
       for (let j = idx + 1; j < changes.length; j += 1) {
         const t = changes[j].time;
-        if (t > span) break;
+        if (t > view.end) break;
         if (t > curStart) segs.push({ t0: curStart, t1: t, value: curValue });
-        curStart = t;
+        curStart = Math.max(curStart, t);
         curValue = changes[j].value;
       }
-      segs.push({ t0: curStart, t1: span, value: curValue });
+      if (curStart < view.end) segs.push({ t0: curStart, t1: view.end, value: curValue });
 
       if (signal.width <= 1) {
         let prevY: number | null = null;
@@ -1023,26 +1414,30 @@ export class NetlistController {
             ctx.lineTo(x1 - ins, y2 - 1);
             ctx.lineTo(x0 + ins, y2 - 1);
             ctx.closePath();
-            ctx.fillStyle = unknown ? 'rgba(243, 185, 102, 0.12)' : 'rgba(90, 233, 189, 0.10)';
+            ctx.fillStyle = unknown
+              ? colorAlpha(this.netlistPalette.logicX, 0.12)
+              : colorAlpha(this.netlistPalette.logic1, 0.10);
             ctx.fill();
           } else {
             ctx.moveTo(x0, midY);
             ctx.lineTo(x1, midY);
           }
-          ctx.strokeStyle = unknown ? '#f3b966' : color;
+          ctx.strokeStyle = unknown ? this.netlistPalette.logicX : color;
           ctx.lineWidth = 1.1;
           ctx.stroke();
         }
       }
     }
     // Cursor line.
-    const cx = Math.round(xOf(this.cursor)) + 0.5;
-    ctx.strokeStyle = '#5ae9bd';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(cx, headerH - 4);
-    ctx.lineTo(cx, height - 2);
-    ctx.stroke();
+    if (this.cursor >= view.start && this.cursor <= view.end) {
+      const cx = Math.round(xOf(this.cursor)) + 0.5;
+      ctx.strokeStyle = this.netlistPalette.logic1;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, headerH - 4);
+      ctx.lineTo(cx, height - 2);
+      ctx.stroke();
+    }
   }
 
   private memorySize(memory: Memory): number {
@@ -1085,9 +1480,9 @@ export class NetlistController {
     this.memoryPage = Math.max(0, Math.min(pageCount - 1, this.memoryPage));
 
     const header = makeEl('div', 'memory-header');
-    header.append(makeEl('div', 'memory-title', '存储器查看 / 编辑'));
+    header.append(makeEl('div', 'memory-title', '存储器查看 / 编辑 / 映像导入导出'));
     header.append(makeEl('div', 'netlist-empty',
-      '显示 QIS 快速仿真中存储器的当前字值；修改会在当前光标时刻写入并保持。'));
+      '显示 QIS 快速仿真中存储器的当前字值；单字修改或导入映像会作为存款在当前光标时刻（或导入时选择的初始 0 ns）写入并保持；导出按当前光标时刻读取。'));
 
     const toolbar = makeEl('div', 'memory-toolbar');
     const select = makeEl('select', 'select memory-select') as HTMLSelectElement;
@@ -1117,12 +1512,24 @@ export class NetlistController {
       this.memoryRadix = radix.value as DesignRadix;
       this.renderMemoryPanel();
     };
-    toolbar.append(select, radix);
+    const importBtn = makeEl('button', 'btn small', '导入…') as HTMLButtonElement;
+    importBtn.type = 'button';
+    const importReason = this.memoryImportDisabledReason(memory, size);
+    importBtn.disabled = !!importReason;
+    importBtn.title = importReason || '从文本文件导入 $readmemh/$readmemb 风格存储器映像并作为存款写入';
+    importBtn.onclick = () => { this.openMemoryImportDialog(memory); };
+    const exportBtn = makeEl('button', 'btn small', '导出…') as HTMLButtonElement;
+    exportBtn.type = 'button';
+    exportBtn.disabled = size <= 0;
+    exportBtn.title = '将当前光标时刻的存储器内容导出为 HEX/BIN 文本映像';
+    exportBtn.onclick = () => { this.openMemoryExportDialog(memory); };
+    toolbar.append(select, radix, importBtn, exportBtn);
     const meta = makeEl('div', 'memory-meta');
     const rangeStart = memory.start;
     const rangeEnd = memory.start + Math.max(0, size - 1);
     const kind = memory.native ? (memory.rom ? 'ROM' : 'RAM') : '已展开/只读';
-    meta.textContent = `${memory.label} · 位宽 ${memory.width} · 深度 ${size} · 地址 ${this.memoryAddressText(memory, 0)} ~ ${rangeEnd >= 0 ? '0x' + rangeEnd.toString(16).toUpperCase() : rangeEnd} · ${kind}${this.interactive ? '' : '（交互仿真已关闭）'}`;
+    const largeNote = size > 4096 ? ' · 大存储器按页显示' : '';
+    meta.textContent = `${memory.label} · 位宽 ${memory.width} · 深度 ${size} · 地址 ${this.memoryAddressText(memory, 0)} ~ ${rangeEnd >= 0 ? '0x' + rangeEnd.toString(16).toUpperCase() : rangeEnd} · ${kind}${largeNote}${this.interactive ? '' : '（交互仿真已关闭）'}`;
 
     const pager = makeEl('div', 'memory-pager');
     const prev = makeEl('button', 'btn small', '上一页') as HTMLButtonElement;
@@ -1216,7 +1623,7 @@ export class NetlistController {
 
   private updateMemoryValues(): void {
     const container = document.getElementById('netlist-side-memory');
-    if (!container || !this.design || !this.selectedMemoryId) return;
+    if (!container || container.hidden || !this.design || !this.selectedMemoryId) return;
     const memory = (this.design.memories ?? []).find(m => m.id === this.selectedMemoryId);
     if (!memory) return;
     const cells = container.querySelectorAll<HTMLElement>('.memory-cell');
@@ -1237,6 +1644,202 @@ export class NetlistController {
     }
   }
 
+  private memoryImportDisabledReason(memory: Memory, size: number): string {
+    if (!memory.native) return '该存储器在当前网表中已展开/映射，只能查看/导出初始值，不能导入写入。';
+    if (memory.rom) return 'ROM 为只读存储器，不能导入写入。';
+    if (!this.interactive) return '当前设计规模较大或超过交互仿真上限，交互快速仿真已关闭，不能导入写入。';
+    if (this.simulationError) return '快速仿真不可用，不能导入写入。';
+    if (size <= 0) return '存储器为空，不能导入。';
+    if (!memory.writable.some(Boolean)) return '该存储器没有可写地址（只读或由多个驱动组成），不能导入写入。';
+    return '';
+  }
+
+  private memoryById(id: string): Memory | undefined {
+    return (this.design?.memories ?? []).find(memory => memory.id === id);
+  }
+
+  private openMemoryImportDialog(memory: Memory): void {
+    const reason = this.memoryImportDisabledReason(memory, this.memorySize(memory));
+    if (reason) {
+      this.options.notify(reason, 'error');
+      return;
+    }
+    this.importingMemoryId = memory.id;
+    this.pendingImportFile = null;
+    byId('memory-import-error').textContent = '';
+    const format = byId<HTMLSelectElement>('memory-import-format');
+    format.value = this.memoryRadix === 'bin' ? 'bin' : 'hex';
+    const time = byId<HTMLSelectElement>('memory-import-time');
+    time.value = 'cursor';
+    byId('memory-import-file').textContent = '尚未选择文件';
+    byId<HTMLButtonElement>('memory-import-apply').disabled = true;
+    this.updateMemoryImportTargetText();
+    const dialog = byId<HTMLDialogElement>('memory-import-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  private updateMemoryImportTargetText(): void {
+    const memory = this.memoryById(this.importingMemoryId);
+    if (!memory) {
+      byId('memory-import-target').textContent = '';
+      return;
+    }
+    const mode = byId<HTMLSelectElement>('memory-import-time').value;
+    const when = mode === 'initial' ? '初始时刻（0 ns）' : `当前光标时刻（${qisTickLabel(this.cursor)}）`;
+    const size = this.memorySize(memory);
+    byId('memory-import-target').textContent =
+      `目标：${memory.label} · 位宽 ${memory.width} · 深度 ${size} · 地址 ${this.memoryAddressText(memory, 0)} ~ ${formatMemoryAddress(memory.start + Math.max(0, size - 1))} · 写入到${when}`;
+  }
+
+  private async chooseMemoryImportFile(): Promise<void> {
+    const errorEl = byId('memory-import-error');
+    errorEl.textContent = '';
+    try {
+      const file = await this.options.openTextFile({
+        title: '选择存储器映像文本文件',
+        filters: [
+          { name: '存储器映像（HEX/BIN/MEM）', extensions: ['hex', 'mem', 'memh', 'bin', 'txt'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (!file) return;
+      this.pendingImportFile = file;
+      byId('memory-import-file').textContent = `${file.name} · ${file.text.length} 字符`;
+      byId<HTMLButtonElement>('memory-import-apply').disabled = false;
+      const select = byId<HTMLSelectElement>('memory-import-format');
+      if (/\.bin$/i.test(file.name)) select.value = 'bin';
+      else if (/\.(hex|mem|memh|txt)$/i.test(file.name)) select.value = 'hex';
+    } catch (error) {
+      errorEl.textContent = errorText(error);
+    }
+  }
+
+  private applyMemoryImportDialog(event: Event): void {
+    event.preventDefault();
+    const errorEl = byId('memory-import-error');
+    errorEl.textContent = '';
+    const memory = this.memoryById(this.importingMemoryId);
+    if (!memory) {
+      errorEl.textContent = '目标存储器已不存在，请关闭对话框后重试。';
+      return;
+    }
+    const reason = this.memoryImportDisabledReason(memory, this.memorySize(memory));
+    if (reason) {
+      errorEl.textContent = reason;
+      return;
+    }
+    const file = this.pendingImportFile;
+    if (!file) {
+      errorEl.textContent = '请先选择要导入的文本文件。';
+      return;
+    }
+    const format = byId<HTMLSelectElement>('memory-import-format').value === 'bin' ? 'bin' : 'hex';
+    const mode = byId<HTMLSelectElement>('memory-import-time').value === 'initial' ? 'initial' : 'cursor';
+    const time = mode === 'initial' ? 0 : this.cursor;
+    try {
+      const parsed = parseMemoryImage(file.text, {
+        width: memory.width,
+        format,
+        start: memory.start,
+        size: this.memorySize(memory),
+      });
+      const deposits = createMemoryImageDeposits(memory, parsed.words, time);
+      const keys = new Set(deposits.map(item => `${item.index}@${item.time}`));
+      this.memoryDeposits = this.memoryDeposits.filter(item =>
+        !(item.id === memory.id && keys.has(`${item.index}@${item.time}`)));
+      this.memoryDeposits.push(...deposits);
+      this.sendRequest({ type: 'deposits', events: this.memoryDeposits });
+      this.selectedMemoryId = memory.id;
+      this.memoryPage = Math.floor(parsed.minOffset / this.memoryPageSize);
+      this.memorySelectedAddress = parsed.minOffset;
+      byId<HTMLDialogElement>('memory-import-dialog').close();
+      this.renderMemoryPanel();
+      const when = time === 0 ? '初始时刻（0 ns）' : `当前光标时刻（${qisTickLabel(time)}）`;
+      this.options.notify(`已导入 ${parsed.count} 个存储字到 ${memory.label}（${when}）`, 'success');
+    } catch (error) {
+      errorEl.textContent = errorText(error);
+    }
+  }
+
+  private memoryExportReady(memory: Memory): boolean {
+    return !memory.native || (!!this.frame && this.frame.cursor === this.cursor && this.frame.computed >= this.cursor);
+  }
+
+  private openMemoryExportDialog(memory: Memory): void {
+    const size = this.memorySize(memory);
+    if (size <= 0) {
+      this.options.notify('该存储器为空，无法导出。', 'info');
+      return;
+    }
+    this.exportingMemoryId = memory.id;
+    byId('memory-export-error').textContent = '';
+    const ready = this.memoryExportReady(memory);
+    const source = memory.native
+      ? ready ? `当前光标时刻（${qisTickLabel(this.cursor)}）的快速仿真存储值` : '初始值（快速仿真尚未计算到当前光标）'
+      : '网表初始值（已展开/只读存储器）';
+    byId('memory-export-target').textContent =
+      `目标：${memory.label} · 位宽 ${memory.width} · 深度 ${size} · 地址 ${this.memoryAddressText(memory, 0)} ~ ${formatMemoryAddress(memory.start + Math.max(0, size - 1))} · 导出${source}`;
+    const format = byId<HTMLSelectElement>('memory-export-format');
+    format.value = this.memoryRadix === 'bin' ? 'bin' : 'hex';
+    const dialog = byId<HTMLDialogElement>('memory-export-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  private async applyMemoryExportDialog(event: Event): Promise<void> {
+    event.preventDefault();
+    const errorEl = byId('memory-export-error');
+    errorEl.textContent = '';
+    const memory = this.memoryById(this.exportingMemoryId);
+    if (!memory) {
+      errorEl.textContent = '目标存储器已不存在，请关闭对话框后重试。';
+      return;
+    }
+    const size = this.memorySize(memory);
+    if (size <= 0) {
+      errorEl.textContent = '该存储器为空，无法导出。';
+      return;
+    }
+    const format = byId<HTMLSelectElement>('memory-export-format').value === 'bin' ? 'bin' : 'hex';
+    const ready = this.memoryExportReady(memory);
+    const words: Vector[] = [];
+    for (let offset = 0; offset < size; offset += 1) {
+      let value: Vector | null = null;
+      if (memory.native && ready) value = this.memoryWordAt(memory, offset);
+      else value = memory.initial[offset] ?? (memory.native ? null : this.memoryWordAt(memory, offset));
+      if (!value) {
+        errorEl.textContent = '快速仿真尚未计算到当前光标，请等待计算完成或切换到初始值后再导出。';
+        return;
+      }
+      words.push(value);
+    }
+    let text: string;
+    try {
+      text = serializeMemoryImage(words, format, memory.start);
+    } catch (error) {
+      errorEl.textContent = errorText(error);
+      return;
+    }
+    const extension = format === 'bin' ? 'bin' : 'hex';
+    let saved: string | null;
+    try {
+      saved = await this.options.saveFile({
+        title: `导出存储器映像：${memory.label}`,
+        defaultPath: `${memory.name || 'memory'}.${extension}`,
+        filters: [
+          { name: format === 'hex' ? 'HEX 存储器映像' : 'BIN 存储器映像', extensions: [extension] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+        text,
+      });
+    } catch (error) {
+      errorEl.textContent = errorText(error);
+      return;
+    }
+    if (!saved) return;
+    byId<HTMLDialogElement>('memory-export-dialog').close();
+    this.options.notify(`已导出 ${memory.label}（${words.length} 个存储字，${format === 'hex' ? 'HEX' : 'BIN'}）`, 'success');
+  }
+
   private postMemoryEdit(memory: Memory, offset: number, value: Vector): void {
     if (!this.interactive || this.simulationError) return;
     const event: Deposit = { id: memory.id, index: offset, time: this.cursor, value };
@@ -1255,28 +1858,79 @@ export class NetlistController {
     if (!this.netlist) return undefined;
     const scope = this.currentScope();
     if (!scope) return undefined;
-    let path: string[];
-    try { path = JSON.parse(scope.id) as string[]; } catch { return undefined; }
-    const modules = (this.netlist as unknown as { modules: Record<string, any> }).modules;
-    if (!modules || !path.length) return undefined;
-    let moduleName = path[0];
-    let mod = modules[moduleName];
-    for (let i = 1; i < path.length && mod; i += 1) {
-      const cell = mod.cells?.[path[i]];
-      if (!cell) { mod = undefined; break; }
-      moduleName = cell.type;
-      mod = modules[moduleName];
+    const source = resolvePartSourceLocation(this.netlist, scope.id, part.name, !!part.signal);
+    return source ? { file: source.file, line: source.startLine } : undefined;
+  }
+
+  /** Source -> schematic reverse cross-probe. Returns false when nothing matches. */
+  locateSource(file: string, startLine: number, endLine = startLine): boolean {
+    if (!this.netlist || !this.design) {
+      this.options.notify('尚未综合，无法在网表中定位源码。', 'info');
+      return false;
     }
-    if (!mod) return undefined;
-    const raw = mod.cells?.[part.name]?.attributes?.src
-      ?? mod.netnames?.[part.name]?.attributes?.src
-      ?? mod.ports?.[part.name]?.attributes?.src
-      ?? (part.signal ? undefined : modules[moduleName]?.attributes?.src);
-    if (typeof raw !== 'string') return undefined;
-    const first = raw.split('|')[0].trim();
-    const match = /^(.*):(\d+)(?:\.\d+)?(?:-\d+(?:\.\d+)?)?$/.exec(first);
-    if (!match) return undefined;
-    return { file: match[1].replace(/^"|"$/g, '').replace(/\\/g, '/'), line: Number(match[2]) };
+    const matches = findSourceProbeMatches(this.netlist, this.design, {
+      file,
+      startLine,
+      endLine,
+      root: this.projectRoot,
+    });
+    if (!matches.length) {
+      this.options.notify(`未找到与源码 ${file}:${startLine}${endLine > startLine ? `-${endLine}` : ''} 对应的网表元件`, 'info');
+      return false;
+    }
+    this.probeMatches = matches;
+    this.probeFile = file;
+    this.probeStartLine = startLine;
+    this.probeEndLine = endLine;
+    this.activeProbeIndex = -1;
+    this.options.showNetlist?.();
+    this.focusProbeMatch(0);
+    if (matches.length > 1) this.options.notify(`找到 ${matches.length} 处匹配，已定位第 1 处`, 'info');
+    return true;
+  }
+
+  private scopePathFromId(scopeId: string): string[] {
+    let path: string[];
+    try { path = JSON.parse(scopeId) as string[]; } catch { return []; }
+    if (!Array.isArray(path) || !path.length) return [];
+    return path.map((_, index) => JSON.stringify(path.slice(0, index + 1)));
+  }
+
+  private focusProbeMatch(index: number): void {
+    const match = this.probeMatches[index];
+    if (!match) return;
+    this.activeProbeIndex = index;
+    this.scopes = this.scopePathFromId(match.scopeId);
+    if (!this.scopes.length) return;
+    this.showScope(true);
+    if (match.partId && !this.scopeDeferred) this.schematic.focusParts([match.partId]);
+    else this.schematic.clearFocusParts();
+    this.renderProbeMatches();
+  }
+
+  private renderProbeMatches(): void {
+    const container = byId('netlist-side-signal');
+    container.replaceChildren();
+    const title = makeEl('div', 'netlist-detail-name',
+      `源码定位：${this.probeFile}:${this.probeStartLine}${this.probeEndLine > this.probeStartLine ? `-${this.probeEndLine}` : ''}`);
+    container.append(title);
+    container.append(makeEl('div', 'netlist-detail-meta',
+      `共 ${this.probeMatches.length} 处匹配；点击列表项可切换定位（优先高亮原理图元件并居中显示）。`));
+    const list = makeEl('div', 'probe-list');
+    this.probeMatches.forEach((match, index) => {
+      const item = makeEl('button', 'probe-item' + (index === this.activeProbeIndex ? ' active' : '')) as HTMLButtonElement;
+      item.type = 'button';
+      const kind = match.kind === 'cell' ? '单元'
+        : match.kind === 'port' ? '端口'
+          : match.kind === 'net' ? '线网' : '模块';
+      const label = `${match.scopeLabel} / ${match.partName ?? match.moduleName}`;
+      item.append(makeEl('span', 'probe-item-name', `${kind} · ${label}`));
+      item.append(makeEl('span', 'probe-item-src', `L${match.startLine}${match.endLine > match.startLine ? `-${match.endLine}` : ''}`));
+      item.onclick = () => { this.focusProbeMatch(index); };
+      list.append(item);
+    });
+    container.append(list);
+    this.selectSideTab('signal');
   }
 
   private async handlePart(part: Part, alternate: boolean): Promise<void> {

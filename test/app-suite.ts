@@ -11,8 +11,8 @@ import {
 } from '../src/app/vcd';
 import { parseIcarusDiagnostics } from '../src/app/iverilog';
 import {
-  compileFileList, createProjectFile, defaultConfig, deleteProjectFile, loadProject, normalizeTiming, pickDefaultTop,
-  renameProjectFile, safeResolve, saveProjectConfig,
+  compileFileList, createProjectFile, defaultConfig, deleteProjectFile, loadProject, normalizeConfig, normalizeTiming,
+  pickDefaultTop, renameProjectFile, safeResolve, saveProjectConfig,
 } from '../src/app/project';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
 import { conditionSignals, evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
@@ -25,6 +25,15 @@ import {
   computeRangeStats, countChangesInRange, normalizeWaveGroupEntries, normalizeWaveGroups, reorderByInsertion,
 } from '../src/app/waveform-analysis';
 import { buildReplacePreview, replaceText, searchFiles, searchText } from '../src/app/search';
+import {
+  DEFAULT_NETLIST_PALETTE, NETLIST_PALETTE_PRESETS, findPalettePreset, normalizeNetlistPalette,
+} from '../src/netlist-palette';
+import {
+  fullQisWaveView, normalizeQisWaveView, panQisWaveView, qisWaveTickToX, qisWaveXToTick, zoomQisWaveView,
+} from '../src/app/qis-wave-view';
+import {
+  LARGE_SCOPE_RENDER_LIMIT, QIS_MAX_BITS, QIS_MAX_PARTS, qisInteractivePolicy, shouldDeferScopeRender,
+} from '../src/app/netlist-scale';
 
 let passed = 0;
 const failures: string[] = [];
@@ -288,6 +297,60 @@ async function main(): Promise<void> {
     assert.equal(evaluateBreakpointCondition('count / 0 == 1', lookup).ok, false);
     assert.equal(evaluateBreakpointCondition('$unknown(1)', lookup).ok, false);
     assert.deepEqual(conditionSignals("count[3:0] == 4'hF && $clog2(word) > 2"), ['count', 'word']);
+  });
+
+  await test('netlist palette: defaults, presets and project config normalization', () => {
+    assert.deepEqual(normalizeNetlistPalette(null), DEFAULT_NETLIST_PALETTE);
+    assert.deepEqual(normalizeNetlistPalette({ logic1: ' #ABC ', background: '#12', critical: 'red', unknown: '#fff' }), {
+      ...DEFAULT_NETLIST_PALETTE,
+      logic1: '#aabbcc',
+    });
+    for (const preset of NETLIST_PALETTE_PRESETS) {
+      assert.deepEqual(normalizeNetlistPalette(preset.palette), preset.palette);
+      assert.equal(findPalettePreset(preset.palette), preset.id);
+    }
+    assert.equal(findPalettePreset({ ...DEFAULT_NETLIST_PALETTE, logic0: '#010203' }), 'custom');
+    const config = normalizeConfig({ name: 'demo', netlistPalette: { logic1: '#F0A', cellFill: '#112233' } }, 'fallback');
+    assert.equal(config.name, 'demo');
+    assert.equal(config.netlistPalette.logic1, '#ff00aa');
+    assert.equal(config.netlistPalette.cellFill, '#112233');
+    assert.equal(config.netlistPalette.logic0, DEFAULT_NETLIST_PALETTE.logic0);
+    assert.deepEqual(defaultConfig('x').netlistPalette, DEFAULT_NETLIST_PALETTE);
+  });
+
+  await test('QIS waveform view: zoom/pan clamping and coordinate mapping', () => {
+    assert.deepEqual(fullQisWaveView(2000), { start: 0, end: 2000 });
+    assert.deepEqual(fullQisWaveView(0), { start: 0, end: 1 });
+    assert.deepEqual(normalizeQisWaveView({ start: 3000, end: 4000 }, 2000), { start: 1000, end: 2000 });
+    assert.deepEqual(normalizeQisWaveView({ start: 10, end: 5 }, 2000), { start: 0, end: 2000 });
+    assert.deepEqual(zoomQisWaveView({ start: 0, end: 1000 }, 0.5, 500, 1000), { start: 250, end: 750 });
+    assert.deepEqual(zoomQisWaveView({ start: 0, end: 1000 }, 0.5, 0, 1000), { start: 0, end: 500 });
+    assert.deepEqual(zoomQisWaveView({ start: 100, end: 200 }, 100, 150, 1000), { start: 0, end: 1000 });
+    const tiny = zoomQisWaveView({ start: 0, end: 1000 }, 0.0001, 500, 1000);
+    assert.ok(tiny.end - tiny.start < 100 && tiny.start <= 500 && tiny.end >= 500);
+    assert.deepEqual(panQisWaveView({ start: 200, end: 400 }, -500, 1000), { start: 0, end: 200 });
+    assert.deepEqual(panQisWaveView({ start: 200, end: 400 }, 900, 1000), { start: 800, end: 1000 });
+    const view = { start: 200, end: 600 };
+    assert.equal(qisWaveXToTick(122, 122, 500, view, 1000), 200);
+    assert.equal(qisWaveXToTick(500, 122, 500, view, 1000), 600);
+    assert.equal(qisWaveXToTick(311, 122, 500, view, 1000), 400);
+    assert.ok(Math.abs(qisWaveTickToX(400, 122, 500, view, 1000) - 311) < 0.01);
+    assert.equal(qisWaveXToTick(-100, 122, 500, view, 1000), 200);
+    assert.equal(qisWaveXToTick(9999, 122, 500, view, 1000), 600);
+  });
+
+  await test('large netlist policy: QIS thresholds and deferred scope rendering', () => {
+    assert.equal(QIS_MAX_PARTS, 50000);
+    assert.equal(QIS_MAX_BITS, 400000);
+    assert.equal(qisInteractivePolicy({ totalParts: QIS_MAX_PARTS, bitCount: QIS_MAX_BITS }).interactive, true);
+    const tooManyParts = qisInteractivePolicy({ totalParts: QIS_MAX_PARTS + 1, bitCount: 100 });
+    assert.equal(tooManyParts.interactive, false);
+    assert.match(tooManyParts.reason, /50001/);
+    const tooManyBits = qisInteractivePolicy({ totalParts: 10, bitCount: QIS_MAX_BITS + 1 });
+    assert.equal(tooManyBits.interactive, false);
+    assert.match(tooManyBits.reason, /400001/);
+    assert.equal(shouldDeferScopeRender(LARGE_SCOPE_RENDER_LIMIT), false);
+    assert.equal(shouldDeferScopeRender(LARGE_SCOPE_RENDER_LIMIT + 1), true);
   });
 
   await test('project model: discovery, top detection, config save/load, path safety', async () => {

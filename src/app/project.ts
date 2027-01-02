@@ -6,6 +6,7 @@ import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { BreakpointInput, DebugSettings, FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings } from './protocol';
+import { DEFAULT_NETLIST_PALETTE, normalizeNetlistPalette } from '../netlist-palette';
 
 export const CONFIG_FILE = 'ivstudio.json';
 const SKIP_DIRS = new Set([
@@ -49,6 +50,7 @@ export function defaultConfig(name = ''): ProjectConfig {
     lint: { mode: 'full', preset: 'strict', extra: '' },
     timing: { clockPeriodNs: 1, endNs: 100, delaysNs: {} },
     debug: { breakpoints: [], watches: [] },
+    netlistPalette: { ...DEFAULT_NETLIST_PALETTE },
     referenceVcd: '',
   };
 }
@@ -141,6 +143,7 @@ function normalizeConfig(raw: unknown, fallbackName: string): ProjectConfig {
     lint: normalizeLint(input.lint),
     timing: normalizeTiming(input.timing),
     debug: normalizeDebug(input.debug),
+    netlistPalette: normalizeNetlistPalette(input.netlistPalette),
     referenceVcd: typeof input.referenceVcd === 'string' ? input.referenceVcd.trim() : '',
   };
 }
