@@ -8,7 +8,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   VcdParser, formatTicks, formatTimePs, formatValue, valueAtTime, normalizeBits,
+  type VcdData,
 } from '../src/app/vcd';
+import {
+  VCD_WORKER_PROTOCOL_VERSION, VcdDeltaTracker, applyVcdDelta, createVcdMirror,
+  createVcdWorkerState, handleVcdWorkerRequest,
+} from '../src/app/vcd-worker-core';
 import { parseIcarusDiagnostics } from '../src/app/iverilog';
 import {
   compileFileList, createProjectFile, defaultConfig, deleteProjectFile, loadProject, normalizeConfig, normalizeTiming,
@@ -853,6 +858,146 @@ b11111111 "
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  await test('VCD worker delta streaming equals full parse across chunk boundaries', () => {
+    const source = `$timescale
+\t1ns
+$end
+$scope module tb $end
+$var reg 8 ! bus [7:0] $end
+$var wire 1 " clk $end
+$var real 64 # ratio $end
+$upscope $end
+$enddefinitions $end
+#0
+b0 !
+0"
+r1.25 #
+#5
+b1 !
+b10 !
+1"
+#5
+b11 !
+#10
+b00100001 !
+0"
+#5
+`;
+    const reference = new VcdParser();
+    reference.append(source);
+    reference.finish();
+    const expected = reference.data;
+    const probeTimes = [0, 4, 5, 9, 10, 20];
+    for (const chunkSize of [1, 2, 3, 7, 13, 29, 64, source.length]) {
+      const tracker = new VcdDeltaTracker();
+      const mirror = createVcdMirror();
+      for (let i = 0; i < source.length; i += chunkSize) {
+        const delta = structuredClone(tracker.append(source.slice(i, i + chunkSize)));
+        applyVcdDelta(mirror, delta);
+      }
+      const last = structuredClone(tracker.finish());
+      applyVcdDelta(mirror, last);
+      assert.equal(last.finished, true, `finished @${chunkSize}`);
+      assert.equal(mirror.headerDone, true, `headerDone @${chunkSize}`);
+      assert.equal(mirror.timescalePs, expected.timescalePs, `timescale @${chunkSize}`);
+      assert.equal(mirror.timescaleText, expected.timescaleText, `timescaleText @${chunkSize}`);
+      assert.equal(mirror.maxTime, expected.maxTime, `maxTime @${chunkSize}`);
+      assert.deepEqual([...mirror.realIds].sort(), [...expected.realIds].sort(), `realIds @${chunkSize}`);
+      assert.deepEqual(
+        mirror.vars.map(v => [v.id, v.name, v.range, v.path, v.displayPath, v.width, v.type]),
+        expected.vars.map(v => [v.id, v.name, v.range, v.path, v.displayPath, v.width, v.type]),
+        `vars @${chunkSize}`,
+      );
+      const ids = [...new Set(expected.vars.map(v => v.id))];
+      for (const id of ids) {
+        assert.deepEqual(mirror.changes.get(id) ?? [], expected.changes.get(id) ?? [], `changes ${id} @${chunkSize}`);
+      }
+      for (const v of expected.vars) {
+        for (const time of probeTimes) {
+          assert.equal(valueAtTime(mirror, v, time), valueAtTime(expected, v, time), `${v.path} @${time} @${chunkSize}`);
+        }
+      }
+      // Same-time overwrite (b10 then b11 at #5) must resolve to the last value.
+      const bus = mirror.varByPath.get('tb.bus')!;
+      assert.equal(valueAtTime(mirror, bus, 5), '00000011', `same-time replacement @${chunkSize}`);
+    }
+  });
+
+  await test('VCD worker protocol: reset, generation changes, invalid version and error replies', () => {
+    const state = createVcdWorkerState();
+    const header = `$timescale 1ns $end
+$scope module t $end
+$var wire 1 ! a $end
+$upscope $end
+$enddefinitions $end
+`;
+    assert.equal(handleVcdWorkerRequest(state, {
+      type: 'reset', version: VCD_WORKER_PROTOCOL_VERSION, generation: 1,
+    }), null);
+    const first = handleVcdWorkerRequest(state, structuredClone({
+      type: 'append', version: VCD_WORKER_PROTOCOL_VERSION, generation: 1, requestId: 7, text: `${header}#1\n1!\n`,
+    }));
+    assert.ok(first && first.type === 'update');
+    assert.equal(first.requestId, 7);
+    assert.equal(first.generation, 1);
+    assert.equal(first.reset, false);
+    assert.equal(first.delta.headerDone, true);
+    assert.equal(first.delta.varsAdded.length, 1);
+    const mirror = createVcdMirror();
+    applyVcdDelta(mirror, first.delta, true);
+    const finished = handleVcdWorkerRequest(state, structuredClone({
+      type: 'finish', version: VCD_WORKER_PROTOCOL_VERSION, generation: 1, requestId: 8,
+    }));
+    assert.ok(finished && finished.type === 'update');
+    assert.equal(finished.delta.finished, true);
+    applyVcdDelta(mirror, finished.delta);
+    assert.equal(valueAtTime(mirror, mirror.vars[0], 1), '1');
+
+    // Switching generation starts a fresh parser and marks the update as reset.
+    const nextGen = handleVcdWorkerRequest(state, structuredClone({
+      type: 'append', version: VCD_WORKER_PROTOCOL_VERSION, generation: 2, requestId: 1,
+      text: `${header}#2\n0!\n`,
+    }));
+    assert.ok(nextGen && nextGen.type === 'update');
+    assert.equal(nextGen.reset, true);
+    assert.equal(nextGen.delta.varsAdded.length, 1);
+    assert.equal(nextGen.delta.maxTime, 2);
+
+    const badVersion = handleVcdWorkerRequest(state, {
+      type: 'append', version: VCD_WORKER_PROTOCOL_VERSION + 1, generation: 2, requestId: 3, text: '',
+    });
+    assert.ok(badVersion && badVersion.type === 'error');
+    assert.equal(badVersion.requestId, 3);
+    assert.match(badVersion.error, /协议版本/);
+  });
+
+  await test('VCD parser adopt() continues from mirrored snapshot after worker fallback', () => {
+    const head = `$timescale 10ps $end
+$scope module tb $end
+$var reg 4 ! nib [3:0] $end
+$var wire 1 " clk $end
+$upscope $end
+$enddefinitions $end
+#0
+b1010 !
+0"
+#3
+b0110`;
+    const tracker = new VcdDeltaTracker();
+    const mirror = createVcdMirror();
+    const delta = structuredClone(tracker.append(head));
+    applyVcdDelta(mirror, delta);
+    assert.equal(delta.currentTime, 3);
+    assert.equal(delta.carry, 'b0110');
+    const parser = new VcdParser();
+    parser.adopt(mirror, delta.currentTime, delta.carry);
+    parser.append(' !\n1"\n#5\n');
+    parser.finish();
+    assert.equal(valueAtTime(parser.data, parser.data.varByPath.get('tb.nib')!, 3), '0110');
+    assert.equal(valueAtTime(parser.data, parser.data.varByPath.get('tb.clk')!, 3), '1');
+    assert.equal(parser.data.maxTime, 5);
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

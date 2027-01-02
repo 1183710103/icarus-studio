@@ -71,7 +71,7 @@ function parseTimescale(tokens: string[]): { ps: number; text: string } | undefi
 }
 
 export class VcdParser {
-  readonly data: VcdData = createVcdData();
+  data: VcdData = createVcdData();
   private buffer = '';
   private scopes: string[] = [];
   private currentTime = 0;
@@ -79,6 +79,36 @@ export class VcdParser {
   private timescaleTokens: string[] = [];
   private readingTimescale = false;
   private idWidths = new Map<string, number>();
+
+  /** Trailing unterminated line currently buffered (for worker fallback hand-off). */
+  get pendingText(): string {
+    return this.buffer;
+  }
+
+  /** Latest VCD timestamp seen in tick units. */
+  get currentTimeTicks(): number {
+    return this.currentTime;
+  }
+
+  /**
+   * Continue parsing from an already parsed snapshot after the header has
+   * completed. Used when falling back from the worker to synchronous parsing
+   * without reparsing the whole stream.
+   */
+  adopt(data: VcdData, currentTime: number, carry: string): void {
+    this.data = data;
+    this.currentTime = Number.isFinite(currentTime) ? currentTime : 0;
+    this.buffer = carry;
+    this.scopes = [];
+    this.skipBlock = false;
+    this.readingTimescale = false;
+    this.timescaleTokens = [];
+    this.idWidths.clear();
+    for (const v of data.vars) {
+      const known = this.idWidths.get(v.id) ?? 0;
+      if (v.width > known) this.idWidths.set(v.id, v.width);
+    }
+  }
 
   append(chunk: string): void {
     if (!chunk) return;

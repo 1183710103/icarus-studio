@@ -1974,13 +1974,15 @@ async function startVcdPolling(generation: number): Promise<void> {
     if (generation !== vcdGeneration) return;
     if (chunk.text) {
       vcdOffset = chunk.offset;
-      waveView.append(chunk.text);
+      await waveView.append(chunk.text);
+      if (generation !== vcdGeneration) return;
       updateSimTimeLabel();
     } else {
       vcdOffset = chunk.offset;
     }
     if (chunk.eof) {
-      waveView.finishInput();
+      await waveView.finishInput();
+      if (generation !== vcdGeneration) return;
       updateSimTimeLabel();
       if (waveView.hasData() && activePanel === 'console') setActivePanel('wave');
       break;

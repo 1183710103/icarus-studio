@@ -17,6 +17,7 @@ await Promise.all([
       'sim-worker': 'src/sim-worker.ts',
       'layout-worker': 'src/layout-worker.ts',
       'index-worker': 'src/app/index-worker.ts',
+      'vcd-worker': 'src/app/vcd-worker.ts',
     },
     bundle: true, platform: 'browser', target: 'chrome130', format: 'iife', outdir: 'dist',
     loader: { '.ttf': 'file', '.png': 'file' }, legalComments: 'linked',

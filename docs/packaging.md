@@ -136,6 +136,23 @@ Icarus-Studio-0.1.0-linux-x64/
 - 清理参考项目旧界面/未使用文件后，全部测试（`test`、`app`、`ivdbg`、`session`、`synthesis`、
   `stimulus`、`language`）与 typecheck/build 均保持通过。
 
+## 性能基准与启动/打包观察
+
+- **性能基准**：`npm run bench` 运行 `scripts/bench.mjs`，用合成数据测量 VCD 流式解析吞吐、参考 VCD 对比、
+  项目搜索与项目索引构建，输出中英双语表格（约 1 秒，仅供参考，不作严格时间阈值）。需要 Node.js ≥ 22 与
+  已安装的 esbuild（devDependencies），不需要 Electron、图形会话或外部工具链；临时打包产物写入
+  `.test-output/` 并在结束时删除。
+- **Worker 资产**：构建产物新增 `dist/vcd-worker.js`（与 `index-worker.js`、`layout-worker.js`、
+  `sim-worker.js`、`editor-worker.js`、`elk-worker.js` 并列）。打包脚本递归复制 `dist/`，发行包
+  `resources/app/dist/` 自动包含 VCD Worker；页面 CSP 的 `worker-src 'self'` 允许相对路径加载，渲染进程
+  用 `new Worker('./vcd-worker.js')`，在 file:// 打包环境与开发环境路径一致。
+- **回退与兼容**：旧发行包或打包遗漏 Worker 文件时，渲染进程捕获 Worker 构造/加载错误并自动改用同步 VCD
+  解析，不影响仿真、波形显示、参考对比、CSV/PNG 导出与信号组功能；因此打包前置检查无需强制新增文件，
+  但仍建议打包后确认 `dist/vcd-worker.js` 存在（`npm run build` 会重新生成）。
+- **启动观察**：VCD Worker 在创建波形视图时建立，空闲时无解析负载；主线程启动流程与索引 Worker 类似不发
+  网络请求、不新增 npm 依赖。波形画布改为固定视口大小，极大信号数量下不再分配超高 Canvas；渲染线程仍
+  保留增量解析镜像，内存约为解析结果的两份，参考 VCD 解析仍在 UI 线程同步执行（200 MB 上限）。
+
 ## 后续更新
 
 - 打包脚本补充跨平台工作（Windows 下不再依赖 `du` 统计大小、按平台检查 Icarus `.exe` 后缀），

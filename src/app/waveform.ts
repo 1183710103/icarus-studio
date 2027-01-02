@@ -3,9 +3,14 @@
  * Chinese-only labels are part of the UI text.
  */
 import {
-  VcdParser, formatTicks, formatValue, valueAtTime, firstChangeAfter,
+  VcdParser, createVcdData, formatTicks, formatValue, valueAtTime, firstChangeAfter,
   type Radix, type VcdChange, type VcdData, type VcdVar,
 } from './vcd';
+import {
+  VCD_WORKER_PROTOCOL_VERSION, applyVcdDelta,
+  type VcdWorkerAppendRequest, type VcdWorkerFinishRequest,
+  type VcdWorkerRequest, type VcdWorkerResponse, type VcdWorkerUpdate,
+} from './vcd-worker-core';
 import { signalValuesEqual } from './waveform-compare';
 import {
   computeRangeStats, countChangesInRange, reorderByInsertion, type WaveGroupEntry,
@@ -103,10 +108,31 @@ function segmentsFor(changes: VcdChange[], start: number, end: number, width: nu
   return segs;
 }
 
+interface PendingWorkerRequest {
+  kind: 'append' | 'finish';
+  text?: string;
+  generation: number;
+  resolve: () => void;
+}
+
 export class WaveformView {
   private readonly host: HTMLElement;
   private readonly options: WaveformOptions;
-  private parser = new VcdParser();
+  /** Mirror of the parsed VCD maintained from worker deltas. */
+  private mirror: VcdData = createVcdData();
+  /** Non-null only in synchronous fallback mode. */
+  private parser: VcdParser | null = null;
+  private vcdWorker: Worker | null = null;
+  private vcdWorkerDisabled = false;
+  private workerGeneration = 0;
+  private workerRequestSeq = 0;
+  private pendingRequests = new Map<number, PendingWorkerRequest>();
+  private pendingOrder: number[] = [];
+  private workerHeaderDone = false;
+  /** Raw chunks kept only until the VCD header completes (for header-stage fallback). */
+  private preHeaderChunks: string[] = [];
+  private lastWorkerTime = 0;
+  private lastWorkerCarry = '';
   private signals: WaveSignal[] = [];
   private rowEls: HTMLElement[] = [];
   private canvas!: HTMLCanvasElement;
@@ -162,11 +188,14 @@ export class WaveformView {
     this.host = host;
     this.options = options;
     this.build();
-    new ResizeObserver(() => {
+    this.initParserBackend();
+    const resizeObserver = new ResizeObserver(() => {
       this.fitListWidth();
       this.updateValues();
-      this.paint();
-    }).observe(this.canvasWrap);
+      this.schedulePaint();
+    });
+    resizeObserver.observe(this.canvasWrap);
+    resizeObserver.observe(this.bodyEl);
     this.host.addEventListener('dragover', event => {
       if (this.rowDragIndex !== null || !event.dataTransfer) return;
       const types = [...event.dataTransfer.types];
@@ -340,12 +369,136 @@ export class WaveformView {
   }
 
   private get data(): VcdData {
-    return this.parser.data;
+    return this.parser ? this.parser.data : this.mirror;
+  }
+
+  private initParserBackend(): void {
+    if (this.tryStartVcdWorker()) {
+      this.parser = null;
+      return;
+    }
+    this.parser = new VcdParser();
+  }
+
+  private tryStartVcdWorker(): boolean {
+    if (this.vcdWorkerDisabled || typeof Worker === 'undefined') return false;
+    try {
+      const worker = new Worker('./vcd-worker.js');
+      worker.onmessage = (event: MessageEvent<VcdWorkerResponse>) => this.onWorkerMessage(event.data);
+      worker.onerror = () => this.onWorkerFailure();
+      worker.onmessageerror = () => this.onWorkerFailure();
+      this.vcdWorker = worker;
+      return true;
+    } catch {
+      this.vcdWorkerDisabled = true;
+      return false;
+    }
+  }
+
+  private postWorkerMessage(request: VcdWorkerRequest): void {
+    const worker = this.vcdWorker;
+    if (!worker) throw new Error('VCD Worker 不可用');
+    worker.postMessage(request);
+  }
+
+  private resolveAllPending(): void {
+    const pending = [...this.pendingRequests.values()];
+    this.pendingRequests.clear();
+    this.pendingOrder = [];
+    for (const item of pending) item.resolve();
+  }
+
+  private removePending(requestId: number): PendingWorkerRequest | undefined {
+    const pending = this.pendingRequests.get(requestId);
+    if (!pending) return undefined;
+    this.pendingRequests.delete(requestId);
+    const index = this.pendingOrder.indexOf(requestId);
+    if (index >= 0) this.pendingOrder.splice(index, 1);
+    return pending;
+  }
+
+  private onWorkerMessage(response: VcdWorkerResponse | undefined): void {
+    if (!response || typeof response !== 'object' || response.version !== VCD_WORKER_PROTOCOL_VERSION) {
+      this.onWorkerFailure();
+      return;
+    }
+    if (response.generation !== this.workerGeneration) return;
+    if (response.type === 'error') {
+      this.onWorkerFailure();
+      return;
+    }
+    const update = response as VcdWorkerUpdate;
+    const pending = this.removePending(update.requestId);
+    applyVcdDelta(this.mirror, update.delta, update.reset);
+    this.lastWorkerTime = update.delta.currentTime;
+    this.lastWorkerCarry = update.delta.carry;
+    if (update.delta.headerDone && !this.workerHeaderDone) {
+      this.workerHeaderDone = true;
+      this.preHeaderChunks = [];
+    }
+    pending?.resolve();
+    this.afterData();
+  }
+
+  private onWorkerFailure(): void {
+    if (this.vcdWorkerDisabled) return;
+    this.vcdWorkerDisabled = true;
+    const worker = this.vcdWorker;
+    this.vcdWorker = null;
+    if (worker) {
+      try { worker.terminate(); } catch { /* ignore */ }
+    }
+    const entries = this.pendingOrder
+      .map(id => this.pendingRequests.get(id))
+      .filter((item): item is PendingWorkerRequest => !!item);
+    this.pendingRequests.clear();
+    this.pendingOrder = [];
+
+    if (this.mirror.headerDone) {
+      // Header is complete: seed a synchronous parser from the mirrored data
+      // plus the worker's last time/carry and replay unacknowledged requests.
+      const parser = new VcdParser();
+      parser.adopt(this.mirror, this.lastWorkerTime, this.lastWorkerCarry);
+      this.parser = parser;
+      for (const entry of entries) {
+        if (entry.generation !== this.workerGeneration) continue;
+        if (entry.kind === 'append') parser.append(entry.text ?? '');
+        else parser.finish();
+      }
+    } else {
+      // Header not complete yet: replay all chunks accumulated since reset.
+      const parser = new VcdParser();
+      this.parser = parser;
+      for (const chunk of this.preHeaderChunks) parser.append(chunk);
+      if (entries.some(entry => entry.kind === 'finish' && entry.generation === this.workerGeneration)) {
+        parser.finish();
+      }
+      this.preHeaderChunks = [];
+    }
+    for (const entry of entries) entry.resolve();
+    this.afterData();
   }
 
   reset(): void {
     this.closeRowMenu();
-    this.parser = new VcdParser();
+    this.workerGeneration += 1;
+    this.resolveAllPending();
+    this.mirror = createVcdData();
+    this.parser = null;
+    this.workerHeaderDone = false;
+    this.preHeaderChunks = [];
+    this.lastWorkerTime = 0;
+    this.lastWorkerCarry = '';
+    if (this.vcdWorker) {
+      try {
+        this.postWorkerMessage({
+          type: 'reset', version: VCD_WORKER_PROTOCOL_VERSION, generation: this.workerGeneration,
+        });
+      } catch {
+        this.onWorkerFailure();
+      }
+    }
+    if (!this.vcdWorker && !this.parser) this.parser = new VcdParser();
     this.signals = [];
     this.viewStart = 0;
     this.viewEnd = 10;
@@ -370,15 +523,48 @@ export class WaveformView {
     this.paint();
   }
 
-  append(text: string): void {
-    if (!text) return;
-    this.parser.append(text);
-    this.afterData();
+  append(text: string): Promise<void> {
+    if (!text) return Promise.resolve();
+    if (!this.vcdWorker) {
+      this.parser!.append(text);
+      this.afterData();
+      return Promise.resolve();
+    }
+    if (!this.workerHeaderDone) this.preHeaderChunks.push(text);
+    return this.postWorkerRequest('append', text);
   }
 
-  finishInput(): void {
-    this.parser.finish();
-    this.afterData();
+  finishInput(): Promise<void> {
+    if (!this.vcdWorker) {
+      this.parser!.finish();
+      this.afterData();
+      return Promise.resolve();
+    }
+    return this.postWorkerRequest('finish');
+  }
+
+  private postWorkerRequest(kind: 'append' | 'finish', text?: string): Promise<void> {
+    return new Promise(resolve => {
+      const requestId = ++this.workerRequestSeq;
+      const generation = this.workerGeneration;
+      this.pendingRequests.set(requestId, { kind, text, generation, resolve });
+      this.pendingOrder.push(requestId);
+      try {
+        if (kind === 'append') {
+          const request: VcdWorkerAppendRequest = {
+            type: 'append', version: VCD_WORKER_PROTOCOL_VERSION, generation, requestId, text: text ?? '',
+          };
+          this.postWorkerMessage(request);
+        } else {
+          const request: VcdWorkerFinishRequest = {
+            type: 'finish', version: VCD_WORKER_PROTOCOL_VERSION, generation, requestId,
+          };
+          this.postWorkerMessage(request);
+        }
+      } catch {
+        this.onWorkerFailure();
+      }
+    });
   }
 
   private afterData(): void {
@@ -1354,7 +1540,8 @@ export class WaveformView {
       this.schedulePaint();
       return;
     }
-    const row = Math.floor((y - HEADER_HEIGHT) / ROW_HEIGHT);
+    const contentY = y + this.bodyEl.scrollTop;
+    const row = Math.floor((contentY - HEADER_HEIGHT) / ROW_HEIGHT);
     if (row < 0 || row >= this.signals.length) {
       this.hoverTime = null;
       this.hoverRow = -1;
@@ -1395,18 +1582,24 @@ export class WaveformView {
 
   private paint(): void {
     const wrapWidth = Math.max(120, this.canvasWrap.clientWidth);
-    const contentHeight = HEADER_HEIGHT + this.signals.length * ROW_HEIGHT;
+    const fullHeight = HEADER_HEIGHT + this.signals.length * ROW_HEIGHT;
+    const bodyHeight = this.bodyEl.clientHeight;
+    const fallbackHeight = HEADER_HEIGHT + Math.min(this.signals.length || 1, 24) * ROW_HEIGHT;
+    // Canvas is viewport-sized; the list/scroll height establishes scroll
+    // geometry so huge signal counts never allocate a giant backing store.
+    const viewportHeight = Math.max(HEADER_HEIGHT, bodyHeight > 0 ? bodyHeight : fallbackHeight);
     const dpr = window.devicePixelRatio || 1;
+    this.canvasWrap.style.height = `${viewportHeight}px`;
     this.canvas.style.width = `${wrapWidth}px`;
-    this.canvas.style.height = `${contentHeight}px`;
+    this.canvas.style.height = `${viewportHeight}px`;
     this.canvas.width = Math.max(1, Math.round(wrapWidth * dpr));
-    this.canvas.height = Math.max(1, Math.round(contentHeight * dpr));
+    this.canvas.height = Math.max(1, Math.round(viewportHeight * dpr));
     const ctx = this.canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, wrapWidth, contentHeight);
+    ctx.clearRect(0, 0, wrapWidth, viewportHeight);
     ctx.fillStyle = '#101823';
-    ctx.fillRect(0, 0, wrapWidth, contentHeight);
+    ctx.fillRect(0, 0, wrapWidth, viewportHeight);
 
     if (!this.signals.length) return;
     this.clampView();
@@ -1414,8 +1607,10 @@ export class WaveformView {
     const plotLeft = PAD_LEFT;
     const plotRight = PAD_LEFT + this.plotWidth;
     const span = this.viewEnd - this.viewStart || 1;
+    const scrollTop = this.bodyEl.scrollTop;
 
-    // Time grid and labels.
+    // Compute time grid ticks once; labels are drawn in the sticky header and
+    // vertical lines in the clipped waveform viewport.
     const targetTicks = Math.max(2, Math.floor(this.plotWidth / 95));
     const rawStep = span / targetTicks;
     const magnitude = Math.pow(10, Math.floor(Math.log10(Math.max(rawStep, 1e-12))));
@@ -1423,70 +1618,98 @@ export class WaveformView {
     const nice = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10;
     const step = nice * magnitude;
     const firstTick = Math.ceil(this.viewStart / step) * step;
+    const ticks: number[] = [];
+    for (let t = firstTick, guard = 0; t <= this.viewEnd + step * 1e-9 && guard < 200; t += step, guard += 1) {
+      ticks.push(t);
+    }
+
+    const rowsHeight = Math.max(0, viewportHeight - HEADER_HEIGHT);
+    if (rowsHeight > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, HEADER_HEIGHT, width, rowsHeight);
+      ctx.clip();
+
+      ctx.strokeStyle = 'rgba(126, 150, 180, 0.13)';
+      ctx.lineWidth = 1;
+      for (const t of ticks) {
+        const x = this.xOf(t);
+        if (x < plotLeft - 0.5 || x > plotRight + 0.5) continue;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + 0.5, HEADER_HEIGHT);
+        ctx.lineTo(Math.round(x) + 0.5, viewportHeight);
+        ctx.stroke();
+      }
+
+      // Range measurement between the anchor and the cursor, or the latest two markers.
+      const activeRange = this.statsRange();
+      if (activeRange) {
+        const xa = Math.max(plotLeft, Math.min(plotRight, this.xOf(activeRange.start)));
+        const xb = Math.max(plotLeft, Math.min(plotRight, this.xOf(activeRange.end)));
+        ctx.fillStyle = activeRange.source === 'markers' ? 'rgba(243, 185, 102, 0.07)' : 'rgba(122, 162, 247, 0.09)';
+        ctx.fillRect(Math.min(xa, xb), HEADER_HEIGHT, Math.abs(xb - xa), rowsHeight);
+        if (activeRange.source === 'cursor' && this.rangeAnchor !== null) {
+          const anchorX = Math.max(plotLeft, Math.min(plotRight, this.xOf(this.rangeAnchor)));
+          ctx.strokeStyle = 'rgba(243, 185, 102, 0.8)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(Math.round(anchorX) + 0.5, HEADER_HEIGHT);
+          ctx.lineTo(Math.round(anchorX) + 0.5, viewportHeight);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+
+      // Rows are translated by -scrollTop; drawSignal keeps using content
+      // coordinates (HEADER_HEIGHT + index * ROW_HEIGHT).
+      ctx.save();
+      ctx.translate(0, -scrollTop);
+      const visible = this.visibleRowRange();
+      if (this.reference && this.showReference) {
+        for (let i = visible.first; i <= visible.last; i += 1) this.drawReferenceMismatchBands(ctx, i);
+      }
+
+      // Waveforms.
+      for (let i = visible.first; i <= visible.last; i += 1) this.drawSignal(ctx, i, width);
+      if (this.reference && this.showReference) {
+        for (let i = visible.first; i <= visible.last; i += 1) this.drawReferenceOverlay(ctx, i);
+      }
+      if (this.hoverTime !== null && this.hoverRow >= 0) {
+        ctx.fillStyle = 'rgba(122, 162, 247, 0.07)';
+        ctx.fillRect(0, HEADER_HEIGHT + this.hoverRow * ROW_HEIGHT, width, ROW_HEIGHT);
+        const hx = this.xOf(this.hoverTime);
+        ctx.strokeStyle = 'rgba(160, 185, 220, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(hx) + 0.5, HEADER_HEIGHT);
+        ctx.lineTo(Math.round(hx) + 0.5, fullHeight);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+      ctx.restore();
+    }
+
+    // Sticky time header.
+    ctx.fillStyle = '#101823';
+    ctx.fillRect(0, 0, width, HEADER_HEIGHT);
     ctx.font = '11px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'center';
-    for (let t = firstTick, guard = 0; t <= this.viewEnd + step * 1e-9 && guard < 200; t += step, guard += 1) {
+    for (const t of ticks) {
       const x = this.xOf(t);
       if (x < plotLeft - 0.5 || x > plotRight + 0.5) continue;
-      ctx.strokeStyle = 'rgba(126, 150, 180, 0.13)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(x) + 0.5, HEADER_HEIGHT);
-      ctx.lineTo(Math.round(x) + 0.5, contentHeight);
-      ctx.stroke();
       ctx.fillStyle = '#8fa3bb';
       ctx.fillText(formatTicks(t, this.data.timescalePs), Math.min(plotRight - 18, Math.max(plotLeft + 18, x)), HEADER_HEIGHT / 2);
     }
     ctx.strokeStyle = 'rgba(126, 150, 180, 0.25)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, HEADER_HEIGHT - 0.5);
     ctx.lineTo(width, HEADER_HEIGHT - 0.5);
     ctx.stroke();
-
-    // Range measurement between the anchor and the cursor, or the latest two markers.
-    const activeRange = this.statsRange();
-    if (activeRange) {
-      const xa = Math.max(plotLeft, Math.min(plotRight, this.xOf(activeRange.start)));
-      const xb = Math.max(plotLeft, Math.min(plotRight, this.xOf(activeRange.end)));
-      ctx.fillStyle = activeRange.source === 'markers' ? 'rgba(243, 185, 102, 0.07)' : 'rgba(122, 162, 247, 0.09)';
-      ctx.fillRect(Math.min(xa, xb), 0, Math.abs(xb - xa), contentHeight);
-      if (activeRange.source === 'cursor' && this.rangeAnchor !== null) {
-        const anchorX = Math.max(plotLeft, Math.min(plotRight, this.xOf(this.rangeAnchor)));
-        ctx.strokeStyle = 'rgba(243, 185, 102, 0.8)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(Math.round(anchorX) + 0.5, 0);
-        ctx.lineTo(Math.round(anchorX) + 0.5, contentHeight);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    }
-
-    const visible = this.visibleRowRange();
-    if (this.reference && this.showReference) {
-      for (let i = visible.first; i <= visible.last; i += 1) this.drawReferenceMismatchBands(ctx, i);
-    }
-
-    // Waveforms.
-    for (let i = visible.first; i <= visible.last; i += 1) this.drawSignal(ctx, i, width);
-    if (this.reference && this.showReference) {
-      for (let i = visible.first; i <= visible.last; i += 1) this.drawReferenceOverlay(ctx, i);
-    }
-    if (this.hoverTime !== null && this.hoverRow >= 0) {
-      ctx.fillStyle = 'rgba(122, 162, 247, 0.07)';
-      ctx.fillRect(0, HEADER_HEIGHT + this.hoverRow * ROW_HEIGHT, width, ROW_HEIGHT);
-      const hx = this.xOf(this.hoverTime);
-      ctx.strokeStyle = 'rgba(160, 185, 220, 0.35)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(Math.round(hx) + 0.5, HEADER_HEIGHT);
-      ctx.lineTo(Math.round(hx) + 0.5, contentHeight);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
 
     // User time markers.
     if (this.markers.length) {
@@ -1504,7 +1727,7 @@ export class WaveformView {
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
         ctx.moveTo(Math.round(mx) + 0.5, HEADER_HEIGHT);
-        ctx.lineTo(Math.round(mx) + 0.5, contentHeight);
+        ctx.lineTo(Math.round(mx) + 0.5, viewportHeight);
         ctx.stroke();
         ctx.setLineDash([]);
         const label = `M${i + 1}`;
@@ -1525,7 +1748,7 @@ export class WaveformView {
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(Math.round(cx) + 0.5, 0);
-      ctx.lineTo(Math.round(cx) + 0.5, contentHeight);
+      ctx.lineTo(Math.round(cx) + 0.5, viewportHeight);
       ctx.stroke();
       ctx.fillStyle = '#5ae9bd';
       ctx.beginPath();

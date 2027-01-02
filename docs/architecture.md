@@ -1,6 +1,6 @@
 # 架构与设计决策
 
-> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动；随后补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准。项目名 `Icarus Studio` 为占位名。
 > 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
@@ -37,7 +37,10 @@
    slang 仅做 lint（`--std 1364-2005`），复用参考项目的规则配置与中文诊断；
    Icarus 编译诊断作为最终依据。不引入外部 LSP 二进制。
 6. **波形查看器**：新写（参考项目 `wave.ts` 不直接复用），VCD 流式解析 + 实时追加；
-   Icarus 与 QIS 数据源统一成同一波形模型。
+   Icarus 与 QIS 数据源统一成同一波形模型。实时 VCD 解析放在 `vcd-worker.js` Web Worker 中，
+   通过带协议版本/代次/请求 ID 的增量消息（`vcd-worker-core.ts`）向渲染线程发送可序列化增量；
+   Worker 不可用或异常时回退同步解析器，参考 VCD 对比解析仍保留在渲染线程。画布只分配视口大小，
+   随滚动位置虚拟绘制可见信号行。
 7. **网表/原理图**：直接改造复用参考项目的 `design/cells/simulation/native-memory/schematic/symbols/
    routing/optimize-layout/critical-path/memory*` 等模块，补充：配色预设/自定义持久化（`netlist-palette.ts`）、
    存储器文本映像导入导出（`memory-image.ts`）、大层级按需渲染占位与 QIS 阈值策略（`netlist-scale.ts`）、
@@ -55,7 +58,7 @@ Electron 主进程（Node）
    ├─ 工具调用：iverilog、vvp（带 -d port）、yosys、slang
    ├─ 调试会话：IvdbgConnection（src/ivdbg-client.ts）↔ 127.0.0.1 调试端口
    └─ 波形/VCD 数据分发
-Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
+Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、语言索引
 ```
 
 ### 调试会话（M0 已实现）
@@ -108,10 +111,15 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
     与文字报告复制；支持文件选择与拖放 `.vcd` 导入；参考 VCD 绝对路径持久化到项目配置
     `referenceVcd`，重新打开项目经主进程 IPC `reference:readVcd` 自动恢复；加载后可在波形区以虚线
     叠加参考波形、浅红底标记差异区间，光标值列表与悬停提示同步显示参考值/差异，并可用「叠加参考」开关——已完成；
-  - 大 VCD 性能优化（已完成）：画布只绘制滚动视口内的信号行，列表按可视区更新数值并使用
-    `content-visibility`；变化点超过阈值的信号/参考叠加/差异区间改用像素采样或简化渲染；
-    已知限制：VCD 解析仍在渲染线程增量执行（未 Worker 化），参考 VCD 有 200 MB 上限，
-    极大信号数时 Canvas 高度仍随信号行数增长；
+  - 大 VCD 性能优化（已完成）：流式 VCD 解析移至 `src/app/vcd-worker.ts` Web Worker（`scripts/build.mjs`
+    打包为 `dist/vcd-worker.js`），Worker 持有解析器并仅回传增量可序列化更新（新增变量/变化点、同时间戳
+    覆盖、timescale/maxTime、未完成行 carry），渲染线程镜像应用增量并支持 reset/新仿真代次、分块流式追加
+    与 finishInput；Worker 不存在/协议不符/运行错误时自动回退同步解析（已过头部时以镜像 + 当前时间 + carry
+    续接并重放未确认请求，头部前则重放已缓存原始分块）；参考 VCD 解析仍在渲染线程同步执行（200 MB 上限）；
+    画布固定为滚动视口大小（粘性时间标尺），仅绘制可见信号行，Canvas 不再随信号行数增长，列表滚动几何由
+    信号行保持，列表行启用 `content-visibility` 与按可视区更新数值；变化点超过阈值的信号/参考叠加/差异区间
+    改用像素采样或简化渲染；已知限制：参考 VCD 解析未 Worker 化、列表仍保留每信号 DOM 行（仅 CSS 虚拟化）、
+    渲染线程保留 VCD 增量镜像（解析数据在 Worker 与渲染线程各一份内存）；
   - 调试面板接入 `IvdbgConnection`：断点、继续/暂停/单步/停止、信号树与值、force/deposit/release、观察列表、执行行高亮；自动 VCD 探针（无 `$dumpvars` 时生成探针顶层，已有 `$dumpfile` 时复用）——已完成；
   - 条件断点与日志断点（已完成）：主进程在命中时读取层次信号求值条件表达式（支持比较/逻辑/算术/
     位运算/位选切片、Verilog/十六进制/二进制字面量及 `$signed`/`$unsigned`/`$clog2`），日志点用
@@ -208,12 +216,28 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
     信号组保存顺序/进制/定宽状态与行拖放重排、多时间标记与区间统计、参考 VCD 路径持久化与差异导航、
     大 VCD 视口/密集绘制优化；
   - lint 预设 UI（已完成）：项目设置中可调检查模式（完整/快速）、严格程度（默认/严格/全部）与额外参数，配置写入 `ivstudio.json`；
-  - 未完成：波形协议解码器/虚拟信号/书签、VCD Worker 解析器、Windows 桌面 GUI 人工交互验证（Windows 构建、打包与
-    打包后工具链已由 CI 冒烟测试验证）；
+  - 未完成：波形协议解码器/虚拟信号/书签、参考 VCD 解析 Worker 化、完全虚拟化信号列表 DOM、Windows 桌面 GUI
+    人工交互验证（Windows 构建、打包与打包后工具链已由 CI 冒烟测试验证）；
   - 语言服务后续：宏展开替换（用于展开后语义/补全分析，当前已完成定义索引、条件编译筛选与导航）、
     generate-if 已支持常量裁剪与 generate-for 命名块局部作用域（尚未做 generate-for 迭代展开/跨分支实例重名重写）；
     索引已 Worker 化（同步回退）。
   - 搜索后续：替换预览按匹配行显示修改前后文本，尚未提供逐项勾选/撤销，未保存修改仍通过编辑器模型替换。
+
+## 5.1 性能基准与启动/打包观察
+
+- **基准脚本**：`scripts/bench.mjs`（`npm run bench`）不依赖浏览器/Electron，使用 esbuild 临时打包纯 TS 模块，
+  在确定性合成数据上测量：VCD 流式分块解析吞吐、参考 VCD 对比、项目搜索与项目索引构建，输出中英双语表格和
+  总耗时（本机约 1 秒，仅供观察，不设置易抖动的硬阈值，也不加入 `test:all` 的通过条件）。
+- **测试覆盖**：`test/app-suite.ts` 对 `VcdDeltaTracker`/`applyVcdDelta`/`handleVcdWorkerRequest` 做纯 Node
+  单元测试，验证 1 字节起的任意分块流式增量与整文件解析完全等价（含同一时间戳覆盖、真实值/总线、carry），
+  协议 reset/代次切换/版本错误响应，以及 `VcdParser.adopt()` 从镜像快照续接解析。
+- **打包**：`vcd-worker.js` 由 `scripts/build.mjs` 与 `renderer.js`/`index-worker.js` 一起输出到 `dist/`，
+  `scripts/package.mjs` 递归复制整个 `dist/`，因此离线发行包自动包含该 Worker；CSP 已允许 `worker-src 'self'`，
+  加载相对路径 `./vcd-worker.js` 与现有索引/布局 Worker 一致，不需要新增依赖或网络访问。
+- **启动观察**：WaveformView 构造时即尝试创建 VCD Worker（很轻量，不启动仿真时无解析负载），失败或打包缺失时
+  无感回退同步解析；纯 Node 测试环境没有 `Worker` 全局对象，直接在同步模式下运行。渲染线程仍保留镜像数据，
+  因此内存占用约为解析数据的两份；后续若需进一步降内存可把绘制/统计查询也改为 Worker 批处理。参考 VCD 解析
+  仍在 UI 线程同步进行，超大参考文件（接近 200 MB 上限）加载时可能出现短暂卡顿，属于已知限制。
 
 ## 6. 待澄清/待验证
 

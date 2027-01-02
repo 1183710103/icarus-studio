@@ -896,7 +896,7 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   padding: 0;
 }
 .wave-remove:hover { color: #ffb3bd; background: rgba(255, 107, 122, 0.15); }
-.wave-canvas-wrap { flex: 1; min-width: 0; position: relative; overflow: hidden; }
+.wave-canvas-wrap { flex: 1; min-width: 0; position: sticky; top: 0; align-self: flex-start; overflow: hidden; }
 .wave-canvas { display: block; width: 100%; cursor: crosshair; touch-action: none; }
 .wave-canvas:active { cursor: grabbing; }
 .wave-empty {
