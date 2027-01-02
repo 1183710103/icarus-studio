@@ -29,6 +29,8 @@ export interface WaveformOptions {
   onExportPng?: () => void;
   /** Called when the user asks to export current signal values as CSV. */
   onExportCsv?: () => void;
+  /** Called when the user asks to open an external VCD/FST/LXT/LXT2/VZT waveform file. */
+  onOpenWaveformFile?: () => void;
   /** Called when the user asks to compare against a reference VCD file. */
   onCompareReference?: () => void;
   /** Called when the user asks to jump to the previous reference mismatch episode. */
@@ -222,7 +224,7 @@ export class WaveformView {
       this.host.classList.remove('drag-over');
       const files = event.dataTransfer?.files;
       if (files && files.length) {
-        const file = [...files].find(item => /\.vcd$/i.test(item.name)) ?? files[0];
+        const file = [...files].find(item => /\.(vcd|fst|lxt|lxt2|vzt)$/i.test(item.name)) ?? files[0];
         this.options.onReferenceVcdFile?.(file);
         return;
       }
@@ -263,8 +265,11 @@ export class WaveformView {
     this.widthBtn.title = '十六进制值按端口位宽补前导零，便于对比定宽总线';
     this.widthBtn.setAttribute('aria-pressed', 'false');
     this.widthBtn.onclick = () => { this.toggleFullWidth(); };
+    const openBtn = button('打开波形', 'wave-btn', toolbar);
+    openBtn.title = '打开外部 VCD/FST/LXT/LXT2/VZT 波形文件（FST/LXT/LXT2/VZT 通过工具链转换为 VCD）';
+    openBtn.onclick = () => this.options.onOpenWaveformFile?.();
     const refBtn = button('参考 VCD', 'wave-btn', toolbar);
-    refBtn.title = '选择参考/黄金 VCD，与当前添加的信号按时间对比';
+    refBtn.title = '选择参考/黄金波形文件（VCD/FST/LXT/LXT2/VZT），与当前添加的信号按时间对比';
     refBtn.onclick = () => this.options.onCompareReference?.();
     this.referenceBtn = button('叠加参考', 'wave-btn', toolbar);
     this.referenceBtn.title = '加载参考 VCD 后，可在波形上以虚线叠加参考波形并标出差异区间';
@@ -517,6 +522,13 @@ export class WaveformView {
     this.syncMarkerUi();
     this.updateStats();
     this.paint();
+  }
+
+  /** Replace the current waveform with a complete VCD text (external file import). */
+  async loadVcdText(text: string): Promise<void> {
+    this.reset();
+    await this.append(text);
+    await this.finishInput();
   }
 
   append(text: string): Promise<void> {
@@ -1161,7 +1173,7 @@ export class WaveformView {
 
   private updateEmptyText(): void {
     if (!this.data.vars.length) {
-      this.emptyEl.textContent = '运行仿真后在此显示波形';
+      this.emptyEl.textContent = '运行仿真或点击「打开波形」后在此显示波形';
     } else if (!this.signals.length) {
       this.emptyEl.textContent = '尚未选择波形信号：点击「添加信号」或从右侧信号面板添加';
     }

@@ -45,6 +45,7 @@ const api: IpcApi = {
   listStimulusChecks: () => ipcRenderer.invoke('stimulus:listChecks'),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
   openTextFile: (req) => ipcRenderer.invoke('dialog:openTextFile', req),
+  openWaveformFile: () => ipcRenderer.invoke('dialog:openWaveformFile'),
   openReferenceVcd: () => ipcRenderer.invoke('dialog:openReferenceVcd'),
   readReferenceVcd: (filePath) => ipcRenderer.invoke('reference:readVcd', filePath),
   onSimEvent: (callback: (event: SimEvent) => void) => {

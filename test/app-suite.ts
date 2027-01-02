@@ -3,7 +3,9 @@
  * VCD parser/formatting, Icarus diagnostic parser, project model helpers.
  */
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -75,6 +77,12 @@ import {
   collectModuleDoc, generateModuleHeaderComment, insertCommentBeforeLine, rangeWidthFromText,
   renderModuleMarkdown, renderProjectMarkdown,
 } from '../src/app/module-docs';
+import {
+  WAVEFORM_FILE_FILTERS, detectWaveformFormat, waveformConverterForFormat, waveformConverterTool,
+  waveformFormatFromPath, type WaveformFormat,
+} from '../src/app/waveform-format';
+import { convertWaveformToVcd, converterEnv } from '../src/app/waveform-convert';
+import { resolveToolchain, resolveWaveformConverters } from '../src/app/toolchain';
 
 let passed = 0;
 const failures: string[] = [];
@@ -2072,6 +2080,157 @@ endmodule
     );
     const crlf = 'module x;\r\nendmodule\r\n';
     assert.equal(insertCommentBeforeLine(crlf, 1, '/* a */'), '/* a */\r\nmodule x;\r\nendmodule\r\n');
+  });
+
+
+  await test('waveform format detection, converter mapping and child environment', async () => {
+    assert.equal(waveformFormatFromPath('/tmp/a.vcd'), 'vcd');
+    assert.equal(waveformFormatFromPath('/tmp/a.FST'), 'fst');
+    assert.equal(waveformFormatFromPath('C:\\waves\\run.LXT'), 'lxt');
+    assert.equal(waveformFormatFromPath('/tmp/a.lxt2'), 'lxt2');
+    assert.equal(waveformFormatFromPath('/tmp/a.VZT'), 'vzt');
+    assert.equal(waveformFormatFromPath('/tmp/a.ghw'), null);
+    assert.equal(waveformFormatFromPath('waveform'), null);
+    assert.equal(detectWaveformFormat('/tmp/a.fst'), 'fst');
+    assert.throws(() => detectWaveformFormat('/tmp/a.ghw'), /不支持的波形文件格式/);
+    assert.throws(() => detectWaveformFormat('/tmp/a.ghw'), /支持 \.vcd\/\.fst\/\.lxt\/\.lxt2\/\.vzt/);
+    assert.deepEqual(WAVEFORM_FILE_FILTERS[0].extensions, ['vcd', 'fst', 'lxt', 'lxt2', 'vzt']);
+    assert.equal(waveformConverterForFormat('vcd'), null);
+    assert.equal(waveformConverterTool('vcd'), '');
+    const fst = waveformConverterForFormat('fst');
+    assert.equal(fst?.tool, 'fst2vcd');
+    assert.deepEqual(fst?.args('/tmp/a.fst'), ['/tmp/a.fst']);
+    const lxt = waveformConverterForFormat('lxt');
+    assert.equal(lxt?.tool, 'lxt2vcd');
+    assert.deepEqual(lxt?.args('/tmp/a.lxt'), ['/tmp/a.lxt']);
+    const lxt2 = waveformConverterForFormat('lxt2');
+    assert.equal(lxt2?.tool, 'lxt2vcd');
+    assert.deepEqual(lxt2?.args('/tmp/a.lxt2'), ['/tmp/a.lxt2']);
+    const vzt = waveformConverterForFormat('vzt');
+    assert.equal(vzt?.tool, 'vzt2vcd');
+    assert.deepEqual(vzt?.args('/tmp/a.vzt'), ['/tmp/a.vzt']);
+    const env = converterEnv('/fake/tool/bin/fst2vcd', { PATH: '/usr/bin' });
+    const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH';
+    const entries = (env[pathKey] ?? '').split(path.delimiter);
+    assert.ok(entries.includes('/fake/tool/bin'));
+    assert.ok(entries.includes('/usr/bin'));
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-wf-env-'));
+    try {
+      const fake = path.join(dir, process.platform === 'win32' ? 'fst2vcd.exe' : 'fst2vcd');
+      await writeFile(fake, '');
+      if (process.platform !== 'win32') await chmod(fake, 0o755);
+      const previous = process.env.IVSTUDIO_FST2VCD;
+      process.env.IVSTUDIO_FST2VCD = fake;
+      try {
+        const resolved = resolveWaveformConverters(process.cwd(), undefined);
+        assert.equal(resolved.fst, fake);
+        assert.equal(resolved.lxt, resolved.lxt2);
+        const tc = resolveToolchain(process.cwd(), undefined);
+        assert.equal(tc.waveformConverters.fst, fake);
+      } finally {
+        if (previous === undefined) delete process.env.IVSTUDIO_FST2VCD;
+        else process.env.IVSTUDIO_FST2VCD = previous;
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('waveform converter errors: missing tool, bad input and output cap', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-wf-err-'));
+    const findTool = (name: string): string => {
+      const exe = process.platform === 'win32' ? `${name}.exe` : name;
+      const dirs = [...(process.env.PATH ?? '').split(path.delimiter), '/opt/oss-cad-suite/bin'].filter(Boolean);
+      for (const candidateDir of dirs) {
+        const candidate = path.join(candidateDir, exe);
+        if (existsSync(candidate)) return candidate;
+      }
+      return '';
+    };
+    try {
+      const missing = path.join(dir, 'no-such-fst2vcd');
+      const dummyFst = path.join(dir, 'dummy.fst');
+      await writeFile(dummyFst, 'not fst');
+      await assert.rejects(
+        () => convertWaveformToVcd(dummyFst, 'fst', missing),
+        /无法运行波形转换工具 fst2vcd/,
+      );
+      await assert.rejects(
+        () => convertWaveformToVcd(path.join(dir, 'plain.vcd'), 'vcd', 'unused'),
+        /VCD 文件无需转换/,
+      );
+      const fst2vcd = findTool('fst2vcd');
+      const vcd2fst = findTool('vcd2fst');
+      if (fst2vcd) {
+        await assert.rejects(
+          () => convertWaveformToVcd(dummyFst, 'fst', fst2vcd, { timeoutMs: 10000 }),
+          /fst2vcd 转换失败/,
+        );
+        if (vcd2fst) {
+          const vcdPath = path.join(dir, 'in.vcd');
+          const fstPath = path.join(dir, 'in.fst');
+          await writeFile(vcdPath, SAMPLE_VCD);
+          const enc = spawnSync(vcd2fst, [vcdPath, fstPath], { encoding: 'utf8', timeout: 30000 });
+          assert.equal(enc.status, 0, `vcd2fst failed: ${enc.stderr}`);
+          await assert.rejects(
+            () => convertWaveformToVcd(fstPath, 'fst', fst2vcd, { maxOutputBytes: 32, timeoutMs: 10000 }),
+            /转换输出超过.*上限/,
+          );
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('waveform converter round-trip FST/LXT2/VZT to VCD (skipped if tools unavailable)', async () => {
+    const findTool = (name: string): string => {
+      const exe = process.platform === 'win32' ? `${name}.exe` : name;
+      const dirs = [...(process.env.PATH ?? '').split(path.delimiter), '/opt/oss-cad-suite/bin'].filter(Boolean);
+      for (const candidateDir of dirs) {
+        const candidate = path.join(candidateDir, exe);
+        if (existsSync(candidate)) return candidate;
+      }
+      return '';
+    };
+    const cases: { format: WaveformFormat; encoder: string }[] = [
+      { format: 'fst', encoder: 'vcd2fst' },
+      { format: 'lxt2', encoder: 'vcd2lxt2' },
+      { format: 'vzt', encoder: 'vcd2vzt' },
+    ];
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-wf-roundtrip-'));
+    let tested = 0;
+    try {
+      const vcdPath = path.join(dir, 'sample.vcd');
+      await writeFile(vcdPath, SAMPLE_VCD);
+      for (const item of cases) {
+        const encoder = findTool(item.encoder);
+        const decoder = findTool(waveformConverterForFormat(item.format)?.tool ?? '');
+        if (!encoder || !decoder) continue;
+        const encoded = path.join(dir, `sample.${item.format}`);
+        const result = spawnSync(encoder, [vcdPath, encoded], { encoding: 'utf8', timeout: 30000 });
+        assert.equal(result.status, 0, `${item.encoder} failed: ${result.stderr}`);
+        const text = await convertWaveformToVcd(encoded, item.format, decoder, { timeoutMs: 30000 });
+        const parser = new VcdParser();
+        parser.append(text);
+        parser.finish();
+        assert.equal(parser.data.headerDone, true, item.format);
+        assert.ok(parser.data.varByPath.has('tb.clk'), item.format);
+        assert.ok(parser.data.varByPath.has('tb.d'), item.format);
+        assert.ok(parser.data.varByPath.has('tb.u.q'), item.format);
+        const clk = parser.data.varByPath.get('tb.clk')!;
+        assert.equal(valueAtTime(parser.data, clk, 5), '1', `${item.format} clk@5`);
+        assert.equal(valueAtTime(parser.data, clk, 10), '0', `${item.format} clk@10`);
+        const d = parser.data.varByPath.get('tb.d')!;
+        assert.equal(valueAtTime(parser.data, d, 10), '10100011', `${item.format} d@10`);
+        assert.equal(valueAtTime(parser.data, d, 20), '00000001', `${item.format} d@20`);
+        tested += 1;
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+    if (!tested) console.log('  (waveform converter tools unavailable; round-trip test skipped)');
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

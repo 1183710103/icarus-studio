@@ -22,6 +22,7 @@ import {
   type ReferenceComparison,
 } from './waveform-compare';
 import { normalizeWaveGroups, type WaveGroupEntry } from './waveform-analysis';
+import { waveformFormatFromPath } from './waveform-format';
 import { NetlistController } from './netlist';
 import {
   SYNTH_TEMPLATES, buildSynthesisScript, pickSynthesisTop, synthTemplate,
@@ -526,6 +527,13 @@ function renderToolchainInfo(): void {
     info.textContent = tc.source === 'bundled' ? '工具链：随附补丁版 Icarus Verilog' : '工具链：系统 Icarus Verilog（含调试补丁）';
     info.className = 'status-item ok';
     info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}`;
+  }
+  const converters = tc.waveformConverters;
+  if (converters) {
+    const missing = [converters.fst, converters.lxt, converters.vzt].filter(item => !item).length;
+    info.title += missing
+      ? `\n波形转换工具：部分缺失（fst2vcd=${converters.fst || '未找到'}，lxt2vcd=${converters.lxt || '未找到'}，vzt2vcd=${converters.vzt || '未找到'}）`
+      : `\n波形转换工具：fst2vcd / lxt2vcd / vzt2vcd 就绪`;
   }
 }
 
@@ -3965,42 +3973,89 @@ async function restoreReferenceVcd(root: string, filePath: string): Promise<void
   }
 }
 
+async function pickWaveformFile(): Promise<void> {
+  if (simState === 'compiling' || simState === 'starting' || simState === 'running' || simState === 'stopped') {
+    showToast('请先停止仿真，再打开外部波形文件', 'error');
+    return;
+  }
+  let file;
+  try {
+    file = await api.openWaveformFile();
+  } catch (error) {
+    showToast(`打开波形文件失败：${errorText(error)}`, 'error');
+    return;
+  }
+  if (!file) return;
+  try {
+    vcdGeneration += 1;
+    vcdOffset = 0;
+    referenceComparison = null;
+    waveView.setMismatchNavigation(0);
+    renderReferenceNavStatus(null);
+    await waveView.loadVcdText(file.text);
+    if (!waveView.hasData()) throw new Error('文件中没有有效的 VCD 信号定义');
+    lastSimTime = waveView.getVcdData().maxTime;
+    updateSimTimeLabel();
+    setActivePanel('wave');
+    if (referenceVcd) showReferenceComparison({ openDialog: false, silent: true });
+    showToast(`已打开波形：${file.name}（${file.format.toUpperCase()}）`, 'success');
+  } catch (error) {
+    lastSimTime = undefined;
+    updateSimTimeLabel();
+    showToast(`加载波形失败：${errorText(error)}`, 'error');
+  }
+}
+
 async function pickReferenceVcd(): Promise<void> {
   if (!waveView.hasData()) {
-    showToast('请先运行仿真生成波形，再选择参考 VCD', 'error');
+    showToast('请先运行仿真或打开波形文件，再选择参考 VCD', 'error');
     return;
   }
   let file;
   try {
     file = await api.openReferenceVcd();
   } catch (error) {
-    showToast(`读取参考 VCD 失败：${errorText(error)}`, 'error');
+    showToast(`读取参考波形失败：${errorText(error)}`, 'error');
     return;
   }
   if (!file) return;
   try {
     applyReferenceVcdText(file.name, file.text, file.path);
   } catch (error) {
-    showToast(`解析参考 VCD 失败：${errorText(error)}`, 'error');
+    showToast(`解析参考波形失败：${errorText(error)}`, 'error');
   }
 }
 
 async function loadReferenceVcdFile(file: File): Promise<void> {
   if (!waveView.hasData()) {
-    showToast('请先运行仿真生成波形，再导入参考 VCD', 'error');
+    showToast('请先运行仿真或打开波形文件，再导入参考波形', 'error');
     return;
   }
+  const format = waveformFormatFromPath(file.name);
+  if (!format) {
+    showToast(`不支持的波形文件格式：${file.name}（支持 .vcd/.fst/.lxt/.lxt2/.vzt）`, 'error');
+    return;
+  }
+  const rawPath = (file as File & { path?: string }).path;
+  const filePath = typeof rawPath === 'string' && (rawPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawPath))
+    ? rawPath : undefined;
   try {
+    if (format !== 'vcd') {
+      if (!filePath) {
+        showToast('拖放的 FST/LXT/LXT2/VZT 文件需要通过「参考 VCD」按钮选择（无法获取文件路径进行转换）', 'error');
+        return;
+      }
+      const converted = await api.readReferenceVcd(filePath);
+      applyReferenceVcdText(converted.name, converted.text, converted.path || filePath, { persist: true, notify: true });
+      return;
+    }
     const text = await file.text();
-    const rawPath = (file as File & { path?: string }).path;
-    const filePath = typeof rawPath === 'string' && (rawPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawPath))
-      ? rawPath : undefined;
     applyReferenceVcdText(file.name, text, filePath, { persist: true, notify: !!filePath });
     if (!filePath) {
       showToast(`已加载参考 VCD：${file.name}（拖放文件未提供路径，未记录到项目）`, 'info');
     }
   } catch (error) {
-    showToast(`解析参考 VCD 失败：${errorText(error)}`, 'error');
+    showToast(`加载参考波形失败：${errorText(error)}`, 'error');
   }
 }
 
@@ -4364,7 +4419,11 @@ function workbenchCommands(): PaletteCommand[] {
       run: openWaveGroupsDialog,
     },
     {
-      id: 'wave-reference', title: '波形：参考 VCD 对比…', category: '波形', keywords: ['wave', 'reference', 'compare', 'vcd'],
+      id: 'wave-open', title: '波形：打开外部波形文件…', category: '波形', keywords: ['wave', 'open', 'file', 'fst', 'lxt', 'lxt2', 'vzt', 'vcd'],
+      run: () => { setActivePanel('wave'); void pickWaveformFile(); },
+    },
+    {
+      id: 'wave-reference', title: '波形：参考 VCD 对比…', category: '波形', keywords: ['wave', 'reference', 'compare', 'vcd', 'fst', 'lxt', 'lxt2', 'vzt'],
       run: () => {
         setActivePanel('wave');
         if (referenceVcd) showReferenceComparison();
@@ -8296,6 +8355,7 @@ async function init(): Promise<void> {
     onRequestAddSignal: openWaveAddDialog,
     onExportPng: () => { void exportWaveformPng(); },
     onExportCsv: () => { void exportWaveformCsv(); },
+    onOpenWaveformFile: () => { void pickWaveformFile(); },
     onCompareReference: () => {
       if (referenceVcd) showReferenceComparison();
       else void pickReferenceVcd();

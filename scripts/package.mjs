@@ -6,7 +6,7 @@
  *     icarus-studio (or "Icarus Studio.exe")
  *     resources/app/{package.json,dist/...}
  *     resources/toolchain/iverilog/{bin,lib,...}   patched Icarus Verilog
- *     resources/toolchain/{bin,lib,libexec,share,license}  Yosys + slang + ABC
+ *     resources/toolchain/{bin,lib,libexec,share,license}  Yosys + slang + ABC + waveform converters
  *     resources/source/{app,iverilog}              corresponding source (GPL)
  *     LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs/...
  *
@@ -84,7 +84,7 @@ const toolchain = args.toolchain || process.env.IVSTUDIO_OSS_CAD_SUITE || proces
 if (!toolchain) throw new Error('未找到 OSS CAD Suite：请通过 --toolchain 或 IVSTUDIO_OSS_CAD_SUITE 指定');
 const toolchainRoot = path.resolve(toolchain);
 const exeSuffix = windows ? '.exe' : '';
-const toolBins = ['yosys', 'yosys-abc', 'slang'].map(name => name + exeSuffix);
+const toolBins = ['yosys', 'yosys-abc', 'slang', 'fst2vcd', 'lxt2vcd', 'vzt2vcd'].map(name => name + exeSuffix);
 for (const name of toolBins) {
   if (!(await exists(path.join(toolchainRoot, 'bin', name)))) {
     throw new Error(`OSS CAD Suite 缺少 bin/${name}（${toolchainRoot}）`);
@@ -173,7 +173,7 @@ const toolDir = path.join(resources, 'toolchain');
 await cp(ivlOut, path.join(toolDir, 'iverilog'), { recursive: true, verbatimSymlinks: true });
 await copyFile(path.join(root, 'vendor/iverilog/README.md'), path.join(toolDir, 'iverilog/README.md'));
 
-// ---------------------------------------------------------------- OSS CAD Suite subset (Yosys / ABC / slang)
+// ---------------------------------------------------------------- OSS CAD Suite subset (Yosys / ABC / slang / waveform converters)
 await mkdir(path.join(toolDir, 'bin'), { recursive: true });
 await mkdir(path.join(toolDir, 'lib'), { recursive: true });
 if (await exists(path.join(toolchainRoot, 'libexec'))) await mkdir(path.join(toolDir, 'libexec'), { recursive: true });

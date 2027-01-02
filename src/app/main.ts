@@ -12,7 +12,7 @@ import type {
   AppInfo, BreakpointInput, BufferInput, CallStackFrame, CompileResult, CreateProjectRequest, CreateProjectResponse,
   LintResult, OpenTextFileRequest, PortInfo, ProjectConfig, ProjectData, ReferenceVcdFile, RegressionResult,
   SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult,
-  TextFile, VcdChunk, WatchpointInput,
+  TextFile, VcdChunk, WatchpointInput, WaveformFile,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -27,6 +27,10 @@ import { extractTopPorts } from './ports';
 import { runStimulusRegression } from './regression';
 import { listStimulusChecks } from './checks-files';
 import { applyToolchainEnv, resolveToolchain } from './toolchain';
+import {
+  WAVEFORM_FILE_FILTERS, detectWaveformFormat, waveformConverterForFormat, type ConvertedWaveformFormat,
+} from './waveform-format';
+import { WAVEFORM_CONVERT_TIMEOUT_MS, convertWaveformToVcd } from './waveform-convert';
 import { SimSession } from './sim-session';
 
 const CHANNEL = 'sim:event';
@@ -123,6 +127,7 @@ async function reloadCurrentProject(): Promise<ProjectData> {
 }
 
 const MAX_REFERENCE_VCD_BYTES = 200 * 1024 * 1024;
+const MAX_WAVEFORM_FILE_BYTES = 500 * 1024 * 1024;
 const MAX_TEXT_IMPORT_BYTES = 48 * 1024 * 1024;
 
 function targetTextPath(filePath: string): string {
@@ -137,12 +142,47 @@ async function readTextFileForImport(filePath: string): Promise<TextFile> {
   return { path: filePath, name: path.basename(filePath), text };
 }
 
+async function readWaveformFile(
+  filePath: string,
+  maxBytes: number,
+  purpose: 'waveform' | 'reference',
+): Promise<WaveformFile> {
+  const resolved = path.resolve(filePath);
+  const fileLabel = purpose === 'reference' ? '参考 VCD 文件' : '波形文件';
+  const stat = await fs.promises.stat(resolved).catch(() => null);
+  if (!stat || !stat.isFile()) throw new Error(`${fileLabel}不存在：${resolved}`);
+  const format = detectWaveformFormat(resolved);
+  if (stat.size > maxBytes) {
+    throw new Error(`${fileLabel}超过 ${Math.round(maxBytes / 1024 / 1024)} MB，无法加载`);
+  }
+  if (format === 'vcd') {
+    const text = await fs.promises.readFile(resolved, 'utf8');
+    return { path: resolved, name: path.basename(resolved), text, format };
+  }
+  const spec = waveformConverterForFormat(format);
+  const tc = toolchain();
+  const converter = tc.waveformConverters[format as ConvertedWaveformFormat];
+  if (!spec || !converter) {
+    throw new Error(
+      `未找到 ${spec?.tool ?? format} 波形转换工具，无法读取 ${format.toUpperCase()} 文件。` +
+      '请确认已安装 OSS CAD Suite 或将该工具加入 PATH',
+    );
+  }
+  let text: string;
+  try {
+    text = await convertWaveformToVcd(resolved, format, converter, {
+      maxOutputBytes: maxBytes,
+      timeoutMs: WAVEFORM_CONVERT_TIMEOUT_MS,
+    });
+  } catch (error) {
+    const prefix = purpose === 'reference' ? '参考 VCD 转换失败' : '波形转换失败';
+    throw new Error(`${prefix}：${(error as Error).message}`);
+  }
+  return { path: resolved, name: path.basename(resolved), text, format };
+}
+
 async function readReferenceVcdFile(filePath: string): Promise<ReferenceVcdFile> {
-  const stat = await fs.promises.stat(filePath).catch(() => null);
-  if (!stat || !stat.isFile()) throw new Error(`参考 VCD 文件不存在：${filePath}`);
-  if (stat.size > MAX_REFERENCE_VCD_BYTES) throw new Error('参考 VCD 文件超过 200 MB，无法加载');
-  const text = await fs.promises.readFile(filePath, 'utf8');
-  return { path: path.resolve(filePath), name: path.basename(filePath), text };
+  return readWaveformFile(filePath, MAX_REFERENCE_VCD_BYTES, 'reference');
 }
 
 function registerIpc(): void {
@@ -435,14 +475,22 @@ function registerIpc(): void {
     return readTextFileForImport(filePath);
   });
 
+  handle('dialog:openWaveformFile', async (): Promise<WaveformFile | null> => {
+    const options: Electron.OpenDialogOptions = {
+      title: '打开波形文件',
+      properties: ['openFile'],
+      filters: WAVEFORM_FILE_FILTERS,
+    };
+    const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths.length) return null;
+    return readWaveformFile(result.filePaths[0], MAX_WAVEFORM_FILE_BYTES, 'waveform');
+  });
+
   handle('dialog:openReferenceVcd', async (): Promise<ReferenceVcdFile | null> => {
     const options: Electron.OpenDialogOptions = {
-      title: '选择参考 VCD 波形',
+      title: '选择参考波形文件（VCD/FST/LXT/LXT2/VZT）',
       properties: ['openFile'],
-      filters: [
-        { name: 'VCD 波形文件', extensions: ['vcd'] },
-        { name: '所有文件', extensions: ['*'] },
-      ],
+      filters: WAVEFORM_FILE_FILTERS,
     };
     const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
     if (result.canceled || !result.filePaths.length) return null;
