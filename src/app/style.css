@@ -1781,3 +1781,11 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   overflow: auto;
 }
 .recovery-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+/* ---------- clock cycle step section ---------- */
+
+.cycle-section { flex: none; border-bottom: 1px solid var(--border-soft); padding: 4px 10px 7px; background: rgba(90, 233, 189, 0.035); }
+.cycle-row { display: flex; gap: 4px; align-items: center; margin-bottom: 4px; }
+.cycle-section .clock-select { flex: 1; min-width: 0; width: auto; height: 25px; font-size: 11px; }
+.cycle-section .clock-edge { width: 76px; flex: none; height: 25px; font-size: 11px; }
+.cycle-section #btn-step-cycle { width: 100%; }

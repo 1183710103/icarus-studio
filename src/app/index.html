@@ -42,13 +42,6 @@
       <button id="btn-step" class="btn" title="步过：执行当前行，不进入被调用函数/任务 (F10)" disabled>步过</button>
       <button id="btn-step-into" class="btn" title="步入：进入被调用函数/任务 (F11)" disabled>步入</button>
       <button id="btn-step-out" class="btn" title="跳出：执行到当前函数/任务返回 (Shift+F11)" disabled>跳出</button>
-      <button id="btn-step-cycle" class="btn" title="周期步进：运行到所选 1 位时钟信号的下一个跳变沿 (Shift+F10)" disabled>周期步进</button>
-      <select id="clock-select" class="select clock-select" title="周期步进使用的时钟信号" disabled></select>
-      <select id="clock-edge" class="select clock-select" title="周期步进等待的时钟沿" disabled>
-        <option value="posedge">上升沿</option>
-        <option value="negedge">下降沿</option>
-        <option value="any">任意沿</option>
-      </select>
       <button id="btn-stop" class="btn danger" title="停止仿真 (Shift+F5)" disabled>停止</button>
     </div>
     <div class="toolbar-sep"></div>
@@ -208,6 +201,18 @@
       </div>
       <div class="right-subheader">
         <span id="sim-time" class="sim-time">仿真时间：—</span>
+      </div>
+      <div class="cycle-section" id="cycle-section">
+        <div class="watch-title">周期步进</div>
+        <div class="cycle-row">
+          <select id="clock-select" class="select clock-select" title="周期步进使用的时钟信号" disabled></select>
+          <select id="clock-edge" class="select clock-edge" title="周期步进等待的时钟沿" disabled>
+            <option value="posedge">上升沿</option>
+            <option value="negedge">下降沿</option>
+            <option value="any">任意沿</option>
+          </select>
+        </div>
+        <button id="btn-step-cycle" class="btn small" title="周期步进：运行到所选 1 位时钟信号的下一个跳变沿 (Shift+F10)" disabled>等待下一时钟沿（Shift+F10）</button>
       </div>
       <div class="stack-section" id="stack-section" hidden></div>
       <div class="watch-section" id="watch-section" hidden></div>
