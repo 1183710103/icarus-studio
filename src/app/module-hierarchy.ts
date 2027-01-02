@@ -34,19 +34,24 @@ export function isTbModuleName(name: string): boolean {
   return /^(tb|testbench|sim)(_|$)/i.test(name) || /(_tb|_testbench|_sim|_test)$/i.test(name);
 }
 
-function instanceRefs(module: ModuleInfo): ModuleInstanceRef[] {
+export function moduleInstanceRefs(module: ModuleInfo): ModuleInstanceRef[] {
   return [...module.symbols.values()]
     .filter(symbol => symbol.kind === 'instance' && typeof symbol.detail === 'string' && !!symbol.detail)
     .map(symbol => ({ name: symbol.name, type: symbol.detail!, file: symbol.file, line: symbol.line }))
     .sort((a, b) => a.line - b.line || a.name.localeCompare(b.name));
 }
 
-export function buildModuleHierarchy(modulesInput: Iterable<ModuleInfo>, topHints: Array<string | undefined>): ModuleHierarchy {
+/**
+ * Classify project modules as testbenches using the same naming rule and
+ * "no ports, never instantiated, instantiates design modules" heuristic as the
+ * module hierarchy tree.
+ */
+export function classifyTestbenchModules(modulesInput: Iterable<ModuleInfo>): Set<string> {
   const modules = new Map<string, ModuleInfo>();
   for (const module of modulesInput) modules.set(module.name, module);
   const all = [...modules.values()];
   const instancesByModule = new Map<string, ModuleInstanceRef[]>();
-  for (const module of all) instancesByModule.set(module.name, instanceRefs(module));
+  for (const module of all) instancesByModule.set(module.name, moduleInstanceRefs(module));
 
   const instantiatedAny = new Set<string>();
   for (const instances of instancesByModule.values()) {
@@ -63,6 +68,16 @@ export function buildModuleHierarchy(modulesInput: Iterable<ModuleInfo>, topHint
     const hasDesignChild = instances.some(inst => modules.has(inst.type) && !tbNames.has(inst.type) && !isTbModuleName(inst.type));
     if (!instantiatedAny.has(module.name) && module.portNames.length === 0 && hasDesignChild) tbNames.add(module.name);
   }
+  return tbNames;
+}
+
+export function buildModuleHierarchy(modulesInput: Iterable<ModuleInfo>, topHints: Array<string | undefined>): ModuleHierarchy {
+  const modules = new Map<string, ModuleInfo>();
+  for (const module of modulesInput) modules.set(module.name, module);
+  const all = [...modules.values()];
+  const instancesByModule = new Map<string, ModuleInstanceRef[]>();
+  for (const module of all) instancesByModule.set(module.name, moduleInstanceRefs(module));
+  const tbNames = classifyTestbenchModules(all);
 
   const tbModules = all.filter(module => tbNames.has(module.name));
   const designModules = all.filter(module => !tbNames.has(module.name));

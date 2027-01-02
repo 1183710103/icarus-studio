@@ -54,6 +54,7 @@
     <div class="toolbar-group">
       <button id="btn-locate-netlist" class="btn" title="在网表原理图中定位当前源码行或选区（也可在编辑器右键菜单使用）" disabled>定位网表</button>
       <button id="btn-fsm" class="btn" title="查看项目中的有限状态机（FSM）状态图 (Ctrl+Alt+M)" disabled>状态机</button>
+      <button id="btn-depgraph" class="btn" title="查看模块依赖图（实例依赖、循环依赖与外部模块）(Ctrl+Alt+D)" disabled>依赖图</button>
     </div>
   </header>
 
@@ -984,6 +985,41 @@
         <span id="fsm-status" class="dialog-note"></span>
         <span class="dialog-spacer"></span>
         <button type="button" class="btn" id="fsm-ok">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dependency-dialog" class="dialog dependency-dialog">
+    <div class="dialog-form dependency-dialog-form">
+      <div class="dialog-header">
+        <h2>模块依赖图</h2>
+        <button type="button" class="icon-btn" id="dep-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body dependency-dialog-body">
+        <div class="dependency-toolbar">
+          <label for="dep-search">模块</label>
+          <input id="dep-search" class="text-input dep-search" placeholder="筛选模块名…" autocomplete="off" spellcheck="false">
+          <label class="dep-toggle" title="从图中隐藏测试平台模块"><input type="checkbox" id="dep-hide-tb"> 隐藏测试平台</label>
+          <label class="dep-toggle" title="仅显示处于循环依赖中的模块"><input type="checkbox" id="dep-only-cycles"> 仅显示环内</label>
+          <label class="dep-toggle" title="显示未在项目中定义的外部/未知模块"><input type="checkbox" id="dep-show-external" checked> 显示外部</label>
+          <span id="dep-meta" class="dep-meta"></span>
+          <span class="dep-spacer"></span>
+          <button type="button" class="btn small" id="dep-zoom-out" title="缩小依赖图">缩小</button>
+          <button type="button" class="btn small" id="dep-zoom-in" title="放大依赖图">放大</button>
+          <button type="button" class="btn small" id="dep-fit" title="适应窗口显示完整依赖图">适应</button>
+        </div>
+        <div class="dependency-content">
+          <div id="dep-canvas-wrap" class="dep-canvas-wrap" title="滚轮缩放，按住拖动平移；点击节点跳转到模块定义，点击边跳转到实例位置"></div>
+          <aside class="dep-side">
+            <div id="dep-summary" class="dep-summary"></div>
+            <div id="dep-side-list" class="dep-side-list"></div>
+          </aside>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <span id="dep-status" class="dialog-note"></span>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn primary" id="dep-ok">关闭</button>
       </div>
     </div>
   </dialog>

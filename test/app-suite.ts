@@ -33,6 +33,10 @@ import {
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
 import { conditionSignals, evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
 import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
+import {
+  analyzeModuleDependencies, filterDependencyGraph, findDuplicateModuleDefinitions,
+  renderDependencyDiagram, type DependencyEdge, type DependencyNode,
+} from '../src/app/dependency-graph';
 import { resolveWaveSignalDeclaration } from '../src/app/wave-signal-reveal';
 import { buildProjectIndex } from '../src/app/verilog-index';
 import {
@@ -883,6 +887,205 @@ b11111111 "
     assert.equal(buildModuleHierarchy(multi.modules.values(), []).topName, 'alpha');
     assert.equal(buildModuleHierarchy(multi.modules.values(), ['beta']).topName, 'beta');
     assert.deepEqual(buildModuleHierarchy(multi.modules.values(), ['beta']).designRoots.map(node => node.moduleName), ['alpha', 'beta']);
+  });
+
+
+  await test('dependency graph: DAG layers, external modules, TB distinction, unused roots and counts', () => {
+    const sources = [
+      { path: 'rtl/leaf.v', text: `module leaf(input wire a, output wire y);\n  assign y = a;\nendmodule\n` },
+      { path: 'rtl/mid.v', text: `module mid(input wire a, output wire y);\n  leaf u_leaf0(.a(a), .y(y));\n  leaf u_leaf1(.a(a), .y(y));\nendmodule\n` },
+      { path: 'rtl/top.v', text: `module top(input wire clk, output wire y);\n  mid u_mid(.a(clk), .y(y));\n  ext_cell u_ext0(.clk(clk));\n  ext_cell u_ext1(.clk(clk));\nendmodule\n` },
+      { path: 'rtl/orphan.v', text: `module orphan(input wire a, output wire y);\n  assign y = a;\nendmodule\n` },
+      { path: 'tb/tb_top.v', text: `module tb_top;\n  reg clk;\n  top dut(.clk(clk));\nendmodule\n` },
+      { path: 'tb/auto_check.v', text: `module auto_check;\n  top dut(.clk(1'b0));\nendmodule\n` },
+    ];
+    const index = buildProjectIndex(sources);
+    const analysis = analyzeModuleDependencies(index, { topHints: ['', 'top'] });
+    assert.deepEqual(analysis.nodes.map(n => n.name), [
+      'auto_check', 'ext_cell', 'leaf', 'mid', 'orphan', 'tb_top', 'top',
+    ]);
+    assert.equal(analysis.topName, 'top');
+    assert.deepEqual(analysis.tbModules, ['auto_check', 'tb_top']);
+    assert.deepEqual(analysis.external, ['ext_cell']);
+    assert.deepEqual(analysis.roots, ['auto_check', 'orphan', 'tb_top']);
+    assert.deepEqual(analysis.unused, ['orphan']);
+    assert.deepEqual(analysis.cycles, []);
+    assert.equal(analysis.stronglyConnected.length, 0);
+
+    const byName = new Map(analysis.nodes.map(node => [node.name, node]));
+    const top = byName.get('top')!;
+    assert.equal(top.top, true);
+    assert.equal(top.tb, false);
+    assert.equal(top.root, false);
+    assert.equal(top.fanIn, 2);
+    assert.equal(top.fanOut, 2);
+    assert.equal(top.instanceIn, 2);
+    assert.equal(top.instanceOut, 3);
+    assert.deepEqual(top.dependencies, ['ext_cell', 'leaf', 'mid']);
+    const leaf = byName.get('leaf')!;
+    assert.equal(leaf.fanIn, 1);
+    assert.equal(leaf.instanceIn, 2);
+    assert.deepEqual(leaf.dependents, ['auto_check', 'mid', 'tb_top', 'top']);
+    const ext = byName.get('ext_cell')!;
+    assert.equal(ext.external, true);
+    assert.equal(ext.root, false);
+    assert.deepEqual(ext.dependents, ['auto_check', 'tb_top', 'top']);
+    assert.equal(byName.get('auto_check')!.tb, true);
+    assert.equal(byName.get('auto_check')!.root, true);
+    assert.equal(byName.get('tb_top')!.tb, true);
+    const orphan = byName.get('orphan')!;
+    assert.equal(orphan.root, true);
+    assert.equal(orphan.unused, true);
+
+    const midLeaf = analysis.edges.find(e => e.from === 'mid' && e.to === 'leaf')!;
+    assert.equal(midLeaf.count, 2);
+    assert.equal(midLeaf.external, false);
+    assert.deepEqual(midLeaf.instances.map(i => [i.instance, i.file, i.line]), [
+      ['u_leaf0', 'rtl/mid.v', 2],
+      ['u_leaf1', 'rtl/mid.v', 3],
+    ]);
+    const topExt = analysis.edges.find(e => e.from === 'top' && e.to === 'ext_cell')!;
+    assert.equal(topExt.count, 2);
+    assert.equal(topExt.external, true);
+    assert.deepEqual(analysis.counts, {
+      modules: 6, external: 1, edges: 5, roots: 3, unused: 1, cycles: 0, testbenches: 2, duplicates: 0,
+    });
+
+    // Layered layout puts root testbenches above top, then mid/external, then leaf.
+    const rendered = renderDependencyDiagram(analysis);
+    const layoutNode = new Map(rendered.layout.nodes.map(node => [node.name, node]));
+    assert.equal(layoutNode.get('tb_top')!.layer, 0);
+    assert.equal(layoutNode.get('auto_check')!.layer, 0);
+    assert.equal(layoutNode.get('orphan')!.layer, 0);
+    assert.equal(layoutNode.get('top')!.layer, 1);
+    assert.equal(layoutNode.get('mid')!.layer, 2);
+    assert.equal(layoutNode.get('ext_cell')!.layer, 2);
+    assert.equal(layoutNode.get('leaf')!.layer, 3);
+    assert.ok(layoutNode.get('leaf')!.y > layoutNode.get('mid')!.y);
+    assert.ok(layoutNode.get('mid')!.y > layoutNode.get('top')!.y);
+    assert.ok(rendered.inner.includes('marker-end="url(#dep-arrow-external)"'));
+    assert.ok(rendered.inner.includes('stroke-dasharray="5 4"'));
+    assert.ok(rendered.inner.includes('>TB<'));
+    assert.ok(rendered.inner.includes('>未知<'));
+    assert.ok(rendered.inner.includes('>未用<'));
+    assert.ok(rendered.inner.includes('×2'));
+    const renderedAgain = renderDependencyDiagram(analysis);
+    assert.equal(renderedAgain.inner, rendered.inner);
+    assert.deepEqual(renderedAgain.layout, rendered.layout);
+  });
+
+  await test('dependency graph: cycles, self loops, filtering and graceful cyclic layout', () => {
+    const index = buildProjectIndex([
+      { path: 'a.v', text: `module a(input wire x, output wire y);\n  b u_b(.x(x));\nendmodule\n` },
+      { path: 'b.v', text: `module b(input wire x, output wire y);\n  c u_c(.x(x));\nendmodule\n` },
+      { path: 'c.v', text: `module c(input wire x, output wire y);\n  a u_a(.x(x));\nendmodule\n` },
+      { path: 's.v', text: `module self(input wire x, output wire y);\n  self u_self(.x(x));\nendmodule\n` },
+      { path: 'd.v', text: `module driver(input wire x, output wire y);\n  a u_a(.x(x));\nendmodule\n` },
+      { path: 't.v', text: `module tb_cycle;\n  reg x;\n  driver dut(.x(x));\nendmodule\n` },
+    ]);
+    const analysis = analyzeModuleDependencies(index, { topHints: ['driver'] });
+    assert.deepEqual(analysis.stronglyConnected, [['a', 'b', 'c'], ['self']]);
+    assert.deepEqual(analysis.cycles, [['a', 'b', 'c'], ['self']]);
+    assert.equal(analysis.cyclesTruncated, false);
+    assert.deepEqual(analysis.unused, []);
+    const byName = new Map(analysis.nodes.map(node => [node.name, node]));
+    for (const name of ['a', 'b', 'c', 'self']) assert.equal(byName.get(name)!.cycle, true);
+    assert.equal(byName.get('driver')!.cycle, false);
+    assert.equal(byName.get('tb_cycle')!.tb, true);
+    assert.equal(analysis.edges.find(e => e.from === 'a' && e.to === 'b')!.cycle, true);
+    assert.equal(analysis.edges.find(e => e.from === 'self' && e.to === 'self')!.cycle, true);
+    assert.equal(analysis.edges.find(e => e.from === 'driver' && e.to === 'a')!.cycle, false);
+    assert.equal(analysis.edges.find(e => e.from === 'tb_cycle' && e.to === 'driver')!.external, false);
+
+    const rendered = renderDependencyDiagram(analysis);
+    assert.ok(rendered.inner.includes('marker-end="url(#dep-arrow-cycle)"'));
+    assert.ok(rendered.inner.includes('>环<'));
+    for (const node of rendered.layout.nodes) {
+      assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y));
+      assert.ok(node.x >= 0 && node.y >= 0);
+    }
+    for (const edge of rendered.layout.edges) {
+      assert.ok(edge.path.startsWith('M '));
+      assert.ok(Number.isFinite(edge.labelX) && Number.isFinite(edge.labelY));
+    }
+    const layoutNode = new Map(rendered.layout.nodes.map(node => [node.name, node]));
+    assert.equal(layoutNode.get('a')!.layer, layoutNode.get('b')!.layer);
+    assert.equal(layoutNode.get('b')!.layer, layoutNode.get('c')!.layer);
+    assert.ok(layoutNode.get('a')!.layer > layoutNode.get('driver')!.layer);
+
+    // Filters: only cycles, hide TB, hide external, name search.
+    const onlyCycles = filterDependencyGraph(analysis, { onlyCycles: true });
+    assert.deepEqual(onlyCycles.nodes.map(n => n.name), ['a', 'b', 'c', 'self']);
+    assert.deepEqual(onlyCycles.edges.map(e => `${e.from}->${e.to}`), ['a->b', 'b->c', 'c->a', 'self->self']);
+
+    const noTb = filterDependencyGraph(analysis, { hideTestbench: true });
+    assert.equal(noTb.nodes.some(n => n.tb), false);
+    assert.equal(noTb.edges.some(e => e.from === 'tb_cycle'), false);
+    assert.ok(noTb.nodes.some(n => n.name === 'driver'));
+
+    const searched = filterDependencyGraph(analysis, { search: 'DRIV' });
+    assert.deepEqual(searched.nodes.map(n => n.name), ['driver']);
+    assert.equal(searched.edges.length, 0);
+
+    const noExternal = filterDependencyGraph(analysis, { showExternal: false });
+    assert.equal(noExternal.nodes.some(n => n.external), false);
+
+    // Capped cycle enumeration marks truncation without hanging.
+    const capped = analyzeModuleDependencies(index, { maxCycles: 1 });
+    assert.equal(capped.cycles.length, 1);
+    assert.equal(capped.cyclesTruncated, true);
+    assert.equal(capped.counts.cycles, 1);
+  });
+
+  await test('dependency graph: duplicate module scan, SVG escaping, XML safety and empty graph', () => {
+    const sources = [
+      { path: 'a.v', text: `module dup;\nendmodule\nmodule helper;\n  ext u_ext();\nendmodule\n` },
+      { path: 'b.v', text: `module dup;\nendmodule\nmodule tb_x;\n  helper h();\nendmodule\n` },
+    ];
+    const duplicates = findDuplicateModuleDefinitions(sources);
+    assert.equal(duplicates.length, 1);
+    assert.equal(duplicates[0].name, 'dup');
+    assert.deepEqual(duplicates[0].definitions.map(d => [d.file, d.line]), [['a.v', 1], ['b.v', 1]]);
+    const analysis = analyzeModuleDependencies(buildProjectIndex(sources), {
+      topHints: ['helper'], sources,
+    });
+    assert.equal(analysis.duplicates.length, 1);
+    assert.equal(analysis.counts.duplicates, 1);
+    assert.equal(analysis.topName, 'helper');
+
+    const weirdName = `m<&>"'`;
+    const targetName = `t<&>"'`;
+    const sourceNode: DependencyNode = {
+      name: weirdName, external: false, tb: true, root: false, top: false, unused: true, cycle: true,
+      file: 'src<&>.v', line: 3, column: 1, fanIn: 1, fanOut: 1, instanceIn: 1, instanceOut: 2,
+      dependencies: [targetName], dependents: [],
+    };
+    const targetNode: DependencyNode = {
+      ...sourceNode,
+      name: targetName, external: true, tb: false, unused: false, cycle: false,
+      file: undefined, line: undefined, column: undefined, fanIn: 1, fanOut: 0, instanceIn: 2, instanceOut: 0,
+      dependencies: [], dependents: [weirdName],
+    };
+    const edge: DependencyEdge = {
+      from: weirdName, to: targetName, count: 2, external: true, cycle: true,
+      instances: [{ instance: `u<&>"'`, file: `f<&>.v`, line: 7 }],
+    };
+    const render = renderDependencyDiagram({ nodes: [sourceNode, targetNode], edges: [edge] });
+    assert.ok(!render.inner.includes('<&>'));
+    assert.ok(render.inner.includes('m&lt;&amp;&gt;&quot;&apos;'));
+    assert.ok(render.inner.includes('t&lt;&amp;&gt;&quot;&apos;'));
+    assert.ok(render.inner.includes('f&lt;&amp;&gt;.v:7'));
+    assert.ok(render.inner.includes('data-from="m&lt;&amp;&gt;&quot;&apos;"'));
+    assert.ok(render.inner.includes('stroke-dasharray="5 4"'));
+    assert.ok(render.inner.includes('>TB<'));
+    assert.ok(render.inner.includes('>未知<'));
+    assert.ok(render.inner.includes('>未用<'));
+    assert.ok(render.inner.includes('>环<'));
+
+    const empty = renderDependencyDiagram({ nodes: [], edges: [] });
+    assert.ok(empty.width > 0 && empty.height > 0);
+    assert.ok(empty.inner.includes('dep-empty-text'));
+    assert.ok(empty.inner.includes('没有可显示的模块依赖'));
   });
 
 
