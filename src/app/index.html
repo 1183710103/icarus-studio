@@ -51,6 +51,7 @@
     </div>
     <div class="toolbar-group">
       <button id="btn-locate-netlist" class="btn" title="在网表原理图中定位当前源码行或选区（也可在编辑器右键菜单使用）" disabled>定位网表</button>
+      <button id="btn-fsm" class="btn" title="查看项目中的有限状态机（FSM）状态图 (Ctrl+Alt+M)" disabled>状态机</button>
     </div>
   </header>
 
@@ -881,6 +882,38 @@
         <div id="wave-add-list" class="wave-add-list"></div>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="fsm-dialog" class="dialog fsm-dialog">
+    <div class="dialog-form fsm-dialog-form">
+      <div class="dialog-header">
+        <h2>状态机视图</h2>
+        <button type="button" class="icon-btn" id="fsm-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body fsm-dialog-body">
+        <div class="fsm-toolbar">
+          <label for="fsm-select">状态机</label>
+          <select id="fsm-select" class="select fsm-select" title="选择项目中的状态机（文件 / 模块.状态寄存器）"></select>
+          <span id="fsm-meta" class="fsm-meta"></span>
+          <span class="fsm-spacer"></span>
+          <button type="button" class="btn small" id="fsm-zoom-out" title="缩小状态图">缩小</button>
+          <button type="button" class="btn small" id="fsm-zoom-in" title="放大状态图">放大</button>
+          <button type="button" class="btn small" id="fsm-fit" title="适应窗口显示完整状态图">适应</button>
+        </div>
+        <div class="fsm-content">
+          <div id="fsm-canvas-wrap" class="fsm-canvas-wrap" title="滚轮缩放，按住拖动平移"></div>
+          <aside class="fsm-side">
+            <div id="fsm-summary" class="fsm-summary"></div>
+            <div id="fsm-side-list" class="fsm-side-list"></div>
+          </aside>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <span id="fsm-status" class="dialog-note"></span>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="fsm-ok">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

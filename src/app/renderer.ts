@@ -13,6 +13,8 @@ import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
 import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
 import { buildReplacePreview, replaceText, searchFiles, searchText, type ReplacePreview, type SearchMatch, type SearchOptions } from './search';
+import { extractFsmsFromFiles, type FsmMachine } from './fsm';
+import { escapeXml, renderFsmDiagram } from './fsm-view';
 import { formatTimePs, formatValue, type VcdData } from './vcd';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
@@ -305,6 +307,12 @@ let referenceComparison: ReferenceComparison | null = null;
 let referenceCompareAll = false;
 let searchMatches: SearchMatch[] = [];
 let recentProjects: string[] = [];
+let fsmMachines: FsmMachine[] = [];
+let fsmGlobalWarnings: string[] = [];
+let fsmSelectedIndex = 0;
+let fsmViewBox = { x: 0, y: 0, width: 1, height: 1 };
+let fsmBaseViewBox = { x: 0, y: 0, width: 1, height: 1 };
+let fsmOpenSeq = 0;
 
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
@@ -752,6 +760,7 @@ function renderFileTree(): void {
           const parentDir = sourceParentDir(node.relPath);
           showTreeMenu(event.clientX, event.clientY, [
             { label: '在同目录新建 Verilog 文件…', action: () => openNewFileDialog(parentDir) },
+            { label: '查看状态机（FSM）', action: () => { void openFsmDialog({ file: node.relPath }); } },
             { label: '重命名…', action: () => openRenameDialog(node.relPath, 'file') },
             { label: '删除文件', action: () => { void deleteTreeEntry(node.relPath, 'file'); } },
             { label: '刷新文件树', action: () => { void refreshProject(); } },
@@ -1715,6 +1724,335 @@ async function revealSearchMatch(match: SearchMatch): Promise<void> {
   editor.focus();
 }
 
+/* ------------------------------------------------------------------ */
+/* FSM viewer                                                          */
+/* ------------------------------------------------------------------ */
+
+function setFsmStatus(text: string, title = ''): void {
+  const status = $('fsm-status');
+  status.textContent = text;
+  status.title = title;
+}
+
+function fsmLineButton(file: string, line: number | undefined): HTMLButtonElement | null {
+  if (!line || line <= 0) return null;
+  const btn = el('button', 'fsm-line-btn', `行 ${line}`) as HTMLButtonElement;
+  btn.type = 'button';
+  btn.title = `跳转到源码 ${file}:${line}`;
+  btn.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    jumpFsmSource(file, line);
+  });
+  return btn;
+}
+
+function jumpFsmSource(file: string, line: number): void {
+  const dialog = $dialog('fsm-dialog');
+  if (dialog.open) dialog.close();
+  setView('code');
+  void openFile(file, { line: line > 0 ? line : 1 });
+}
+
+async function collectFsmSources(): Promise<{ file: string; text: string }[]> {
+  if (!project) return [];
+  const projectRef = project;
+  return Promise.all(projectRef.verilogFiles.map(async file => {
+    const doc = docs.get(file);
+    if (doc) return { file, text: doc.model.getValue() };
+    const cached = indexTexts.get(file);
+    if (cached !== undefined) return { file, text: cached };
+    try {
+      return { file, text: await api.readFile(file) };
+    } catch {
+      return { file, text: '' };
+    }
+  }));
+}
+
+function fsmSvgElement(): SVGSVGElement | null {
+  const wrap = $('fsm-canvas-wrap');
+  return wrap.querySelector('svg');
+}
+
+function applyFsmViewBox(): void {
+  const svg = fsmSvgElement();
+  if (!svg) return;
+  svg.setAttribute('viewBox', `${fsmViewBox.x} ${fsmViewBox.y} ${fsmViewBox.width} ${fsmViewBox.height}`);
+}
+
+function fitFsmView(): void {
+  if (!fsmSvgElement()) return;
+  fsmViewBox = { ...fsmBaseViewBox };
+  applyFsmViewBox();
+}
+
+function zoomFsmView(factor: number, clientX?: number, clientY?: number): void {
+  if (!fsmSvgElement() || fsmViewBox.width <= 0 || fsmViewBox.height <= 0) return;
+  const minW = fsmBaseViewBox.width * 0.2;
+  const maxW = fsmBaseViewBox.width * 5;
+  const newW = clamp(fsmViewBox.width * factor, minW, maxW);
+  const applied = newW / fsmViewBox.width;
+  if (Math.abs(applied - 1) < 0.0001) return;
+  const newH = fsmViewBox.height * applied;
+  const wrap = $('fsm-canvas-wrap');
+  const rect = wrap.getBoundingClientRect();
+  let anchorX = fsmViewBox.x + fsmViewBox.width / 2;
+  let anchorY = fsmViewBox.y + fsmViewBox.height / 2;
+  if (clientX !== undefined && clientY !== undefined && rect.width > 0 && rect.height > 0) {
+    const scale = Math.min(rect.width / fsmViewBox.width, rect.height / fsmViewBox.height);
+    if (scale > 0) {
+      const offsetX = (rect.width - fsmViewBox.width * scale) / 2;
+      const offsetY = (rect.height - fsmViewBox.height * scale) / 2;
+      anchorX = fsmViewBox.x + (clientX - rect.left - offsetX) / scale;
+      anchorY = fsmViewBox.y + (clientY - rect.top - offsetY) / scale;
+    }
+  }
+  fsmViewBox = {
+    x: anchorX - (anchorX - fsmViewBox.x) * applied,
+    y: anchorY - (anchorY - fsmViewBox.y) * applied,
+    width: newW,
+    height: newH,
+  };
+  applyFsmViewBox();
+}
+
+function renderFsmSummary(machine: FsmMachine): void {
+  const summary = $('fsm-summary');
+  summary.replaceChildren();
+  summary.append(el('div', 'fsm-summary-title', machine.name));
+  const fileRow = el('div', 'fsm-summary-row');
+  fileRow.append('文件：', machine.file, ' ');
+  const fileBtn = fsmLineButton(machine.file, machine.line);
+  if (fileBtn) fileRow.append(fileBtn);
+  summary.append(fileRow);
+  const addRow = (label: string, value: string): void => {
+    const row = el('div', 'fsm-summary-row');
+    row.append(`${label}：`, el('strong', '', value));
+    summary.append(row);
+  };
+  addRow('模块', machine.moduleName);
+  addRow('状态寄存器', machine.stateRegister);
+  addRow('位宽', machine.stateWidth ? `${machine.stateWidth} bit` : '未识别');
+  addRow('复位状态', machine.resetState ?? '未识别');
+  const transitionCount = machine.states.reduce((sum, st) => sum + st.transitions.length, 0);
+  addRow('状态 / 转移', `${machine.states.length} / ${transitionCount}`);
+  if (machine.warnings.length) {
+    const warn = el('div', 'fsm-summary-warnings');
+    warn.append('解析提示：');
+    for (const w of machine.warnings.slice(0, 10)) warn.append(el('div', '', `· ${w}`));
+    if (machine.warnings.length > 10) warn.append(el('div', '', `… 其余 ${machine.warnings.length - 10} 条见状态栏提示`));
+    summary.append(warn);
+  }
+}
+
+function renderFsmSide(machine: FsmMachine): void {
+  renderFsmSummary(machine);
+  const list = $('fsm-side-list');
+  list.replaceChildren();
+  if (!machine.states.length) {
+    list.append(el('div', 'fsm-side-empty', '未能从该模块解析出状态编码。\n请检查 case/if 分支或 parameter/localparam 状态声明。'));
+  }
+  for (const state of machine.states) {
+    const card = el('div', 'fsm-state-card' + (state.reset ? ' reset' : ''));
+    const head = el('div', 'fsm-state-head');
+    const name = el('span', 'fsm-state-name', state.name);
+    name.title = state.name;
+    head.append(name);
+    if (state.reset) head.append(el('span', 'fsm-badge reset', '复位'));
+    if (state.encoding) {
+      const enc = el('span', 'fsm-state-enc', state.encoding);
+      enc.title = `编码：${state.encoding}${state.value ? `（${state.value}）` : ''}`;
+      head.append(enc);
+    }
+    const stateLineBtn = fsmLineButton(machine.file, state.sourceLine);
+    if (stateLineBtn) head.append(stateLineBtn);
+    card.append(head);
+    if (state.outputs?.length) {
+      card.append(el('div', 'fsm-state-outputs', `输出：${state.outputs.join('；')}`));
+    }
+    if (state.transitions.length) {
+      const transList = el('div', 'fsm-trans-list');
+      for (const tr of state.transitions) {
+        const row = el('div', 'fsm-trans-row');
+        row.append(el('span', 'fsm-trans-arrow', '→'));
+        const main = el('span', 'fsm-trans-main');
+        main.append(el('span', 'fsm-trans-to', tr.to));
+        const condText = tr.condition === '' ? '无条件' : tr.condition === 'default' ? '默认' : tr.condition;
+        main.append(' ', el('span', 'fsm-trans-cond', `[${condText}]`));
+        if (tr.outputs?.length) {
+          main.append(el('span', 'fsm-trans-outputs', `输出：${tr.outputs.join('；')}`));
+        }
+        row.append(main);
+        const lineBtn = fsmLineButton(machine.file, tr.sourceLine);
+        if (lineBtn) row.append(lineBtn);
+        transList.append(row);
+      }
+      card.append(transList);
+    } else {
+      const none = el('div', 'fsm-trans-row');
+      none.append(el('span', 'fsm-trans-arrow', '·'), el('span', 'fsm-trans-main', '未解析到显式转移'));
+      card.append(none);
+    }
+    list.append(card);
+  }
+  const remainingWarnings = fsmGlobalWarnings.filter(w => !machine.warnings.some(mw => w.endsWith(mw)));
+  if (remainingWarnings.length) {
+    const warnCard = el('div', 'fsm-state-card');
+    warnCard.append(el('div', 'fsm-summary-warnings', `其他解析提示（${remainingWarnings.length} 条）：`));
+    for (const w of remainingWarnings.slice(0, 8)) warnCard.append(el('div', 'fsm-summary-row', `· ${w}`));
+    if (remainingWarnings.length > 8) warnCard.append(el('div', 'fsm-summary-row', `… 其余 ${remainingWarnings.length - 8} 条见状态栏提示`));
+    list.append(warnCard);
+  }
+}
+
+function renderFsmEmpty(message: string): void {
+  const wrap = $('fsm-canvas-wrap');
+  wrap.replaceChildren(el('div', 'fsm-canvas-empty', message));
+  $('fsm-meta').textContent = '';
+  const summary = $('fsm-summary');
+  summary.replaceChildren();
+  const list = $('fsm-side-list');
+  list.replaceChildren();
+  list.append(el('div', 'fsm-side-empty', message));
+  if (fsmGlobalWarnings.length) {
+    const warnCard = el('div', 'fsm-state-card');
+    warnCard.append(el('div', 'fsm-summary-warnings', `解析提示（${fsmGlobalWarnings.length} 条）：`));
+    for (const w of fsmGlobalWarnings.slice(0, 16)) warnCard.append(el('div', 'fsm-summary-row', `· ${w}`));
+    list.append(warnCard);
+  }
+  setFsmStatus(
+    `未发现状态机 · 解析提示 ${fsmGlobalWarnings.length} 条`,
+    fsmGlobalWarnings.join('\n'),
+  );
+}
+
+function renderFsmMachine(index: number): void {
+  if (!fsmMachines.length) {
+    renderFsmEmpty('未在当前项目中识别到有限状态机。\n请确认源码包含带有时钟 always 块与状态转移的 reg 状态寄存器。');
+    return;
+  }
+  const idx = clamp(Math.trunc(index), 0, fsmMachines.length - 1);
+  fsmSelectedIndex = idx;
+  const machine = fsmMachines[idx];
+  const select = $select('fsm-select');
+  select.value = String(idx);
+  const render = renderFsmDiagram(machine);
+  fsmBaseViewBox = { x: 0, y: 0, width: Math.max(1, render.width), height: Math.max(1, render.height) };
+  fsmViewBox = { ...fsmBaseViewBox };
+  const wrap = $('fsm-canvas-wrap');
+  wrap.innerHTML = `<svg id="fsm-svg" class="fsm-svg" viewBox="0 0 ${render.width} ${render.height}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="状态机 ${escapeXml(machine.name)} 状态图">${render.inner}</svg>`;
+  const transitionCount = machine.states.reduce((sum, st) => sum + st.transitions.length, 0);
+  $('fsm-meta').textContent = `${machine.moduleName}.${machine.stateRegister} · ${machine.states.length} 个状态 · ${transitionCount} 条转移`;
+  renderFsmSide(machine);
+  setFsmStatus(
+    `共 ${fsmMachines.length} 个状态机 · 解析提示 ${fsmGlobalWarnings.length} 条 · 点击右侧「行 N」跳转到源码`,
+    fsmGlobalWarnings.join('\n'),
+  );
+}
+
+async function openFsmDialog(opts: { file?: string } = {}): Promise<void> {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  const root = project.root;
+  const seq = ++fsmOpenSeq;
+  const dialog = $dialog('fsm-dialog');
+  if (!dialog.open) dialog.showModal();
+  setFsmStatus('正在解析项目中的状态机…');
+  $('fsm-canvas-wrap').replaceChildren(el('div', 'fsm-canvas-empty', '正在解析项目中的状态机…'));
+  $('fsm-meta').textContent = '';
+  $('fsm-summary').replaceChildren();
+  $('fsm-side-list').replaceChildren();
+  const files = await collectFsmSources();
+  if (seq !== fsmOpenSeq || !project || project.root !== root) return;
+  const result = extractFsmsFromFiles(files);
+  fsmMachines = result.machines;
+  fsmGlobalWarnings = result.warnings;
+  const select = $select('fsm-select');
+  select.replaceChildren();
+  if (!fsmMachines.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '（未发现状态机）';
+    select.append(opt);
+    select.disabled = true;
+    fsmSelectedIndex = 0;
+    renderFsmEmpty('未在当前项目中识别到有限状态机。\n支持 case(state) / casez / casex 与简单 if/else 状态机，需有带时钟 always 块和位宽大于 1 的状态寄存器。');
+    return;
+  }
+  select.disabled = false;
+  fsmMachines.forEach((machine, i) => {
+    const opt = document.createElement('option');
+    opt.value = String(i);
+    opt.textContent = `${machine.file} — ${machine.moduleName}.${machine.stateRegister}（${machine.states.length} 个状态）`;
+    select.append(opt);
+  });
+  let wanted = 0;
+  const preferred = opts.file ?? activePath ?? undefined;
+  if (preferred) {
+    const found = fsmMachines.findIndex(m => m.file === preferred);
+    if (found >= 0) wanted = found;
+  }
+  renderFsmMachine(wanted);
+}
+
+function bindFsmDialog(): void {
+  const close = () => $dialog('fsm-dialog').close();
+  $('fsm-close').addEventListener('click', close);
+  $('fsm-ok').addEventListener('click', close);
+  $select('fsm-select').addEventListener('change', () => {
+    renderFsmMachine(Number($select('fsm-select').value));
+  });
+  $('fsm-zoom-in').addEventListener('click', () => zoomFsmView(0.8));
+  $('fsm-zoom-out').addEventListener('click', () => zoomFsmView(1.25));
+  $('fsm-fit').addEventListener('click', fitFsmView);
+
+  const wrap = $('fsm-canvas-wrap');
+  let pan: { pointerId: number; startX: number; startY: number; viewX: number; viewY: number; scale: number } | null = null;
+  wrap.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !fsmSvgElement()) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || fsmViewBox.width <= 0 || fsmViewBox.height <= 0) return;
+    const scale = Math.min(rect.width / fsmViewBox.width, rect.height / fsmViewBox.height);
+    if (!(scale > 0)) return;
+    pan = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      viewX: fsmViewBox.x,
+      viewY: fsmViewBox.y,
+      scale,
+    };
+    wrap.setPointerCapture(event.pointerId);
+    wrap.classList.add('dragging');
+    event.preventDefault();
+  });
+  wrap.addEventListener('pointermove', event => {
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    const dx = (event.clientX - pan.startX) / pan.scale;
+    const dy = (event.clientY - pan.startY) / pan.scale;
+    fsmViewBox = { ...fsmViewBox, x: pan.viewX - dx, y: pan.viewY - dy };
+    applyFsmViewBox();
+  });
+  const endPan = (event: PointerEvent): void => {
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    pan = null;
+    wrap.classList.remove('dragging');
+    try { wrap.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+  };
+  wrap.addEventListener('pointerup', endPan);
+  wrap.addEventListener('pointercancel', endPan);
+  wrap.addEventListener('wheel', event => {
+    if (!fsmSvgElement()) return;
+    event.preventDefault();
+    const factor = Math.exp(clamp(event.deltaY, -600, 600) * 0.0012);
+    zoomFsmView(factor, event.clientX, event.clientY);
+  }, { passive: false });
+  wrap.addEventListener('dblclick', () => { if (fsmSvgElement()) fitFsmView(); });
+}
+
 async function runProjectSearch(): Promise<void> {
   if (!project) return;
   const query = $input('search-query').value;
@@ -1930,6 +2268,8 @@ function applyProject(next: ProjectData): void {
   if (regressionDialog?.open) regressionDialog.close();
   const searchDialog = document.getElementById('search-dialog') as HTMLDialogElement | null;
   if (searchDialog?.open) searchDialog.close();
+  const fsmDialog = document.getElementById('fsm-dialog') as HTMLDialogElement | null;
+  if (fsmDialog?.open) fsmDialog.close();
   const waveGroupsDialog = document.getElementById('wave-groups-dialog') as HTMLDialogElement | null;
   if (waveGroupsDialog?.open) waveGroupsDialog.close();
   const recoveryDialog = document.getElementById('recovery-dialog') as HTMLDialogElement | null;
@@ -2508,6 +2848,7 @@ function updateControls(): void {
   $button('btn-synth-settings').disabled = !hasProject || synthBusy || busy;
   $button('btn-view-netlist').disabled = !netlistController?.hasDesign();
   $button('btn-locate-netlist').disabled = !hasProject || !netlistController?.hasDesign() || !activePath;
+  $button('btn-fsm').disabled = !hasProject;
   $button('btn-run').disabled = !hasProject || busy || active;
   $button('btn-pause').disabled = simState !== 'running';
   $button('btn-continue').disabled = simState !== 'stopped';
@@ -3696,6 +4037,7 @@ function bindDialogs(): void {
   $('recovery-close').addEventListener('click', () => $dialog('recovery-dialog').close());
   $('recovery-ok').addEventListener('click', () => $dialog('recovery-dialog').close());
   $('recovery-clear-all').addEventListener('click', clearAllAutosave);
+  bindFsmDialog();
 }
 
 function renderRecentProjects(): void {
@@ -3765,6 +4107,7 @@ function bindToolbar(): void {
   $button('btn-view-code').onclick = () => setView('code');
   $button('btn-view-netlist').onclick = () => { if (netlistController?.hasDesign()) setView('netlist'); };
   $button('btn-locate-netlist').onclick = () => { locateCurrentSourceInNetlist(); };
+  $button('btn-fsm').onclick = () => { void openFsmDialog({ file: activePath ?? undefined }); };
   $button('btn-run').onclick = () => { void runSim(); };
   $button('btn-pause').onclick = () => { void pauseSim(); };
   $button('btn-continue').onclick = () => { void continueSim(); };
@@ -3867,6 +4210,14 @@ function bindEditor(): void {
     precondition: 'editorTextFocus',
     run: () => { locateCurrentSourceInNetlist(); },
   });
+  editor.addAction({
+    id: 'ivstudio.openFsmViewer',
+    label: '查看状态机（FSM）',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.4,
+    precondition: 'editorTextFocus',
+    run: () => { void openFsmDialog({ file: activePath ?? undefined }); },
+  });
   editor.onDidChangeCursorPosition(() => updateCursorStatus());
   editor.onMouseDown(event => {
     const type = event.target.type;
@@ -3896,6 +4247,11 @@ function bindKeyboard(): void {
     if (ctrl && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'o') {
       event.preventDefault();
       void openProjectFlow();
+      return;
+    }
+    if (ctrl && event.altKey && !event.shiftKey && event.key.toLowerCase() === 'm') {
+      event.preventDefault();
+      if (!event.repeat) void openFsmDialog({ file: activePath ?? undefined });
       return;
     }
     if (event.key === 'F5' && !event.shiftKey) {
