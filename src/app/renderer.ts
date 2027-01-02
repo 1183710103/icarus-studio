@@ -5,8 +5,9 @@
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';
 import './style.css';
 import type {
-  AppInfo, BreakpointInput, BufferInput, Diagnostic, FileNode, PortInfo, ProjectConfig,
+  AppInfo, BreakpointInput, BufferInput, CallStackFrame, Diagnostic, FileNode, PortInfo, ProjectConfig,
   ProjectData, RegressionResult, SimEvent, SimState, SimTree, StopInfo, SynthResult, TimingSettings,
+  WatchpointInput,
 } from './protocol';
 import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
@@ -305,6 +306,8 @@ interface BreakpointMeta {
 }
 let breakpoints = new Map<string, Map<number, BreakpointMeta>>();
 let editingBreakpoint: { file: string; line: number } | null = null;
+let watchpointList: WatchpointInput[] = [];
+let editingWatchpoint: string | null = null;
 const collapsedDirs = new Set<string>();
 const collapsedModules = new Set<string>();
 let sidebarMode: 'files' | 'modules' = 'files';
@@ -317,6 +320,8 @@ let signalValues = new Map<string, string | null>();
 let signalFilter = '';
 let selectedVar: VarNode | null = null;
 let watchNames: string[] = [];
+let clockSignal = '';
+let clockEdge: 'posedge' | 'negedge' | 'any' = 'posedge';
 let currentStop: StopInfo | null = null;
 let synthBusy = false;
 let synthDiagnostics: Diagnostic[] = [];
@@ -1010,7 +1015,11 @@ function scheduleDebugPersist(): void {
     if (!project || project.root !== root) return;
     void api.saveConfig({
       ...project.config,
-      debug: { breakpoints: allBreakpoints(), watches: [...watchNames] },
+      debug: {
+        breakpoints: allBreakpoints(),
+        watches: [...watchNames],
+        watchpoints: watchpointList.map(wp => ({ name: wp.name, ...(wp.condition ? { condition: wp.condition } : {}) })),
+      },
     }).catch(() => undefined);
   }, 180);
 }
@@ -1071,6 +1080,110 @@ async function submitBreakpointDialog(event: Event): Promise<void> {
   $dialog('bp-dialog').close();
   persistBreakpoints();
   showToast(condition || logMessage ? '断点已更新' : '已恢复为普通断点', 'success');
+}
+
+function renderWatchpointList(): void {
+  const section = $('wp-section');
+  section.replaceChildren();
+  if (!watchpointList.length) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  section.append(el('div', 'watch-title', `观察点 (${watchpointList.length})`));
+  for (const wp of watchpointList) {
+    const row = el('div', 'wp-row');
+    const label = el('span', 'wp-name', wp.name);
+    label.title = `${wp.name}（信号值变化时暂停）`;
+    row.append(label);
+    if (wp.condition) {
+      const badge = el('span', 'bp-badge cond', '条件');
+      badge.title = wp.condition;
+      row.append(badge);
+    }
+    const edit = el('button', 'bp-icon', '✎') as HTMLButtonElement;
+    edit.type = 'button';
+    edit.title = '编辑观察点条件';
+    edit.onclick = (event) => { event.stopPropagation(); openWatchpointDialog(wp.name); };
+    const remove = el('button', 'bp-icon', '×') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.title = '删除观察点';
+    remove.onclick = (event) => { event.stopPropagation(); removeWatchpoint(wp.name); };
+    row.append(edit, remove);
+    section.append(row);
+  }
+}
+
+function persistWatchpoints(): void {
+  renderWatchpointList();
+  updateDetailButtons();
+  void api.setWatchpoints(watchpointList.map(wp => ({
+    name: wp.name,
+    ...(wp.condition ? { condition: wp.condition } : {}),
+  }))).catch(() => undefined);
+  scheduleDebugPersist();
+}
+
+function toggleWatchpoint(name: string): void {
+  const index = watchpointList.findIndex(wp => wp.name === name);
+  if (index >= 0) {
+    watchpointList.splice(index, 1);
+    if (editingWatchpoint === name && $dialog('wp-dialog').open) {
+      $dialog('wp-dialog').close();
+      editingWatchpoint = null;
+    }
+    persistWatchpoints();
+    showToast(`已删除观察点 ${name}`, 'success');
+  } else {
+    watchpointList.push({ name });
+    persistWatchpoints();
+    showToast(`已添加观察点 ${name}`, 'success');
+  }
+}
+
+function openWatchpointDialog(name: string): void {
+  if (!watchpointList.some(wp => wp.name === name)) return;
+  editingWatchpoint = name;
+  const wp = watchpointList.find(item => item.name === name);
+  $('wp-name').textContent = name;
+  $input('wp-condition').value = wp?.condition ?? '';
+  $('wp-error').textContent = '';
+  $dialog('wp-dialog').showModal();
+  $input('wp-condition').focus();
+}
+
+function removeWatchpoint(name: string): void {
+  const index = watchpointList.findIndex(wp => wp.name === name);
+  if (index >= 0) watchpointList.splice(index, 1);
+  if (editingWatchpoint === name && $dialog('wp-dialog').open) {
+    $dialog('wp-dialog').close();
+    editingWatchpoint = null;
+  }
+  persistWatchpoints();
+}
+
+async function submitWatchpointDialog(event: Event): Promise<void> {
+  event.preventDefault();
+  if (!editingWatchpoint) return;
+  const err = $('wp-error');
+  err.textContent = '';
+  const condition = $input('wp-condition').value.trim();
+  if (condition) {
+    const check = evaluateBreakpointCondition(condition, () => ({ bits: '0'.repeat(256), width: 256 }));
+    if (!check.ok) {
+      err.textContent = `条件表达式错误：${check.error ?? '语法无效'}`;
+      return;
+    }
+  }
+  const wp = watchpointList.find(item => item.name === editingWatchpoint);
+  if (wp) {
+    if (condition) wp.condition = condition;
+    else delete wp.condition;
+  }
+  editingWatchpoint = null;
+  $dialog('wp-dialog').close();
+  persistWatchpoints();
+  showToast(condition ? '观察点条件已更新' : '已恢复为普通观察点', 'success');
 }
 
 function refreshExecDecoration(): void {
@@ -1524,6 +1637,7 @@ function applyProject(next: ProjectData): void {
   }
   editingBreakpoint = null;
   renderBreakpointList();
+  renderWatchpointList();
   referenceVcd = null;
   referenceComparison = null;
   waveView?.setReferenceData(null);
@@ -1542,6 +1656,12 @@ function applyProject(next: ProjectData): void {
   if (searchStatusEl) searchStatusEl.textContent = '输入查找内容后点击「搜索」或按回车。';
   clearReplacePreview();
   watchNames = [...(next.config.debug?.watches ?? [])];
+  watchpointList = (next.config.debug?.watchpoints ?? []).map(wp => ({
+    name: wp.name,
+    ...(wp.condition ? { condition: wp.condition } : {}),
+  }));
+  editingWatchpoint = null;
+  clockSignal = '';
   collapsedDirs.clear();
   $('welcome').hidden = false;
   resetRuntimeUi();
@@ -1818,14 +1938,42 @@ const STATE_LABELS: Record<SimState, string> = {
   stopped: '已暂停', exited: '已结束', error: '错误',
 };
 
-function stopReasonLabel(reason: string): string {
+function stopReasonLabel(reason: string, detail?: string): string {
   switch (reason) {
     case 'breakpoint': return '断点';
     case 'step': return '单步';
     case 'pause': return '暂停';
     case 'stop': return '$stop';
-    default: return reason;
+    case 'watchpoint': return detail ? `观察点 ${detail}` : '观察点';
+    case 'cycle': return detail ? `时钟沿 ${detail}` : '时钟沿';
+    default: return detail ? `${reason} ${detail}` : reason;
   }
+}
+
+function refreshClockOptions(): void {
+  const select = $select('clock-select');
+  const vars = collectAllVars(simTreeRoots)
+    .filter(v => v.width === 1)
+    .slice()
+    .sort((a, b) => a.fullName.localeCompare(b.fullName));
+  select.replaceChildren();
+  for (const v of vars) {
+    const option = document.createElement('option');
+    option.value = v.fullName;
+    option.textContent = v.fullName;
+    select.append(option);
+  }
+  if (clockSignal && !vars.some(v => v.fullName === clockSignal)) clockSignal = '';
+  if (!clockSignal && vars.length) {
+    const preferred = vars.find(v => /(^|\.)(clk|clock)$/i.test(v.fullName))
+      ?? vars.find(v => /clk|clock/i.test(v.fullName))
+      ?? vars[0];
+    if (preferred) clockSignal = preferred.fullName;
+  }
+  if (clockSignal) select.value = clockSignal;
+  select.disabled = !treeLoaded || !vars.length;
+  $select('clock-edge').value = clockEdge;
+  $select('clock-edge').disabled = !treeLoaded || !vars.length;
 }
 
 function updateControls(): void {
@@ -1845,6 +1993,9 @@ function updateControls(): void {
   $button('btn-step').disabled = simState !== 'stopped';
   $button('btn-step-into').disabled = simState !== 'stopped';
   $button('btn-step-out').disabled = simState !== 'stopped';
+  $button('btn-step-cycle').disabled = simState !== 'stopped' || !clockSignal;
+  $select('clock-select').disabled = !treeLoaded || !clockSignal;
+  $select('clock-edge').disabled = !treeLoaded || !clockSignal;
   $button('btn-stop').disabled = !active;
   $button('btn-new-file').disabled = !hasProject;
   $button('btn-refresh').disabled = !hasProject;
@@ -1925,6 +2076,10 @@ async function launchSimulation(
   try {
     res = await api.startSim({
       buffers: collectBuffers(), breakpoints: allBreakpoints(),
+      watchpoints: watchpointList.map(wp => ({
+        name: wp.name,
+        ...(wp.condition ? { condition: wp.condition } : {}),
+      })),
       topOverride: overrides.topOverride, extraSources: overrides.extraSources,
     });
   } catch (error) {
@@ -2001,6 +2156,26 @@ async function stepSim(mode: 'over' | 'into' | 'out' = 'into'): Promise<void> {
   try { await api.stepSim(mode); } catch (error) { showToast(`单步失败：${errorText(error)}`, 'error'); }
 }
 
+async function stepCycle(signalOverride?: string): Promise<void> {
+  if (simState !== 'stopped') {
+    showToast('请先暂停仿真再按时钟周期步进', 'error');
+    return;
+  }
+  const signal = (signalOverride ?? clockSignal).trim();
+  if (!signal) {
+    showToast('请先选择 1 位时钟信号（右侧信号树或顶部周期步进下拉框）', 'error');
+    return;
+  }
+  clockSignal = signal;
+  const select = $select('clock-select');
+  if ([...select.options].some(option => option.value === signal)) select.value = signal;
+  try {
+    await api.stepCycle(signal, clockEdge, 1);
+  } catch (error) {
+    showToast(`周期步进失败：${errorText(error)}`, 'error');
+  }
+}
+
 async function refreshCallStack(): Promise<void> {
   const section = $('stack-section');
   if (simState !== 'stopped') {
@@ -2008,7 +2183,7 @@ async function refreshCallStack(): Promise<void> {
     section.hidden = true;
     return;
   }
-  let frames: string[] = [];
+  let frames: CallStackFrame[] = [];
   try { frames = await api.getCallStack(); } catch { frames = []; }
   if (simState !== 'stopped') return;
   section.replaceChildren();
@@ -2018,10 +2193,19 @@ async function refreshCallStack(): Promise<void> {
   }
   section.hidden = false;
   section.append(el('div', 'watch-title', '调用栈'));
-  frames.forEach((name, index) => {
+  frames.forEach((frame, index) => {
     const row = el('div', 'stack-row' + (index === frames.length - 1 ? ' current' : ''));
+    const location = frame.file && frame.line > 0 ? `${basename(frame.file)}:${frame.line}` : '';
+    row.title = frame.file ? `${frame.file}:${frame.line}（点击跳转）` : '当前位置';
     row.append(el('span', 'stack-index', `#${index}`));
-    row.append(el('span', 'stack-name', name || '（模块/语句块）'));
+    row.append(el('span', 'stack-name', frame.scope || '（模块/语句块）'));
+    if (location) row.append(el('span', 'stack-loc', location));
+    if (frame.file && frame.line > 0) {
+      const file = frame.file;
+      const line = frame.line;
+      row.classList.add('clickable');
+      row.onclick = () => { void openFile(file, { line }); };
+    }
     section.append(row);
   });
 }
@@ -2036,7 +2220,7 @@ async function handleStopEvent(stop: StopInfo): Promise<void> {
   simState = 'stopped';
   const where = stop.file ? `${stop.file}:${stop.line}` : '';
   lastSimTime = stop.time;
-  updateSimStatus(`仿真已暂停（${stopReasonLabel(stop.reason)}）${where ? ' ' + where : ''}`);
+  updateSimStatus(`仿真已暂停（${stopReasonLabel(stop.reason, stop.detail)}）${where ? ' ' + where : ''}`);
   updateControls();
   updateSimTimeLabel();
   if (stop.file) {
@@ -2192,6 +2376,7 @@ async function ensureTree(): Promise<void> {
   buildSignalTree(raw);
   treeLoaded = true;
   $input('signal-filter').disabled = false;
+  refreshClockOptions();
   renderSignalTree();
   updateControls();
 }
@@ -2419,6 +2604,14 @@ function updateDetailButtons(): void {
   $button('btn-force').disabled = !stopped;
   $button('btn-release').disabled = !stopped;
   $button('btn-watch').textContent = watchNames.includes(selectedVar.fullName) ? '取消观察' : '观察';
+  const watched = watchpointList.some(wp => wp.name === selectedVar!.fullName);
+  $button('btn-watchpoint').textContent = watched ? '移除观察点' : '添加观察点';
+  $button('btn-watchpoint').title = '信号值变化时暂停仿真（可在观察点列表中编辑条件）';
+  const isClock = selectedVar.width === 1;
+  $button('btn-edge-step').disabled = !stopped || !isClock;
+  $button('btn-edge-step').title = isClock
+    ? `以 ${selectedVar.fullName} 作为时钟，运行到下一个所选跳变沿`
+    : '只有 1 位信号可以作为时钟周期步进';
   $button('btn-wave').disabled = !waveView?.hasData();
 }
 
@@ -2949,6 +3142,16 @@ function bindDialogs(): void {
     showToast('已删除断点', 'success');
   });
 
+  $('wp-close').addEventListener('click', () => $dialog('wp-dialog').close());
+  $('wp-cancel').addEventListener('click', () => $dialog('wp-dialog').close());
+  $('wp-form').addEventListener('submit', event => { void submitWatchpointDialog(event); });
+  $('wp-delete').addEventListener('click', () => {
+    if (!editingWatchpoint) return;
+    removeWatchpoint(editingWatchpoint);
+    $dialog('wp-dialog').close();
+    showToast('已删除观察点', 'success');
+  });
+
   $('rename-close').addEventListener('click', () => $dialog('rename-dialog').close());
   $('rename-cancel').addEventListener('click', () => $dialog('rename-dialog').close());
   $('rename-form').addEventListener('submit', event => { void submitRenameDialog(event); });
@@ -3023,6 +3226,15 @@ function bindToolbar(): void {
   $button('btn-step').onclick = () => { void stepSim('over'); };
   $button('btn-step-into').onclick = () => { void stepSim('into'); };
   $button('btn-step-out').onclick = () => { void stepSim('out'); };
+  $button('btn-step-cycle').onclick = () => { void stepCycle(); };
+  $select('clock-select').onchange = () => {
+    clockSignal = $select('clock-select').value;
+    updateControls();
+  };
+  $select('clock-edge').onchange = () => {
+    const value = $select('clock-edge').value;
+    clockEdge = value === 'negedge' || value === 'any' ? value : 'posedge';
+  };
   $button('btn-stop').onclick = () => { void stopSim(); };
   $select('top-select').onchange = () => { void changeTop($select('top-select').value); };
   $button('btn-new-file').onclick = () => openNewFileDialog();
@@ -3072,6 +3284,8 @@ function bindToolbar(): void {
   $button('btn-force').onclick = () => { void doSetSignal('force'); };
   $button('btn-release').onclick = () => { void doReleaseSignal(); };
   $button('btn-watch').onclick = () => { if (selectedVar) toggleWatch(selectedVar.fullName); };
+  $button('btn-watchpoint').onclick = () => { if (selectedVar) toggleWatchpoint(selectedVar.fullName); };
+  $button('btn-edge-step').onclick = () => { if (selectedVar) void stepCycle(selectedVar.fullName); };
   $button('btn-wave').onclick = () => { if (selectedVar) addSignalToWave(selectedVar.fullName); };
 }
 
@@ -3148,7 +3362,9 @@ function bindKeyboard(): void {
     }
     if (event.key === 'F10') {
       event.preventDefault();
-      if (!event.repeat && simState === 'stopped') void stepSim('over');
+      if (event.repeat || simState !== 'stopped') return;
+      if (event.shiftKey) void stepCycle();
+      else void stepSim('over');
       return;
     }
     if (event.key === 'F11') {

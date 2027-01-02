@@ -5,7 +5,7 @@
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { BreakpointInput, DebugSettings, FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings } from './protocol';
+import type { BreakpointInput, DebugSettings, FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings, WatchpointInput } from './protocol';
 
 export const CONFIG_FILE = 'ivstudio.json';
 const SKIP_DIRS = new Set([
@@ -106,7 +106,29 @@ function normalizeDebug(raw: unknown): DebugSettings {
       breakpoints.push({ file, line, ...(condition ? { condition } : {}), ...(logMessage ? { logMessage } : {}) });
     }
   }
-  return { breakpoints, watches: stringArray(input.watches) };
+  const watchpoints: WatchpointInput[] = [];
+  const seenWp = new Set<string>();
+  if (Array.isArray(input.watchpoints)) {
+    for (const item of input.watchpoints) {
+      let name = '';
+      let condition: string | undefined;
+      if (typeof item === 'string') {
+        name = item.trim();
+      } else if (item && typeof item === 'object') {
+        const wp = item as Record<string, unknown>;
+        name = typeof wp.name === 'string' ? wp.name.trim() : '';
+        condition = typeof wp.condition === 'string' && wp.condition.trim() ? wp.condition.trim() : undefined;
+      }
+      if (!name || seenWp.has(name)) continue;
+      seenWp.add(name);
+      watchpoints.push({ name, ...(condition ? { condition } : {}) });
+    }
+  }
+  return {
+    breakpoints,
+    watches: stringArray(input.watches),
+    ...(watchpoints.length ? { watchpoints } : {}),
+  };
 }
 
 function stringArray(value: unknown): string[] {

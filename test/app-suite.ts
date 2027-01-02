@@ -751,6 +751,39 @@ b11111111 "
     assert.deepEqual(buildModuleHierarchy(multi.modules.values(), ['beta']).designRoots.map(node => node.moduleName), ['alpha', 'beta']);
   });
 
+  await test('project debug config normalizes watchpoints and keeps legacy string watches', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-wp-'));
+    try {
+      await writeFile(path.join(dir, 'a.v'), 'module a; reg x; endmodule\n');
+      await writeFile(path.join(dir, 'ivstudio.json'), JSON.stringify({
+        debug: {
+          watches: ['a.x', ' a.x ', ''],
+          watchpoints: [
+            'tb.a',
+            { name: ' tb.b ', condition: ' x == 1 ' },
+            { name: 'tb.a', condition: 'ignored duplicate' },
+            { name: '', condition: 'x' },
+            null,
+          ],
+        },
+      }));
+      const project = await loadProject(dir);
+      assert.deepEqual(project.config.debug.watches, ['a.x']);
+      assert.deepEqual(project.config.debug.watchpoints, [
+        { name: 'tb.a' },
+        { name: 'tb.b', condition: 'x == 1' },
+      ]);
+      await saveProjectConfig(dir, {
+        ...project.config,
+        debug: { ...project.config.debug, watchpoints: [{ name: 'tb.b', condition: 'y == 2' }] },
+      }, project.verilogFiles, project.modules);
+      const reloaded = await loadProject(dir);
+      assert.deepEqual(reloaded.config.debug.watchpoints, [{ name: 'tb.b', condition: 'y == 2' }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('project rename/delete files update disk, config file order and guard paths', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-fs-'));
     try {

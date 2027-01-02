@@ -41,6 +41,13 @@
       <button id="btn-step" class="btn" title="步过：执行当前行，不进入被调用函数/任务 (F10)" disabled>步过</button>
       <button id="btn-step-into" class="btn" title="步入：进入被调用函数/任务 (F11)" disabled>步入</button>
       <button id="btn-step-out" class="btn" title="跳出：执行到当前函数/任务返回 (Shift+F11)" disabled>跳出</button>
+      <button id="btn-step-cycle" class="btn" title="周期步进：运行到所选 1 位时钟信号的下一个跳变沿 (Shift+F10)" disabled>周期步进</button>
+      <select id="clock-select" class="select clock-select" title="周期步进使用的时钟信号" disabled></select>
+      <select id="clock-edge" class="select clock-select" title="周期步进等待的时钟沿" disabled>
+        <option value="posedge">上升沿</option>
+        <option value="negedge">下降沿</option>
+        <option value="any">任意沿</option>
+      </select>
       <button id="btn-stop" class="btn danger" title="停止仿真 (Shift+F5)" disabled>停止</button>
     </div>
     <div class="toolbar-sep"></div>
@@ -196,6 +203,7 @@
       </div>
       <div class="stack-section" id="stack-section" hidden></div>
       <div class="watch-section" id="watch-section" hidden></div>
+      <div class="wp-section" id="wp-section" hidden></div>
       <div class="bp-section" id="bp-section" hidden></div>
       <div class="signals-toolbar">
         <input id="signal-filter" class="text-input" placeholder="筛选信号名…" spellcheck="false" autocomplete="off" disabled>
@@ -217,6 +225,8 @@
             <button id="btn-force" class="btn small">强制</button>
             <button id="btn-release" class="btn small">释放</button>
             <button id="btn-watch" class="btn small ghost">观察</button>
+            <button id="btn-watchpoint" class="btn small ghost" title="信号值变化时暂停仿真（可在观察点列表中编辑条件）">添加观察点</button>
+            <button id="btn-edge-step" class="btn small ghost" title="以当前 1 位信号作为时钟，运行到下一个所选跳变沿">下一时钟沿</button>
             <button id="btn-wave" class="btn small ghost">添加到波形</button>
           </div>
           <div id="detail-error" class="detail-error"></div>
@@ -588,6 +598,30 @@
         <button type="button" class="btn" id="bp-delete">删除断点</button>
         <span class="dialog-spacer"></span>
         <button type="button" class="btn" id="bp-cancel">取消</button>
+        <button type="submit" class="btn primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="wp-dialog" class="dialog small-dialog">
+    <form id="wp-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>编辑观察点</h2>
+        <button type="button" class="icon-btn" id="wp-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="wp-name" class="dialog-note mono"></div>
+        <label class="field">
+          <span class="field-label">条件（可空；信号变化且条件满足时才暂停）</span>
+          <input id="wp-condition" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="如 count == 8'hFF 或 state != 0">
+        </label>
+        <div class="dialog-note">条件表达式语法与断点相同，支持比较、逻辑、算术、位运算、位选/切片、括号及 $signed/$unsigned/$clog2；条件为假时自动继续运行。留空表示信号值一变化就暂停。</div>
+        <div id="wp-error" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="wp-delete">删除观察点</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="wp-cancel">取消</button>
         <button type="submit" class="btn primary">保存</button>
       </div>
     </form>

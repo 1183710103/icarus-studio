@@ -1,0 +1,756 @@
+diff --git a/vvp/debug.cc b/vvp/debug.cc
+index bc1b960..74f2f85 100644
+--- a/vvp/debug.cc
++++ b/vvp/debug.cc
+@@ -24,7 +24,13 @@
+  *     STEP | STEPI                   -> OK, stop at next statement (step into)
+  *     STEPO                          -> OK, step over called functions
+  *     STEPU                          -> OK, step out of current function/block
+- *     STACK                          -> STACK\t<root scope>\t...\t<current scope>
++ *     STACK                          -> STACK\t<scope>\t<file_idx>\t<line> ...
++ *     WATCH <full_name>              -> OK, stop when the signal changes
++ *     UNWATCH <full_name>            -> OK
++ *     CLEARWATCH                     -> OK
++ *     LISTWATCH                      -> WATCH\t<full_name> ... END
++ *     STEPCYCLE <name> <edge> [n]    -> OK, stop at next N clock edges
++ *                                       (edge = posedge | negedge | any)
+  *     PAUSE                          -> ERR while not running
+  *     QUIT                           -> OK, terminate vvp
+  *
+@@ -33,8 +39,9 @@
+  *     STOP\tpause\t<file_idx>\t<line>\t<time> and enters command mode.
+  *
+  *   On stop:
+- *     STOP\t<reason>\t<file_idx>\t<line>\t<time>
+- *     reason is one of: breakpoint, step, pause, stop ($stop)
++ *     STOP\t<reason>\t<file_idx>\t<line>\t<time>[\t<detail>]
++ *     reason is one of: breakpoint, step, pause, stop ($stop),
++ *     watchpoint (detail = signal name), cycle (detail = clock name)
+  *
+  *   On normal simulation end:
+  *     EXIT\t<time>
+@@ -53,6 +60,8 @@
+ # include <map>
+ # include <set>
+ # include <vector>
++# include <sstream>
++# include <cstdint>
+ 
+ # ifdef _WIN32
+ #  include <winsock2.h>
+@@ -79,6 +88,15 @@ using namespace std;
+ 
+ namespace {
+ 
++// Run public VPI API in read/write sync mode while stopped/in command mode.
++struct VpiModeGuard {
++      vpi_mode_t saved;
++      VpiModeGuard() : saved(vpi_mode_flag) {
++	    vpi_mode_flag = VPI_MODE_RWSYNC;
++      }
++      ~VpiModeGuard() { vpi_mode_flag = saved; }
++};
++
+ int configured_port = 0;
+ dbg_socket_t listen_fd = DBG_INVALID_SOCKET;
+ dbg_socket_t client_fd = DBG_INVALID_SOCKET;
+@@ -95,16 +113,21 @@ set<pair<int, int> > breakpoints;
+ bool cur_loc_valid = false;
+ int cur_file = -1;
+ int cur_line = -1;
++// Instruction address (cp) of the last source marker. Icarus emits one
++// %file_line marker per statement; using the code address lets us suppress
++// duplicate stops on a multi-statement line while still re-triggering on the
++// next loop iteration (which jumps back to a lower/equal address).
++bool cur_cp_valid = false;
++uintptr_t cur_cp = 0;
+ 
+ // Stepping state.
+ bool step_pending = false;
+ // After resuming from a stop at a source location, ignore breakpoints at
+-// that same location for the immediately following statement markers.
+-// (Icarus emits one marker per statement; several statements can share a
+-// source line.)
++// that same location while sequential statements advance on the same line.
+ bool skip_valid = false;
+ int skip_file = -1;
+ int skip_line = -1;
++uintptr_t skip_cp_max = 0;
+ // If STEP was requested while handling a PAUSE inside of_FILE_LINE, do not
+ // consume the step at the very same marker; wait for the next one.
+ bool step_deferred = false;
+@@ -112,10 +135,167 @@ bool step_deferred = false;
+ int step_mode = 0;
+ int step_base_depth = 1;
+ int cur_depth = 0;
+-vector<string> cur_stack;
++// Location/address where the current step started (to skip same-line
++// statements in one step, except when control loops back).
++bool step_start_valid = false;
++int step_start_file = -1;
++int step_start_line = -1;
++int step_start_depth = 0;
++uintptr_t step_start_cp_max = 0;
++vector<vthread_frame> cur_stack;
+ 
+ map<string, vpiHandle> signal_map;
+ 
++// Data breakpoints (watchpoints). Each watched signal gets a VPI value
++// change callback; callbacks only enqueue a stop request, which is consumed
++// at the next safe point in the scheduler/line hook.
++struct Watchpoint {
++      string name;
++      vpiHandle handle;
++      vpiHandle cb;
++};
++
++map<string, Watchpoint*> watchpoints;
++set<string> pending_watch_names;
++
++// One-shot clock edge step. Registered on demand by STEPCYCLE.
++struct CycleWatch {
++      string name;
++      vpiHandle handle;
++      vpiHandle cb;
++      int edge;          // 1 = posedge, 2 = negedge, 3 = any
++      int remaining;
++      string last_bits;
++      bool active;
++};
++
++CycleWatch* cycle_watch = 0;
++bool pending_cycle_stop = false;
++
++int file_index_for_path(const string&path)
++{
++      if (path.empty()) return -1;
++      for (size_t i = 0; i < file_names.size(); i += 1) {
++	    const char*name = file_names[i];
++	    if (name && path == name) return (int)i;
++      }
++      // Fall back to a unique basename match (paths may be normalized
++      // differently by the compiler and VPI).
++      size_t slash = path.find_last_of("/\\");
++      string base = slash == string::npos ? path : path.substr(slash + 1);
++      int found = -1;
++      for (size_t i = 0; i < file_names.size(); i += 1) {
++	    const char*name = file_names[i];
++	    if (!name) continue;
++	    string n(name);
++	    size_t nslash = n.find_last_of("/\\");
++	    string nbase = nslash == string::npos ? n : n.substr(nslash + 1);
++	    if (nbase == base) {
++		  if (found >= 0) return -1;
++		  found = (int)i;
++	    }
++      }
++      return found;
++}
++
++string read_signal_bits(vpiHandle h)
++{
++      s_vpi_value v;
++      v.format = vpiBinStrVal;
++      vpi_get_value(h, &v);
++      return v.value.str ? string(v.value.str) : string();
++}
++
++PLI_INT32 watch_value_cb(p_cb_data data)
++{
++      Watchpoint*wp = data ? (Watchpoint*)(void*)data->user_data : 0;
++      if (!wp || !client_connected || state != ST_RUN) return 0;
++      pending_watch_names.insert(wp->name);
++      return 0;
++}
++
++PLI_INT32 cycle_value_cb(p_cb_data data)
++{
++      CycleWatch*cw = data ? (CycleWatch*)(void*)data->user_data : 0;
++      if (!cw || !cw->active) return 0;
++      string bits = read_signal_bits(cw->handle);
++      if (state != ST_RUN) {
++	    cw->last_bits = bits;
++	    return 0;
++      }
++      char prev = cw->last_bits.empty() ? 'x' : cw->last_bits[cw->last_bits.size() - 1];
++      char cur = bits.empty() ? 'x' : bits[bits.size() - 1];
++      bool edge = false;
++      if (cw->edge == 1) edge = (prev != '1' && cur == '1');
++      else if (cw->edge == 2) edge = (prev != '0' && cur == '0');
++      else edge = (prev != cur);
++      cw->last_bits = bits;
++      if (edge) {
++	    cw->remaining -= 1;
++	    if (cw->remaining <= 0) {
++		  cw->active = false;
++		  pending_cycle_stop = true;
++	    }
++      }
++      return 0;
++}
++
++vpiHandle register_value_callback(vpiHandle handle,
++                                  PLI_INT32 (*rtn)(p_cb_data),
++                                  void*user_data)
++{
++      s_cb_data cb;
++      memset(&cb, 0, sizeof(cb));
++      cb.reason = cbValueChange;
++      cb.cb_rtn = rtn;
++      cb.obj = handle;
++      cb.time = 0;
++      cb.value = 0;
++      cb.user_data = (char*)user_data;
++      return vpi_register_cb(&cb);
++}
++
++bool watchable_signal(vpiHandle h)
++{
++      int type = vpi_get(vpiType, h);
++      switch (type) {
++	  case vpiNet:
++	  case vpiReg:
++	  case vpiIntegerVar:
++	  case vpiIntVar:
++	  case vpiBitVar:
++	  case vpiByteVar:
++	  case vpiShortIntVar:
++	  case vpiLongIntVar:
++	  case vpiRealVar:
++	  case vpiNamedEvent:
++	    return true;
++	  default:
++	    return false;
++      }
++}
++
++void clear_cycle_watch()
++{
++      if (cycle_watch) {
++	    if (cycle_watch->cb) vpi_remove_cb(cycle_watch->cb);
++	    delete cycle_watch;
++	    cycle_watch = 0;
++      }
++      pending_cycle_stop = false;
++}
++
++void clear_watchpoints()
++{
++      for (map<string, Watchpoint*>::iterator it = watchpoints.begin();
++           it != watchpoints.end(); ++it) {
++	    if (it->second->cb) vpi_remove_cb(it->second->cb);
++	    delete it->second;
++      }
++      watchpoints.clear();
++      pending_watch_names.clear();
++}
++
+ void sock_startup()
+ {
+       if (sockets_ready) return;
+@@ -495,6 +675,125 @@ void cmd_release(const string&name)
+       send_line("OK");
+ }
+ 
++void cmd_watch(const string&name)
++{
++      if (name.empty()) {
++	    send_line("ERR usage: WATCH <full_name>");
++	    return;
++      }
++      if (watchpoints.count(name)) {
++	    send_line("OK");
++	    return;
++      }
++      vpiHandle h = 0;
++      if (!lookup_signal(name, h)) {
++	    send_line("ERR signal not found");
++	    return;
++      }
++      if (!watchable_signal(h)) {
++	    send_line("ERR signal cannot be watched");
++	    return;
++      }
++      Watchpoint*wp = new Watchpoint;
++      wp->name = name;
++      wp->handle = h;
++      wp->cb = register_value_callback(h, &watch_value_cb, wp);
++      if (!wp->cb) {
++	    delete wp;
++	    send_line("ERR cannot register watchpoint");
++	    return;
++      }
++      watchpoints[name] = wp;
++      send_line("OK");
++}
++
++void cmd_unwatch(const string&name)
++{
++      if (name.empty()) {
++	    send_line("ERR usage: UNWATCH <full_name>");
++	    return;
++      }
++      map<string, Watchpoint*>::iterator it = watchpoints.find(name);
++      if (it != watchpoints.end()) {
++	    if (it->second->cb) vpi_remove_cb(it->second->cb);
++	    delete it->second;
++	    watchpoints.erase(it);
++      }
++      pending_watch_names.erase(name);
++      send_line("OK");
++}
++
++void cmd_listwatch()
++{
++      string out = "WATCHES\n";
++      for (map<string, Watchpoint*>::const_iterator it = watchpoints.begin();
++           it != watchpoints.end(); ++it) {
++	    out += "WATCH\t";
++	    out += it->first;
++	    out += '\n';
++      }
++      out += "END\n";
++      send_all(out.data(), out.size());
++}
++
++bool handle_stepcycle_command(const string&args)
++{
++      VpiModeGuard vpi_guard;
++      istringstream in(args);
++      string name, edge_name;
++      int count = 1;
++      if (!(in >> name >> edge_name)) {
++	    send_line("ERR usage: STEPCYCLE <signal> <posedge|negedge|any> [count]");
++	    return false;
++      }
++      if (in >> count) {
++	    if (count <= 0 || count > 1000000) {
++		  send_line("ERR count must be between 1 and 1000000");
++		  return false;
++	    }
++      } else {
++	    count = 1;
++      }
++      int edge = 0;
++      if (edge_name == "posedge") edge = 1;
++      else if (edge_name == "negedge") edge = 2;
++      else if (edge_name == "any") edge = 3;
++      else {
++	    send_line("ERR edge must be posedge, negedge or any");
++	    return false;
++      }
++      vpiHandle h = 0;
++      if (!lookup_signal(name, h)) {
++	    send_line("ERR signal not found");
++	    return false;
++      }
++      if (!watchable_signal(h) || vpi_get(vpiType, h) == vpiNamedEvent) {
++	    send_line("ERR signal cannot be used as clock");
++	    return false;
++      }
++      if (vpi_get(vpiSize, h) != 1) {
++	    send_line("ERR clock signal must be 1 bit wide");
++	    return false;
++      }
++      clear_cycle_watch();
++      CycleWatch*cw = new CycleWatch;
++      cw->name = name;
++      cw->handle = h;
++      cw->edge = edge;
++      cw->remaining = count;
++      cw->last_bits = read_signal_bits(h);
++      cw->active = true;
++      cw->cb = register_value_callback(h, &cycle_value_cb, cw);
++      if (!cw->cb) {
++	    delete cw;
++	    send_line("ERR cannot register clock edge watch");
++	    return false;
++      }
++      cycle_watch = cw;
++      send_line("OK");
++      return true;
++}
++
+ void handle_protocol_error()
+ {
+       send_line("ERR protocol error");
+@@ -513,18 +812,7 @@ void set_breakpoint(const string&args, bool add)
+       send_line("OK");
+ }
+ 
+-enum CmdAction { CMD_CONTINUE, CMD_RESUME, CMD_STEP, CMD_STEP_OVER, CMD_STEP_OUT, CMD_QUIT };
+-
+-// Icarus checks that the public VPI API is only used in a callback-like
+-// context. Run debug commands in read/write sync mode so vpi_iterate(),
+-// vpi_get_value() and vpi_put_value() are accepted while stopped.
+-struct VpiModeGuard {
+-      vpi_mode_t saved;
+-      VpiModeGuard() : saved(vpi_mode_flag) {
+-	    vpi_mode_flag = VPI_MODE_RWSYNC;
+-      }
+-      ~VpiModeGuard() { vpi_mode_flag = saved; }
+-};
++enum CmdAction { CMD_CONTINUE, CMD_RESUME, CMD_STEP, CMD_STEP_OVER, CMD_STEP_OUT, CMD_STEP_CYCLE, CMD_QUIT };
+ 
+ CmdAction process_command(const string&line, bool can_resume)
+ {
+@@ -554,13 +842,25 @@ CmdAction process_command(const string&line, bool can_resume)
+       if (cmd == "BP") { set_breakpoint(args, true); return CMD_CONTINUE; }
+       if (cmd == "UNBP") { set_breakpoint(args, false); return CMD_CONTINUE; }
+       if (cmd == "CLEARBP") { breakpoints.clear(); send_line("OK"); return CMD_CONTINUE; }
++      if (cmd == "WATCH") { cmd_watch(args); return CMD_CONTINUE; }
++      if (cmd == "UNWATCH") { cmd_unwatch(args); return CMD_CONTINUE; }
++      if (cmd == "CLEARWATCH") { clear_watchpoints(); send_line("OK"); return CMD_CONTINUE; }
++      if (cmd == "LISTWATCH") { cmd_listwatch(); return CMD_CONTINUE; }
++      if (cmd == "STEPCYCLE") {
++	    if (!can_resume) {
++		  send_line("ERR simulation is running");
++		  return CMD_CONTINUE;
++	    }
++	    if (!handle_stepcycle_command(args)) return CMD_CONTINUE;
++	    return CMD_STEP_CYCLE;
++      }
+       if (cmd == "TIME") {
+ 	    send_line("TIME\t" + to_string((unsigned long long)schedule_simtime()));
+ 	    return CMD_CONTINUE;
+       }
+       if (cmd == "PING") { send_line("PONG"); return CMD_CONTINUE; }
+       if (cmd == "HELP") {
+-	    send_line("OK commands: FILES TREE BP UNBP CLEARBP LISTBP GET SET RELEASE TIME CONT STEP GO PAUSE QUIT");
++	    send_line("OK commands: FILES TREE BP UNBP CLEARBP LISTBP GET SET RELEASE TIME CONT STEP STEPO STEPU STACK WATCH UNWATCH CLEARWATCH LISTWATCH STEPCYCLE GO PAUSE QUIT");
+ 	    return CMD_CONTINUE;
+       }
+       if (cmd == "PAUSE") {
+@@ -573,8 +873,11 @@ CmdAction process_command(const string&line, bool can_resume)
+       }
+       if (cmd == "STACK") {
+ 	    string out = "STACK";
+-	    for (size_t i = 0; i < cur_stack.size(); i += 1)
+-		  out += "\t" + cur_stack[i];
++	    for (size_t i = 0; i < cur_stack.size(); i += 1) {
++		  out += "\t" + cur_stack[i].scope;
++		  out += "\t" + to_string(file_index_for_path(cur_stack[i].file));
++		  out += "\t" + to_string(cur_stack[i].line);
++	    }
+ 	    send_line(out);
+ 	    return CMD_CONTINUE;
+       }
+@@ -623,7 +926,29 @@ void quit_now()
+       exit(0);
+ }
+ 
+-void stop_and_wait(const char*reason, int file_idx, int line)
++void begin_step_request(int mode)
++{
++      step_pending = true;
++      step_mode = mode;
++      step_base_depth = cur_depth > 0 ? cur_depth : 1;
++      step_deferred = false;
++      step_start_valid = true;
++      step_start_file = cur_file;
++      step_start_line = cur_line;
++      step_start_depth = cur_depth;
++      step_start_cp_max = cur_cp_valid ? cur_cp : 0;
++}
++
++void begin_skip_after_stop()
++{
++      skip_valid = true;
++      skip_file = cur_file;
++      skip_line = cur_line;
++      skip_cp_max = cur_cp_valid ? cur_cp : 0;
++}
++
++void stop_and_wait(const char*reason, int file_idx, int line,
++                   const string&detail = string())
+ {
+       state = ST_STOPPED;
+       // Make any buffered $display output and VCD waveform data visible to
+@@ -637,6 +962,10 @@ void stop_and_wait(const char*reason, int file_idx, int line)
+       ev += to_string(line);
+       ev += '\t';
+       ev += to_string((unsigned long long)schedule_simtime());
++      if (!detail.empty()) {
++	    ev += '\t';
++	    ev += detail;
++      }
+       send_line(ev);
+ 
+       for (;;) {
+@@ -647,9 +976,10 @@ void stop_and_wait(const char*reason, int file_idx, int line)
+ 	    }
+ 	    if (cmd.empty()) continue;
+ 	    // Inside a stopped state we must allow resume commands. The
+-	    // generic command handler needs to distinguish the three actions.
++	    // generic command handler needs to distinguish the actions.
+ 	    size_t sp = cmd.find(' ');
+ 	    string name = (sp == string::npos) ? cmd : cmd.substr(0, sp);
++	    string args = (sp == string::npos) ? string() : cmd.substr(sp + 1);
+ 	    if (name == "CONT" || name == "GO") {
+ 		  send_line("OK");
+ 		  step_pending = false;
+@@ -659,12 +989,23 @@ void stop_and_wait(const char*reason, int file_idx, int line)
+ 	    }
+ 	    if (name == "STEP" || name == "STEPI" || name == "STEPO" || name == "STEPU") {
+ 		  send_line("OK");
+-		  step_pending = true;
+-		  step_mode = name == "STEPO" ? 2 : name == "STEPU" ? 3 : 1;
+-		  step_base_depth = cur_depth > 0 ? cur_depth : 1;
+-		  step_deferred = false;
++		  // Taking a manual statement step cancels a pending clock step.
++		  if (cycle_watch) {
++			VpiModeGuard guard;
++			clear_cycle_watch();
++		  }
++		  begin_step_request(name == "STEPO" ? 2 : name == "STEPU" ? 3 : 1);
+ 		  break;
+ 	    }
++	    if (name == "STEPCYCLE") {
++		  if (handle_stepcycle_command(args)) {
++			step_pending = false;
++			step_mode = 0;
++			step_deferred = false;
++			break;
++		  }
++		  continue;
++	    }
+ 	    if (name == "PAUSE") {
+ 		  send_line("ERR simulation is not running");
+ 		  continue;
+@@ -740,11 +1081,10 @@ void vvp_debug_start()
+ 	    CmdAction act = process_command(cmd, true);
+ 	    if (act == CMD_QUIT) quit_now();
+ 	    if (act == CMD_STEP || act == CMD_STEP_OVER || act == CMD_STEP_OUT) {
+-		  step_pending = true;
+-		  step_mode = act == CMD_STEP_OVER ? 2 : act == CMD_STEP_OUT ? 3 : 1;
+-		  step_base_depth = cur_depth > 0 ? cur_depth : 1;
++		  begin_step_request(act == CMD_STEP_OVER ? 2 : act == CMD_STEP_OUT ? 3 : 1);
+ 		  break;
+ 	    }
++	    if (act == CMD_STEP_CYCLE) break;
+ 	    if (act == CMD_RESUME) break;
+       }
+       state = ST_RUN;
+@@ -770,7 +1110,7 @@ void vvp_debug_user_stop()
+                     cur_loc_valid ? cur_line : -1);
+ }
+ 
+-void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr)
++void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr, vvp_code_t cp)
+ {
+       if (!client_connected || state != ST_RUN) return;
+       unsigned f = 0, l = 0;
+@@ -778,12 +1118,16 @@ void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr)
+       cur_file = (int)f;
+       cur_line = (int)l;
+       cur_loc_valid = true;
++      cur_cp = (uintptr_t)cp;
++      cur_cp_valid = cp != 0;
+       cur_depth = vthread_call_depth(thr);
+-      vthread_call_stack(thr, cur_stack);
++      vthread_call_frames(thr, cur_stack);
+ 
+-      // Handle asynchronous PAUSE requests.
+-      extern void vvp_debug_poll_impl(bool from_hook);
+-      vvp_debug_poll_impl(true);
++      // Handle asynchronous PAUSE/watchpoint/cycle requests. If we stopped
++      // (and possibly resumed) at this marker, do not process the marker's
++      // step/breakpoint logic again.
++      extern bool vvp_debug_poll_impl(bool from_hook);
++      if (vvp_debug_poll_impl(true)) return;
+       if (step_deferred) {
+ 	    step_deferred = false;
+ 	    return;
+@@ -795,36 +1139,74 @@ void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr)
+ 		  || (step_mode == 2 && cur_depth <= step_base_depth)
+ 		  || (step_mode == 3 && cur_depth < step_base_depth);
+ 	    if (!should_stop) return;
++	    // On the same source line, skip sequential markers in the same
++	    // scope so multi-statement lines step once. A backward/equal code
++	    // address means a loop iteration or repeated marker: stop again.
++	    if (step_start_valid
++		&& cur_file == step_start_file && cur_line == step_start_line
++		&& cur_depth == step_start_depth) {
++		  if (cur_cp > step_start_cp_max) {
++			step_start_cp_max = cur_cp;
++			return;
++		  }
++	    }
+ 	    step_pending = false;
+ 	    step_mode = 0;
++	    step_start_valid = false;
+ 	    stop_and_wait("step", cur_file, cur_line);
+ 	    if (state == ST_RUN && !step_pending) {
+-		  skip_valid = true;
+-		  skip_file = cur_file;
+-		  skip_line = cur_line;
++		  begin_skip_after_stop();
+ 	    }
+ 	    return;
+       }
+ 
+-      if (skip_valid && skip_file == cur_file && skip_line == cur_line)
+-	    return;
++      if (skip_valid && skip_file == cur_file && skip_line == cur_line) {
++	    // Sequential statements on the same line are duplicates; suppress
++	    // them until control jumps backward (loop iteration) or to a
++	    // different source line.
++	    if (cur_cp > skip_cp_max) {
++		  skip_cp_max = cur_cp;
++		  return;
++	    }
++      }
+       skip_valid = false;
+ 
+       if (breakpoints.count(make_pair(cur_file, cur_line))) {
+ 	    stop_and_wait("breakpoint", cur_file, cur_line);
+ 	    if (state == ST_RUN && !step_pending) {
+-		  skip_valid = true;
+-		  skip_file = cur_file;
+-		  skip_line = cur_line;
++		  begin_skip_after_stop();
+ 	    }
+       }
+ }
+ 
+-// Poll for commands that arrive while the simulation is running. Only PAUSE
+-// and QUIT are meaningful then.
+-void vvp_debug_poll_impl(bool from_hook)
++// Poll for commands that arrive while the simulation is running, and deliver
++// pending watchpoint/clock-edge stops. Only PAUSE and QUIT are accepted from
++// the socket while running. Returns true if the simulation stopped and later
++// resumed during this poll (so a line hook should not re-handle the marker).
++bool vvp_debug_poll_impl(bool from_hook)
+ {
+-      if (!client_connected || state != ST_RUN) return;
++      if (!client_connected || state != ST_RUN) return false;
++      if (pending_watch_names.begin() != pending_watch_names.end()) {
++	    string name = *pending_watch_names.begin();
++	    pending_watch_names.erase(pending_watch_names.begin());
++	    stop_and_wait("watchpoint",
++	                  cur_loc_valid ? cur_file : -1,
++	                  cur_loc_valid ? cur_line : -1,
++	                  name);
++	    return true;
++      }
++      if (pending_cycle_stop && cycle_watch) {
++	    string signal = cycle_watch->name;
++	    {
++		  VpiModeGuard guard;
++		  clear_cycle_watch();
++	    }
++	    stop_and_wait("cycle",
++	                  cur_loc_valid ? cur_file : -1,
++	                  cur_loc_valid ? cur_line : -1,
++	                  signal);
++	    return true;
++      }
+       string cmd;
+       while (read_line(cmd, false)) {
+ 	    if (cmd.empty()) continue;
+@@ -839,7 +1221,8 @@ void vvp_debug_poll_impl(bool from_hook)
+ 			// let the next marker consume the step.
+ 			step_deferred = true;
+ 		  }
+-		  if (state != ST_RUN) return;
++		  if (state != ST_RUN) return true;
++		  return true;
+ 	    } else if (name == "QUIT" || name == "KILL") {
+ 		  send_line("OK");
+ 		  quit_now();
+@@ -847,6 +1230,7 @@ void vvp_debug_poll_impl(bool from_hook)
+ 		  send_line("ERR simulation is running");
+ 	    }
+       }
++      return false;
+ }
+ 
+ void vvp_debug_poll()
+diff --git a/vvp/debug.h b/vvp/debug.h
+index 168ff0d..a8cd184 100644
+--- a/vvp/debug.h
++++ b/vvp/debug.h
+@@ -35,7 +35,7 @@ extern void vvp_debug_start();
+ extern void vvp_debug_shutdown();
+ 
+ /* Called from of_FILE_LINE() at every source statement marker. */
+-extern void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr);
++extern void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr, vvp_code_t cp);
+ 
+ /* Poll for asynchronous commands (PAUSE) while the simulation is running.
+  * Called from the scheduler loop. Cheap when debugging is disabled. */
+diff --git a/vvp/vthread.cc b/vvp/vthread.cc
+index ede3076..375bdd6 100644
+--- a/vvp/vthread.cc
++++ b/vvp/vthread.cc
+@@ -296,6 +296,8 @@ struct vthread_s {
+     public:
+       void set_fileline(char *filenm, unsigned lineno);
+       string get_fileline();
++      string get_file_name() const { return filenm_ ? string(filenm_) : string(); }
++      unsigned get_line_number() const { return lineno_; }
+ 
+       inline void cleanup()
+       {
+@@ -434,17 +436,30 @@ int vthread_call_depth(vthread_t thr)
+       return depth;
+ }
+ 
+-void vthread_call_stack(vthread_t thr, std::vector<std::string>&out)
++void vthread_call_frames(vthread_t thr, std::vector<vthread_frame>&out)
+ {
+       out.clear();
+       for (struct vthread_s*cur = thr; cur; cur = cur->parent) {
++	    vthread_frame frame;
+ 	    __vpiScope*scope = vthread_scope(cur);
+-	    if (scope) out.push_back(scope->scope_name());
++	    frame.scope = scope ? scope->scope_name() : "";
++	    frame.file = cur->get_file_name();
++	    frame.line = cur->get_line_number();
++	    out.push_back(frame);
+       }
+       for (size_t i = 0; i < out.size() / 2; i += 1)
+ 	    std::swap(out[i], out[out.size() - 1 - i]);
+ }
+ 
++void vthread_call_stack(vthread_t thr, std::vector<std::string>&out)
++{
++      std::vector<vthread_frame> frames;
++      vthread_call_frames(thr, frames);
++      out.clear();
++      for (size_t i = 0; i < frames.size(); i += 1)
++	    out.push_back(frames[i].scope);
++}
++
+ struct vthread_s*running_thread = 0;
+ 
+ string get_fileline()
+@@ -6434,7 +6449,7 @@ bool of_FILE_LINE(vthread_t thr, vvp_code_t cp)
+ 
+ 	/* IDE debugger hook (no-op unless vvp was started with -d). */
+       if (vvp_debug_is_configured())
+-	    vvp_debug_line_hook(handle, thr);
++	    vvp_debug_line_hook(handle, thr, cp);
+ 
+       if (show_file_line)
+ 	    cerr << thr->get_fileline()
+diff --git a/vvp/vthread.h b/vvp/vthread.h
+index 1e5d6f8..01ae076 100644
+--- a/vvp/vthread.h
++++ b/vvp/vthread.h
+@@ -81,8 +81,14 @@ extern void vthread_schedule_list(vthread_t thr);
+ 
+ extern __vpiScope*vthread_scope(vthread_t thr);
+ 
+-/* Debugger helpers: current thread call-chain depth and scope-name stack. */
++/* Debugger helpers: current thread call-chain depth and scope/source stack. */
++struct vthread_frame {
++      std::string scope;
++      std::string file;
++      unsigned line;
++};
+ extern int vthread_call_depth(vthread_t thr);
++extern void vthread_call_frames(vthread_t thr, std::vector<vthread_frame>&out);
+ extern void vthread_call_stack(vthread_t thr, std::vector<std::string>&out);
+ 
+ /*

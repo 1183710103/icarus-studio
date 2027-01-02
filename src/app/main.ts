@@ -9,9 +9,9 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
-  AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
+  AppInfo, BreakpointInput, BufferInput, CallStackFrame, CompileResult, PortInfo, ProjectConfig, ProjectData,
   LintResult, ReferenceVcdFile, RegressionResult, SaveFileRequest, SignalResult, SimEvent, SimTree,
-  StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk,
+  StartSimRequest, StartSimResult, SynthRequest, SynthResult, VcdChunk, WatchpointInput,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -252,11 +252,13 @@ function registerIpc(): void {
       project, tc.iverilog, tc.vvp,
       (ev) => { if (session === created) sendSimEvent(ev); },
       req.breakpoints ?? [],
+      req.watchpoints ?? [],
     );
     session = created;
     return created.start({
       buffers: req.buffers ?? [],
       breakpoints: req.breakpoints ?? [],
+      watchpoints: req.watchpoints ?? [],
       extraSources: req.extraSources,
       topOverride: req.topOverride,
     });
@@ -280,12 +282,20 @@ function registerIpc(): void {
     else await session?.step();
   });
 
-  handle('sim:callStack', async (): Promise<string[]> => {
+  handle('sim:stepCycle', async (event, signal: string, edge?: 'posedge' | 'negedge' | 'any', count?: number): Promise<void> => {
+    await session?.stepCycle(signal, edge ?? 'posedge', count ?? 1);
+  });
+
+  handle('sim:callStack', async (): Promise<CallStackFrame[]> => {
     return session ? session.getCallStack() : [];
   });
 
   handle('sim:setBreakpoints', async (event, breakpoints: BreakpointInput[]): Promise<void> => {
     if (session) await session.setBreakpoints(breakpoints ?? []);
+  });
+
+  handle('sim:setWatchpoints', async (event, watchpoints: WatchpointInput[]): Promise<void> => {
+    if (session) await session.setWatchpoints(watchpoints ?? []);
   });
 
   handle('sim:getTree', (): SimTree | null => session?.getTree() ?? null);
