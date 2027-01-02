@@ -38,7 +38,9 @@
       <button id="btn-run" class="btn primary" title="编译并运行仿真 (F5)" disabled>▶ 运行</button>
       <button id="btn-pause" class="btn" title="暂停仿真 (F6)" disabled>暂停</button>
       <button id="btn-continue" class="btn" title="继续仿真 (F6)" disabled>继续</button>
-      <button id="btn-step" class="btn" title="单步到下一个语句 (F10)" disabled>单步</button>
+      <button id="btn-step" class="btn" title="步过：执行当前行，不进入被调用函数/任务 (F10)" disabled>步过</button>
+      <button id="btn-step-into" class="btn" title="步入：进入被调用函数/任务 (F11)" disabled>步入</button>
+      <button id="btn-step-out" class="btn" title="跳出：执行到当前函数/任务返回 (Shift+F11)" disabled>跳出</button>
       <button id="btn-stop" class="btn danger" title="停止仿真 (Shift+F5)" disabled>停止</button>
     </div>
     <div class="toolbar-sep"></div>
@@ -191,6 +193,7 @@
       <div class="right-subheader">
         <span id="sim-time" class="sim-time">仿真时间：—</span>
       </div>
+      <div class="stack-section" id="stack-section" hidden></div>
       <div class="watch-section" id="watch-section" hidden></div>
       <div class="bp-section" id="bp-section" hidden></div>
       <div class="signals-toolbar">

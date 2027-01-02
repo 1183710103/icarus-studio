@@ -36,7 +36,8 @@
   自动生成 VCD 探针模块（无需手写 `$dumpvars`），也支持 testbench 自己的 `$dumpfile/$dumpvars`；
   当 testbench 没有写 `$dumpvars` 时完全无需改动源码。
 - **调试**：基于随仓库补丁版 `vvp` 的调试服务器（`vvp -d <port>`）。支持源码断点（点击行号左侧
-  或 F9；Shift+F9 编辑断点条件/日志）、继续/暂停/单步/停止、`$stop` 暂停；暂停时读取层次信号、
+  或 F9；Shift+F9 编辑断点条件/日志）、继续/暂停/步过（F10）/步入（F11）/跳出（Shift+F11）/停止、`$stop` 暂停；
+  右侧显示当前作用域调用栈；暂停时读取层次信号、
   写入（deposit）、强制（force）、释放（release）信号并观察；单步/断点后在编辑器高亮当前执行行。
   支持**条件断点**（如 `count[3:0] == 4'hA && (data >> 8) + 1 > limit`，支持比较/逻辑/算术/位运算/
   位选切片与 `$signed`/`$unsigned`/`$clog2`）与**日志断点**（如 `count={count:hex}`，命中时输出

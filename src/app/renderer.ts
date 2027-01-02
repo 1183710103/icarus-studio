@@ -1355,6 +1355,8 @@ function resetRuntimeUi(): void {
   treeLoaded = false;
   signalValues.clear();
   selectedVar = null;
+  const stackSection = document.getElementById('stack-section');
+  if (stackSection) { stackSection.replaceChildren(); stackSection.hidden = true; }
   updateDetail();
   renderWatches();
   renderSignalTree();
@@ -1712,6 +1714,8 @@ function updateControls(): void {
   $button('btn-pause').disabled = simState !== 'running';
   $button('btn-continue').disabled = simState !== 'stopped';
   $button('btn-step').disabled = simState !== 'stopped';
+  $button('btn-step-into').disabled = simState !== 'stopped';
+  $button('btn-step-out').disabled = simState !== 'stopped';
   $button('btn-stop').disabled = !active;
   $button('btn-new-file').disabled = !hasProject;
   $button('btn-refresh').disabled = !hasProject;
@@ -1861,9 +1865,34 @@ async function continueSim(): Promise<void> {
   try { await api.continueSim(); } catch (error) { showToast(`继续失败：${errorText(error)}`, 'error'); }
 }
 
-async function stepSim(): Promise<void> {
+async function stepSim(mode: 'over' | 'into' | 'out' = 'into'): Promise<void> {
   if (simState !== 'stopped') return;
-  try { await api.stepSim(); } catch (error) { showToast(`单步失败：${errorText(error)}`, 'error'); }
+  try { await api.stepSim(mode); } catch (error) { showToast(`单步失败：${errorText(error)}`, 'error'); }
+}
+
+async function refreshCallStack(): Promise<void> {
+  const section = $('stack-section');
+  if (simState !== 'stopped') {
+    section.replaceChildren();
+    section.hidden = true;
+    return;
+  }
+  let frames: string[] = [];
+  try { frames = await api.getCallStack(); } catch { frames = []; }
+  if (simState !== 'stopped') return;
+  section.replaceChildren();
+  if (!frames.length) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  section.append(el('div', 'watch-title', '调用栈'));
+  frames.forEach((name, index) => {
+    const row = el('div', 'stack-row' + (index === frames.length - 1 ? ' current' : ''));
+    row.append(el('span', 'stack-index', `#${index}`));
+    row.append(el('span', 'stack-name', name || '（模块/语句块）'));
+    section.append(row);
+  });
 }
 
 async function stopSim(): Promise<void> {
@@ -1884,6 +1913,7 @@ async function handleStopEvent(stop: StopInfo): Promise<void> {
   }
   refreshExecDecoration();
   await ensureTree();
+  await refreshCallStack();
   await refreshSignalValues();
 }
 
@@ -1898,6 +1928,7 @@ async function handleExitEvent(ev: Extract<SimEvent, { type: 'exit' }>): Promise
   refreshExecDecoration();
   updateSimStatus();
   updateControls();
+  await refreshCallStack();
   await refreshSignalValues();
 }
 
@@ -1909,6 +1940,7 @@ function handleSimEvent(event: SimEvent): void {
         currentStop = null;
         refreshExecDecoration();
       }
+      if (event.state !== 'stopped') void refreshCallStack();
       updateSimStatus(event.message && (event.state === 'error' || event.state === 'compiling') ? `仿真：${event.message}` : undefined);
       updateControls();
       break;
@@ -2749,7 +2781,9 @@ function bindToolbar(): void {
   $button('btn-run').onclick = () => { void runSim(); };
   $button('btn-pause').onclick = () => { void pauseSim(); };
   $button('btn-continue').onclick = () => { void continueSim(); };
-  $button('btn-step').onclick = () => { void stepSim(); };
+  $button('btn-step').onclick = () => { void stepSim('over'); };
+  $button('btn-step-into').onclick = () => { void stepSim('into'); };
+  $button('btn-step-out').onclick = () => { void stepSim('out'); };
   $button('btn-stop').onclick = () => { void stopSim(); };
   $select('top-select').onchange = () => { void changeTop($select('top-select').value); };
   $button('btn-new-file').onclick = () => openNewFileDialog();
@@ -2875,7 +2909,12 @@ function bindKeyboard(): void {
     }
     if (event.key === 'F10') {
       event.preventDefault();
-      if (!event.repeat && simState === 'stopped') void stepSim();
+      if (!event.repeat && simState === 'stopped') void stepSim('over');
+      return;
+    }
+    if (event.key === 'F11') {
+      event.preventDefault();
+      if (!event.repeat && simState === 'stopped') void stepSim(event.shiftKey ? 'out' : 'into');
       return;
     }
     if (event.key === 'F9') {

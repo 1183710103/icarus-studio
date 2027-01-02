@@ -1,0 +1,208 @@
+--- a/vvp/debug.cc
++++ b/vvp/debug.cc
+@@ -21,7 +21,10 @@
+  *     RELEASE <full_name>            -> OK
+  *     TIME                           -> TIME\t<ticks>
+  *     CONT | GO                      -> OK, resume/start simulation
+- *     STEP                           -> OK, resume and stop at next statement
++ *     STEP | STEPI                   -> OK, stop at next statement (step into)
++ *     STEPO                          -> OK, step over called functions
++ *     STEPU                          -> OK, step out of current function/block
++ *     STACK                          -> STACK\t<root scope>\t...\t<current scope>
+  *     PAUSE                          -> ERR while not running
+  *     QUIT                           -> OK, terminate vvp
+  *
+@@ -105,6 +108,11 @@
+ // If STEP was requested while handling a PAUSE inside of_FILE_LINE, do not
+ // consume the step at the very same marker; wait for the next one.
+ bool step_deferred = false;
++// Step mode: 1 = into/next statement, 2 = over (depth <= base), 3 = out (depth < base).
++int step_mode = 0;
++int step_base_depth = 1;
++int cur_depth = 0;
++vector<string> cur_stack;
+ 
+ map<string, vpiHandle> signal_map;
+ 
+@@ -505,7 +513,7 @@
+       send_line("OK");
+ }
+ 
+-enum CmdAction { CMD_CONTINUE, CMD_RESUME, CMD_STEP, CMD_QUIT };
++enum CmdAction { CMD_CONTINUE, CMD_RESUME, CMD_STEP, CMD_STEP_OVER, CMD_STEP_OUT, CMD_QUIT };
+ 
+ // Icarus checks that the public VPI API is only used in a callback-like
+ // context. Run debug commands in read/write sync mode so vpi_iterate(),
+@@ -563,6 +571,13 @@
+ 	    send_line("OK");
+ 	    return CMD_QUIT;
+       }
++      if (cmd == "STACK") {
++	    string out = "STACK";
++	    for (size_t i = 0; i < cur_stack.size(); i += 1)
++		  out += "\t" + cur_stack[i];
++	    send_line(out);
++	    return CMD_CONTINUE;
++      }
+       if (!can_resume) {
+ 	    send_line("ERR simulation is running");
+ 	    return CMD_CONTINUE;
+@@ -571,10 +586,18 @@
+ 	    send_line("OK");
+ 	    return CMD_RESUME;
+       }
+-      if (cmd == "STEP") {
++      if (cmd == "STEP" || cmd == "STEPI") {
+ 	    send_line("OK");
+ 	    return CMD_STEP;
+       }
++      if (cmd == "STEPO") {
++	    send_line("OK");
++	    return CMD_STEP_OVER;
++      }
++      if (cmd == "STEPU") {
++	    send_line("OK");
++	    return CMD_STEP_OUT;
++      }
+       handle_protocol_error();
+       return CMD_CONTINUE;
+ }
+@@ -629,11 +652,17 @@
+ 	    string name = (sp == string::npos) ? cmd : cmd.substr(0, sp);
+ 	    if (name == "CONT" || name == "GO") {
+ 		  send_line("OK");
++		  step_pending = false;
++		  step_mode = 0;
++		  step_deferred = false;
+ 		  break;
+ 	    }
+-	    if (name == "STEP") {
++	    if (name == "STEP" || name == "STEPI" || name == "STEPO" || name == "STEPU") {
+ 		  send_line("OK");
+ 		  step_pending = true;
++		  step_mode = name == "STEPO" ? 2 : name == "STEPU" ? 3 : 1;
++		  step_base_depth = cur_depth > 0 ? cur_depth : 1;
++		  step_deferred = false;
+ 		  break;
+ 	    }
+ 	    if (name == "PAUSE") {
+@@ -710,8 +739,10 @@
+ 	    if (cmd.empty()) continue;
+ 	    CmdAction act = process_command(cmd, true);
+ 	    if (act == CMD_QUIT) quit_now();
+-	    if (act == CMD_STEP) {
++	    if (act == CMD_STEP || act == CMD_STEP_OVER || act == CMD_STEP_OUT) {
+ 		  step_pending = true;
++		  step_mode = act == CMD_STEP_OVER ? 2 : act == CMD_STEP_OUT ? 3 : 1;
++		  step_base_depth = cur_depth > 0 ? cur_depth : 1;
+ 		  break;
+ 	    }
+ 	    if (act == CMD_RESUME) break;
+@@ -739,7 +770,7 @@
+                     cur_loc_valid ? cur_line : -1);
+ }
+ 
+-void vvp_debug_line_hook(vpiHandle file_line_handle)
++void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr)
+ {
+       if (!client_connected || state != ST_RUN) return;
+       unsigned f = 0, l = 0;
+@@ -747,6 +778,8 @@
+       cur_file = (int)f;
+       cur_line = (int)l;
+       cur_loc_valid = true;
++      cur_depth = vthread_call_depth(thr);
++      vthread_call_stack(thr, cur_stack);
+ 
+       // Handle asynchronous PAUSE requests.
+       extern void vvp_debug_poll_impl(bool from_hook);
+@@ -758,7 +791,12 @@
+       if (state != ST_RUN) return;
+ 
+       if (step_pending) {
++	    bool should_stop = step_mode <= 1
++		  || (step_mode == 2 && cur_depth <= step_base_depth)
++		  || (step_mode == 3 && cur_depth < step_base_depth);
++	    if (!should_stop) return;
+ 	    step_pending = false;
++	    step_mode = 0;
+ 	    stop_and_wait("step", cur_file, cur_line);
+ 	    if (state == ST_RUN && !step_pending) {
+ 		  skip_valid = true;
+--- a/vvp/debug.h
++++ b/vvp/debug.h
+@@ -15,6 +15,7 @@
+ #define IVL_debug_H
+ 
+ #include "vpi_user.h"
++#include "vthread.h"
+ 
+ /* Configure the debug server port. 0 disables the server. */
+ extern void vvp_debug_configure(int port);
+@@ -34,7 +35,7 @@
+ extern void vvp_debug_shutdown();
+ 
+ /* Called from of_FILE_LINE() at every source statement marker. */
+-extern void vvp_debug_line_hook(vpiHandle file_line_handle);
++extern void vvp_debug_line_hook(vpiHandle file_line_handle, vthread_t thr);
+ 
+ /* Poll for asynchronous commands (PAUSE) while the simulation is running.
+  * Called from the scheduler loop. Cheap when debugging is disabled. */
+--- a/vvp/vthread.cc
++++ b/vvp/vthread.cc
+@@ -426,6 +426,25 @@
+       return thr->parent_scope;
+ }
+ 
++int vthread_call_depth(vthread_t thr)
++{
++      int depth = 0;
++      for (struct vthread_s*cur = thr; cur; cur = cur->parent)
++	    depth += 1;
++      return depth;
++}
++
++void vthread_call_stack(vthread_t thr, std::vector<std::string>&out)
++{
++      out.clear();
++      for (struct vthread_s*cur = thr; cur; cur = cur->parent) {
++	    __vpiScope*scope = vthread_scope(cur);
++	    if (scope) out.push_back(scope->scope_name());
++      }
++      for (size_t i = 0; i < out.size() / 2; i += 1)
++	    std::swap(out[i], out[out.size() - 1 - i]);
++}
++
+ struct vthread_s*running_thread = 0;
+ 
+ string get_fileline()
+@@ -6415,7 +6434,7 @@
+ 
+ 	/* IDE debugger hook (no-op unless vvp was started with -d). */
+       if (vvp_debug_is_configured())
+-	    vvp_debug_line_hook(handle);
++	    vvp_debug_line_hook(handle, thr);
+ 
+       if (show_file_line)
+ 	    cerr << thr->get_fileline()
+--- a/vvp/vthread.h
++++ b/vvp/vthread.h
+@@ -22,6 +22,7 @@
+ # include  "vvp_net.h"
+ 
+ # include  <string>
++# include  <vector>
+ 
+ /*
+  * A vthread is a simulation thread that executes instructions when
+@@ -80,6 +81,10 @@
+ 
+ extern __vpiScope*vthread_scope(vthread_t thr);
+ 
++/* Debugger helpers: current thread call-chain depth and scope-name stack. */
++extern int vthread_call_depth(vthread_t thr);
++extern void vthread_call_stack(vthread_t thr, std::vector<std::string>&out);
++
+ /*
+  * This function returns a handle to the writable context of the currently
+  * running thread. Normally the writable context is the context allocated

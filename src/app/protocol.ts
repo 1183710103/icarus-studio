@@ -300,7 +300,8 @@ export interface IpcApi {
   stopSim(): Promise<void>;
   pauseSim(): Promise<void>;
   continueSim(): Promise<void>;
-  stepSim(): Promise<void>;
+  stepSim(mode?: 'over' | 'into' | 'out'): Promise<void>;
+  getCallStack(): Promise<string[]>;
   setBreakpoints(breakpoints: BreakpointInput[]): Promise<void>;
   getTree(): Promise<SimTree | null>;
   getValues(names: string[]): Promise<Record<string, string | null>>;

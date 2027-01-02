@@ -412,13 +412,15 @@ export class SimSession {
     }
   }
 
-  private async resume(kind: 'cont' | 'step'): Promise<boolean> {
+  private async resume(kind: 'cont' | 'step' | 'over' | 'out'): Promise<boolean> {
     const conn = this.conn;
     if (!conn || this.state !== 'stopped') return false;
     this.state = 'running';
     this.emitSafe({ type: 'state', state: 'running' });
     try {
       if (kind === 'cont') await conn.cont();
+      else if (kind === 'over') await conn.stepOver();
+      else if (kind === 'out') await conn.stepOut();
       else await conn.step();
       return true;
     } catch (error) {
@@ -429,6 +431,18 @@ export class SimSession {
 
   continueRun(): Promise<boolean> { return this.resume('cont'); }
   step(): Promise<boolean> { return this.resume('step'); }
+  stepOver(): Promise<boolean> { return this.resume('over'); }
+  stepOut(): Promise<boolean> { return this.resume('out'); }
+
+  async getCallStack(): Promise<string[]> {
+    const conn = this.conn;
+    if (!conn || this.state !== 'stopped') return [];
+    try {
+      return await conn.stack();
+    } catch {
+      return [];
+    }
+  }
 
   setBreakpoints(list: BreakpointInput[]): Promise<void> {
     this.breakpoints = normalizeBreakpoints(list);

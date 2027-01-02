@@ -14,6 +14,7 @@ src="${build_dir}/${top}"
 out="${root}/out"
 jobs="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 patch_file="${root}/patches/0001-vvp-ide-debug-server.patch"
+patch2_file="${root}/patches/0002-vvp-debug-stepping.patch"
 
 for tool in flex bison gperf make "${CC:-cc}" "${CXX:-c++}"; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -32,6 +33,11 @@ if [ ! -f "${src}/.ivstudio-patched" ]; then
   echo "applying IDE debug server patch"
   (cd "$src" && patch -p1 --forward < "$patch_file")
   touch "${src}/.ivstudio-patched"
+fi
+if [ ! -f "${src}/.ivstudio-patched-step" ]; then
+  echo "applying IDE debug stepping patch"
+  (cd "$src" && patch -p1 --forward < "$patch2_file")
+  touch "${src}/.ivstudio-patched-step"
 fi
 
 cd "$src"

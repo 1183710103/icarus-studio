@@ -105,7 +105,9 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
     位运算/位选切片、Verilog/十六进制/二进制字面量及 `$signed`/`$unsigned`/`$clog2`），日志点用
     `{信号:hex/bin/dec}` 模板输出并自动继续；右侧断点列表支持跳转、设置条件/日志、删除，`Shift+F9`
     打开编辑对话框；断点与观察列表持久化到 `ivstudio.json` 的 `debug` 配置并在打开项目时恢复；
-  - 未包含/后续：watchpoint、按时钟周期步进、`step over/into/out` 与调用栈。
+  - 步过/步入/跳出与调用栈（已完成）：补丁 `vvp` 增加 `STEPO`/`STEPU`/`STACK` 命令与线程调用深度统计，
+    右侧「调用栈」显示当前作用域栈；F10 步过、F11 步入、Shift+F11 跳出——已完成；
+  - 未包含/后续：watchpoint、按时钟周期步进。
 - **M2 Yosys 网表（核心已交付，见 `docs/m2-report.md`）**：
   - 综合模板/可编辑脚本/快照内运行/日志/错误诊断（`src/app/synthesis.ts`、`synthesis-run.ts`）——已完成；
   - `write_json` 解析、参考项目 `compile()`、原理图渲染（SVG/正交布线/门符号）、子模块层次导航——已完成；

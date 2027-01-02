@@ -166,6 +166,28 @@ module tb;
 endmodule
 `;
 
+const STEP_TB = `\`timescale 1ns/1ps
+module tb;
+  integer x;
+  function integer add_one(input integer v);
+    begin
+      add_one = v + 1;
+    end
+  endfunction
+  task bump;
+    begin
+      x = x + 1;
+    end
+  endtask
+  initial begin
+    x = 0;
+    x = add_one(x);
+    bump;
+    $finish;
+  end
+endmodule
+`;
+
 const dirs: string[] = [];
 async function workspace(tb: string): Promise<{ dir: string; tbLine: (needle: string) => number }> {
   const dir = await mkdtemp(join(tmpdir(), 'ivstudio-ivdbg-'));
@@ -280,6 +302,64 @@ async function main(): Promise<void> {
       const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
       await s.conn.cont();
       assert.deepEqual(await exit, { time: 31000 });
+      assert.equal(await s.exited, 0);
+    } finally {
+      await s.dispose();
+    }
+  });
+
+  await test('step over/into/out and call stack follow function/task scopes', async () => {
+    const { dir: stepDir, tbLine: stepLine } = await workspace(STEP_TB);
+    const s = await launch(stepDir);
+    try {
+      const tbFile = (await s.conn.files()).find(f => f.path.endsWith('tb.v'))!;
+      await s.conn.setBreakpoint(tbFile.index, stepLine('x = 0;'));
+      await s.conn.go();
+      const bp = await s.conn.nextStop();
+      assert.equal(bp.reason, 'breakpoint');
+      assert.equal(bp.line, stepLine('x = 0;'));
+      const topStack = await s.conn.stack();
+      assert.ok(topStack.length >= 1, JSON.stringify(topStack));
+      assert.ok(topStack[topStack.length - 1].includes('tb'), JSON.stringify(topStack));
+
+      // Step over stays at the caller level across the function call.
+      await s.conn.stepOver();
+      const overFn = await s.conn.nextStop();
+      assert.equal(overFn.reason, 'step');
+      assert.equal(overFn.line, stepLine('x = add_one(x);'));
+      assert.equal((await s.conn.stack()).length, topStack.length);
+
+      // Step into enters the function body.
+      await s.conn.stepInto();
+      const inFn = await s.conn.nextStop();
+      assert.equal(inFn.reason, 'step');
+      assert.equal(inFn.line, stepLine('add_one = v + 1;'));
+      const fnStack = await s.conn.stack();
+      assert.ok(fnStack.length > topStack.length, JSON.stringify(fnStack));
+      assert.ok(fnStack.some(name => name.includes('add_one')), JSON.stringify(fnStack));
+
+      // Step out returns to the caller and stops at the next statement.
+      await s.conn.stepOut();
+      const outFn = await s.conn.nextStop();
+      assert.equal(outFn.reason, 'step');
+      assert.equal(outFn.line, stepLine('    bump;'));
+      assert.equal((await s.conn.stack()).length, topStack.length);
+
+      // Step into a task, then step out back to $finish.
+      await s.conn.stepInto();
+      const inTask = await s.conn.nextStop();
+      assert.equal(inTask.line, stepLine('x = x + 1;'));
+      const taskStack = await s.conn.stack();
+      assert.ok(taskStack.length > topStack.length, JSON.stringify(taskStack));
+      assert.ok(taskStack.some(name => name.includes('bump')), JSON.stringify(taskStack));
+      await s.conn.stepOut();
+      const outTask = await s.conn.nextStop();
+      assert.equal(outTask.line, stepLine('$finish;'));
+      assert.equal((await s.conn.stack()).length, topStack.length);
+
+      const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
+      await s.conn.cont();
+      await exit;
       assert.equal(await s.exited, 0);
     } finally {
       await s.dispose();

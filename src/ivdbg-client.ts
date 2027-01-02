@@ -328,6 +328,25 @@ export class IvdbgConnection {
     await this.requestSingle('STEP');
   }
 
+  async stepInto(): Promise<void> {
+    await this.requestSingle('STEP');
+  }
+
+  async stepOver(): Promise<void> {
+    await this.requestSingle('STEPO');
+  }
+
+  async stepOut(): Promise<void> {
+    await this.requestSingle('STEPU');
+  }
+
+  async stack(): Promise<string[]> {
+    const line = await this.requestSingle('STACK');
+    const parts = line.split('\t');
+    if (parts[0] !== 'STACK') throw new Error(`ivdbg: unexpected STACK reply: ${line}`);
+    return parts.slice(1).filter(name => name.length > 0);
+  }
+
   async pause(): Promise<void> {
     this.write('PAUSE');
   }

@@ -253,8 +253,14 @@ function registerIpc(): void {
     await session?.continueRun();
   });
 
-  handle('sim:step', async (): Promise<void> => {
-    await session?.step();
+  handle('sim:step', async (event, mode?: string): Promise<void> => {
+    if (mode === 'over') await session?.stepOver();
+    else if (mode === 'out') await session?.stepOut();
+    else await session?.step();
+  });
+
+  handle('sim:callStack', async (): Promise<string[]> => {
+    return session ? session.getCallStack() : [];
   });
 
   handle('sim:setBreakpoints', async (event, breakpoints: BreakpointInput[]): Promise<void> => {

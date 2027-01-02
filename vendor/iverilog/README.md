@@ -54,13 +54,14 @@ npm run ivdbg:build
 | `SET <force\|deposit> <bits> <fullName>` | `OK` 或 `ERR ...` |
 | `RELEASE <fullName>` | `OK` |
 | `TIME` | `TIME\t<ticks>` |
-| `GO` / `CONT` / `STEP` / `PAUSE` / `QUIT` | `OK`；异步事件 `STOP\t<reason>\t<file>\t<line>\t<time>`，正常结束 `EXIT\t<time>` |
+| `GO` / `CONT` / `STEP` / `STEPO` / `STEPU` / `STACK` / `PAUSE` / `QUIT` | `OK`；`STACK` 返回 `STACK\t<root scope>\t...\t<current scope>`；异步事件 `STOP\t<reason>\t<file>\t<line>\t<time>`，正常结束 `EXIT\t<time>` |
 
 `bits` 是高位在前的二进制字符串（`0/1/x/z`），宽度必须与信号一致。时间单位是 `vvp` 的仿真精度 tick。
 
 ## 已知限制（M0 阶段）
 
-- `STEP` 是**语句级**单步：Icarus 的 `%file_line` 以语句为单位，一行多个语句会逐个停下；`step over/into/out` 和调用栈尚未实现。
+- `STEP` / `STEPI` 是**语句级步入**；`STEPO` 按线程调用深度步过、`STEPU` 跳出当前函数/任务；`STACK` 返回当前线程的调用作用域栈。
+- 单步仍以 `%file_line` 语句标记为单位：同一行多个语句会逐个停下；调用栈显示作用域名称。
 - 断点命中后继续运行，同一源码位置的紧邻语句标记会被跳过，避免在同一行反复停住；循环体全部写在同一行时可能不会再次触发断点，后续用程序计数器信息改进。
 - 暂停在语句标记和事件调度点检查；单个很长的 `#delay` 期间不能立即暂停，要等该延时结束。
 - 自动 VCD 转储由 IDE 生成的探针顶层模块实现（`src/icarus-vcd.ts`，编译时追加 `-s <top> -s __ivstudio_vcd_probe`），不修改用户 TB、也不改动 `vvp`；M1 已处理 TB 自身已调用 `$dumpvars` 的情况（有 `$dumpfile` 时复用其文件）。
