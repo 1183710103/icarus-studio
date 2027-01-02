@@ -24,10 +24,13 @@ import {
   synthesisInputFiles,
 } from './synthesis';
 import {
-  coerceStimulus, compareOutputBits, defaultRandomSignal, defaultStimulus, formatBitsDisplay, formatNs,
-  formatStimulusBits, generateTestbench, parseExpectedSpec, parseStimulusBits, parseStimulusMarker,
-  renderStimulusTimelineSvg, roundTime, sanitizeParameterOverrides, uniqueTbModuleName, validateStimulus,
-  type Stimulus, type StimulusCheckpoint,
+  coerceStimulus, compareOutputBits, defaultRandomSignal, defaultSequenceSignal, defaultStimulus,
+  findFreeTimelineTime, findSimSignalName, formatBitsDisplay, formatNs, formatStimulusBits,
+  generateTestbench, parseExpectedSpec, parseStimulusBits, parseStimulusMarker,
+  renderStimulusTimelineSvg, roundTime, sanitizeParameterOverrides, simTicksToNs, snapTimelineTime,
+  stimulusValueAtTime, timelineDragTargetTime, timelineNewEventValue, timelineSvgTimeFromClientX,
+  TIMELINE_DRAG_COARSE_SNAP_NS, TIMELINE_DRAG_SNAP_NS, uniqueTbModuleName, validateStimulus,
+  type Stimulus, type StimulusAssertion, type StimulusCheckpoint,
 } from './stimulus';
 import {
   autosaveEntries, createAutosaveStore, normalizeAutosaveStore, remapAutosaveStore,
@@ -316,6 +319,7 @@ const collapsedModules = new Set<string>();
 let sidebarMode: 'files' | 'modules' = 'files';
 
 let simState: SimState = 'idle';
+let simTopOverride: string | null = null;
 let simTreeRoots: ScopeNode[] = [];
 const varByName = new Map<string, VarNode>();
 let treeLoaded = false;
@@ -359,13 +363,35 @@ interface StimCheckResult {
   time?: number;
   samples: StimCheckSample[];
 }
+interface StimAssertionResult {
+  time: number;
+  signal: string;
+  op: '==' | '!=';
+  ok: boolean;
+  expected?: string;
+  actual?: string;
+  error?: string;
+}
 const stimCheckResults = new Map<string, StimCheckResult>();
+const stimAssertionResults = new Map<string, StimAssertionResult>();
 let stimCheckpointDraft: StimulusCheckpoint[] = [];
+let stimAssertionDraft: StimulusAssertion[] = [];
 let regressionResult: RegressionResult | null = null;
 let regressionBusy = false;
 let stimCheckRunning = false;
 let stimCheckBuffer = '';
 let stimInputError = '';
+interface StimTimelineDrag {
+  portName: string;
+  eventIndex: number;
+  startTime: number;
+  startClientX: number;
+  rectLeft: number;
+  rectWidth: number;
+  moved: boolean;
+}
+let stimTimelineDrag: StimTimelineDrag | null = null;
+let stimSuppressTimelineClickUntil = 0;
 
 let verilogIndex: ProjectIndex = buildProjectIndex([]);
 let indexTexts = new Map<string, string>();
@@ -1724,6 +1750,7 @@ function resetRuntimeUi(): void {
   vcdGeneration += 1;
   vcdOffset = 0;
   currentStop = null;
+  simTopOverride = null;
   refreshExecDecoration();
   waveView.reset();
   simTreeRoots = [];
@@ -1744,6 +1771,7 @@ function resetRuntimeUi(): void {
   $('sim-time').textContent = '仿真时间：—';
   clearConsole();
   setSimState('idle');
+  updateStimLiveEditControls();
 }
 
 function applyProject(next: ProjectData): void {
@@ -2369,12 +2397,14 @@ function setSimState(state: SimState): void {
   simState = state;
   updateSimStatus();
   updateControls();
+  updateStimLiveEditControls();
 }
 
 function resetRunUi(): void {
   vcdGeneration += 1;
   vcdOffset = 0;
   currentStop = null;
+  simTopOverride = null;
   refreshExecDecoration();
   waveView.reset();
   referenceComparison = null;
@@ -2411,6 +2441,7 @@ async function launchSimulation(
     return false;
   }
   resetRunUi();
+  simTopOverride = overrides.topOverride ?? null;
   simState = 'compiling';
   updateSimStatus('正在编译…');
   updateControls();
@@ -2446,7 +2477,7 @@ async function launchSimulation(
   if (res.log && res.log.trim()) appendConsole(`── 编译输出 ──\n${res.log}\n`, 'sys');
   if (res.note) appendConsole(`[提示] ${res.note}\n`, 'sys');
   void startVcdPolling(vcdGeneration);
-  void ensureTree().then(() => refreshSignalValues());
+  void ensureTree().then(() => { updateStimLiveEditControls(); return refreshSignalValues(); });
   return true;
 }
 
@@ -2542,6 +2573,7 @@ async function handleStopEvent(stop: StopInfo): Promise<void> {
   await ensureTree();
   await refreshCallStack();
   await refreshSignalValues();
+  updateStimLiveEditControls();
 }
 
 async function handleExitEvent(ev: Extract<SimEvent, { type: 'exit' }>): Promise<void> {
@@ -2557,6 +2589,7 @@ async function handleExitEvent(ev: Extract<SimEvent, { type: 'exit' }>): Promise
   updateControls();
   await refreshCallStack();
   await refreshSignalValues();
+  updateStimLiveEditControls();
 }
 
 function handleSimEvent(event: SimEvent): void {
@@ -2570,6 +2603,7 @@ function handleSimEvent(event: SimEvent): void {
       if (event.state !== 'stopped') void refreshCallStack();
       updateSimStatus(event.message && (event.state === 'error' || event.state === 'compiling') ? `仿真：${event.message}` : undefined);
       updateControls();
+      updateStimLiveEditControls();
       break;
     }
     case 'output':
@@ -2690,6 +2724,7 @@ async function ensureTree(): Promise<void> {
   $input('signal-filter').disabled = false;
   renderSignalTree();
   updateControls();
+  updateStimLiveEditControls();
 }
 
 function collectAllVars(nodes: TreeNode[], out: VarNode[] = []): VarNode[] {
@@ -3984,7 +4019,10 @@ function syncStimTopOptions(): void {
 function resetStimulusState(): void {
   if (stimSaveTimer) { clearTimeout(stimSaveTimer); stimSaveTimer = undefined; }
   stimCheckResults.clear();
+  stimAssertionResults.clear();
   stimCheckpointDraft = [];
+  stimAssertionDraft = [];
+  stimTimelineDrag = null;
   stimCheckRunning = false;
   stimCheckBuffer = '';
   stimInputError = '';
@@ -4017,11 +4055,15 @@ function updateStimControls(): void {
   $button('stim-run').disabled = !ready || busy;
   $button('stim-params').disabled = !ready || busy;
   $button('stim-checkpoints').disabled = !ready || busy;
+  $button('stim-assertions').disabled = !ready || busy;
   const paramCount = Object.keys(stimModel?.params ?? {}).filter(name => (stimModel?.params?.[name] ?? '').trim()).length;
   $button('stim-params').textContent = paramCount ? `参数(${paramCount})…` : '参数…';
   const checkpointCount = stimModel?.checks?.length ?? 0;
   $button('stim-checkpoints').textContent = checkpointCount ? `检查点(${checkpointCount})…` : '检查点…';
+  const assertionCount = stimModel?.assertions?.length ?? 0;
+  $button('stim-assertions').textContent = assertionCount ? `断言(${assertionCount})…` : '断言…';
   $button('stim-regression').disabled = !project || !project.modules.length || busy;
+  updateStimLiveEditControls();
 }
 
 function onStimulusPanelShown(): void {
@@ -4060,6 +4102,7 @@ async function loadStimulusPorts(): Promise<void> {
     if (!stimModel.expect) stimModel.expect = {};
     if (!stimModel.params) stimModel.params = {};
     stimCheckResults.clear();
+    stimAssertionResults.clear();
     stimCheckRunning = false;
     stimCheckBuffer = '';
     stimInputError = '';
@@ -4109,7 +4152,7 @@ function stimCheckedPorts(): PortInfo[] {
 function stimExpectedCheckCount(): number {
   if (!stimModel || !stimPorts.length) return 0;
   const expect = stimModel.expect ?? {};
-  let count = 0;
+  let count = stimModel.assertions?.length ?? 0;
   for (const port of stimPorts) {
     if (port.direction !== 'output') continue;
     if ((expect[port.name] ?? '').trim()) count += 1;
@@ -4118,17 +4161,23 @@ function stimExpectedCheckCount(): number {
   return count;
 }
 
+function stimAssertionKey(time: number, signal: string): string {
+  return `${formatNs(roundTime(time))}:${signal}`;
+}
+
 function stimSummaryForPort(port: PortInfo): string {
   if (port.direction === 'output') {
     const raw = stimModel?.expect?.[port.name]?.trim();
     const checkpointCount = stimCheckpointCountForPort(port.name);
-    if (!raw && !checkpointCount) return '输出观测';
+    const assertionCount = (stimModel?.assertions ?? []).filter(assertion => assertion.signal === port.name).length;
+    if (!raw && !checkpointCount && !assertionCount) return '输出观测';
     const check = stimCheckResults.get(port.name);
     if (check) {
       if (check.ok) return check.samples.length > 1 || checkpointCount ? `通过(${check.samples.length})` : '通过';
       if (check.time !== undefined) return `不匹配 @${formatNs(check.time)}ns`;
       return '不匹配';
     }
+    if (!raw && !checkpointCount) return `断言 ${assertionCount} 个`;
     if (!raw) return `检查点 ${checkpointCount} 个`;
     try {
       const spec = parseExpectedSpec(raw, port.width);
@@ -4142,6 +4191,7 @@ function stimSummaryForPort(port: PortInfo): string {
   if (!signal) return '—';
   if (signal.kind === 'clock') return `时钟 ${formatNs(signal.period)}ns`;
   if (signal.kind === 'random') return `随机 ${formatNs(signal.interval)}ns`;
+  if (signal.kind === 'sequence') return `序列 ${signal.values.length}值/${formatNs(signal.step)}ns`;
   if (signal.events.length <= 1) {
     const value = signal.events[0]?.value ?? '';
     return `常量 ${value ? formatStimulusBits(value, port.width, port.width >= 16) : '—'}`;
@@ -4224,7 +4274,159 @@ function refreshStimPreview(): void {
     return;
   }
   box.hidden = false;
-  box.innerHTML = renderStimulusTimelineSvg(signal, port, stimModel.stopTime);
+  box.innerHTML = renderStimulusTimelineSvg(signal, port, stimModel.stopTime)
+    + '<div class="stim-drag-tooltip" hidden></div>';
+  if (signal.kind === 'timeline') bindStimTimelineInteractions(port, box);
+}
+
+function syncStimTimelineEventRow(eventIndex: number, time: number): void {
+  const row = document.querySelector<HTMLElement>(`#stim-editor .stim-event-row[data-event-index="${eventIndex}"]`);
+  const input = row?.querySelector<HTMLInputElement>('input.c-time');
+  if (input && document.activeElement !== input) input.value = String(time);
+}
+
+function showStimDragTip(
+  tip: HTMLElement | null | undefined,
+  box: HTMLElement,
+  clientX: number,
+  clientY: number,
+  time: number,
+  value: string,
+): void {
+  if (!tip) return;
+  tip.hidden = false;
+  tip.textContent = `时间 ${formatNs(time)} ns · 值 ${value}（Shift 0.5ns 吸附）`;
+  const rect = box.getBoundingClientRect();
+  const left = Math.max(4, Math.min(rect.width - 170, clientX - rect.left + 10));
+  const top = Math.max(4, clientY - rect.top - 26);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function bindStimTimelineInteractions(port: PortInfo, box: HTMLElement): void {
+  const svg = box.querySelector<SVGSVGElement>('svg.stim-timeline-svg');
+  if (!svg) return;
+  const markerToPort = () => {
+    if (!stimModel) return null;
+    const signal = stimModel.signals[port.name];
+    return signal && signal.kind === 'timeline' ? signal : null;
+  };
+  svg.querySelectorAll<SVGGElement>('.stim-event-marker').forEach(marker => {
+    const eventIndex = Number(marker.dataset.stimEventIndex);
+    if (!Number.isInteger(eventIndex)) return;
+    marker.addEventListener('pointerdown', ev => {
+      const signal = markerToPort();
+      const model = stimModel;
+      if (!signal || !model) return;
+      const target = signal.events[eventIndex];
+      if (!target) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rect = svg.getBoundingClientRect();
+      const drag: StimTimelineDrag = {
+        portName: port.name,
+        eventIndex,
+        startTime: target.time,
+        startClientX: ev.clientX,
+        rectLeft: rect.left,
+        rectWidth: rect.width,
+        moved: false,
+      };
+      stimTimelineDrag = drag;
+      showStimDragTip(box.querySelector<HTMLElement>('.stim-drag-tooltip'), box, ev.clientX, ev.clientY, target.time, target.value);
+      const onMove = (moveEv: PointerEvent) => {
+        if (stimTimelineDrag !== drag) return;
+        const currentModel = stimModel;
+        if (!currentModel) return;
+        const currentSignal = currentModel.signals[drag.portName];
+        if (!currentSignal || currentSignal.kind !== 'timeline') return;
+        const currentEvent = currentSignal.events[drag.eventIndex];
+        if (!currentEvent) return;
+        const snap = moveEv.shiftKey ? TIMELINE_DRAG_COARSE_SNAP_NS : TIMELINE_DRAG_SNAP_NS;
+        const requested = timelineDragTargetTime(
+          drag.startTime, drag.startClientX, moveEv.clientX, drag.rectLeft, drag.rectWidth,
+          currentModel.stopTime, snap,
+        );
+        const free = findFreeTimelineTime(currentSignal.events, requested, currentModel.stopTime, snap, drag.eventIndex);
+        if (free === null) return;
+        if (free !== currentEvent.time) {
+          drag.moved = true;
+          currentEvent.time = free;
+          syncStimTimelineEventRow(drag.eventIndex, free);
+          clearStimEditorError();
+          markStimChanged();
+        }
+        const liveBox = document.getElementById('stim-preview') ?? box;
+        const liveTip = liveBox.querySelector<HTMLElement>('.stim-drag-tooltip');
+        showStimDragTip(liveTip, liveBox, moveEv.clientX, moveEv.clientY, currentEvent.time, currentEvent.value);
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      const onUp = () => {
+        cleanup();
+        if (stimTimelineDrag !== drag) return;
+        stimTimelineDrag = null;
+        if (drag.moved) {
+          stimSuppressTimelineClickUntil = performance.now() + 250;
+          renderStimEditor();
+        } else {
+          refreshStimPreview();
+        }
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    marker.addEventListener('keydown', ev => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      const signal = markerToPort();
+      const model = stimModel;
+      if (!signal || !model) return;
+      const target = signal.events[eventIndex];
+      if (!target) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const snap = ev.shiftKey ? TIMELINE_DRAG_COARSE_SNAP_NS : TIMELINE_DRAG_SNAP_NS;
+      const requested = target.time + (ev.key === 'ArrowRight' ? snap : -snap);
+      const free = findFreeTimelineTime(signal.events, requested, model.stopTime, snap, eventIndex);
+      if (free === null || free === target.time) return;
+      target.time = free;
+      clearStimEditorError();
+      renderStimEditor();
+      markStimChanged();
+      const next = document.querySelector<SVGGElement>(`#stim-preview .stim-event-marker[data-stim-event-index="${eventIndex}"]`);
+      next?.focus();
+    });
+    marker.addEventListener('click', ev => ev.stopPropagation());
+    marker.addEventListener('dblclick', ev => ev.stopPropagation());
+  });
+  svg.addEventListener('click', ev => {
+    if (performance.now() < stimSuppressTimelineClickUntil) return;
+    const targetEl = ev.target as Element | null;
+    if (targetEl?.closest('.stim-event-marker')) return;
+    const signal = markerToPort();
+    const model = stimModel;
+    if (!signal || !model) return;
+    const rect = svg.getBoundingClientRect();
+    const rawTime = timelineSvgTimeFromClientX(ev.clientX, rect.left, rect.width, model.stopTime);
+    const snap = ev.shiftKey ? TIMELINE_DRAG_COARSE_SNAP_NS : TIMELINE_DRAG_SNAP_NS;
+    const snapped = snapTimelineTime(rawTime, model.stopTime, snap);
+    if (signal.events.some(event => roundTime(event.time) === snapped)) return;
+    const free = findFreeTimelineTime(signal.events, rawTime, model.stopTime, snap, -1);
+    if (free === null) {
+      showToast('时间线已没有可用的插入时间点', 'error');
+      return;
+    }
+    const value = timelineNewEventValue(signal.events, port.width, free);
+    signal.events.push({ time: free, value });
+    clearStimEditorError();
+    renderStimEditor();
+    markStimChanged();
+    showToast(`已在 ${formatNs(free)} ns 添加事件（值 ${value}）`, 'success');
+  });
 }
 
 function stimDirtyChanged(): void {
@@ -4268,6 +4470,96 @@ function stimNumberField(labelText: string, value: number, step: number, min: nu
   return field;
 }
 
+interface StimLiveDepositInfo {
+  ok: boolean;
+  reason?: string;
+  signalName?: string;
+  bits?: string;
+  timeNs?: number;
+}
+
+function stimLiveDepositInfo(port: PortInfo): StimLiveDepositInfo {
+  if (port.direction !== 'input') return { ok: false, reason: '仅输入端口支持写入暂停仿真' };
+  if (simState !== 'stopped') {
+    return { ok: false, reason: simState === 'running' ? '请先暂停仿真，再写入输入值' : '仿真未暂停，无法写入输入值' };
+  }
+  if (lastSimTime === undefined) return { ok: false, reason: '缺少当前仿真时间' };
+  if (!stimModel || !stimPorts.length) return { ok: false, reason: '尚未加载激励配置' };
+  const signal = stimModel.signals[port.name];
+  if (!signal) return { ok: false, reason: '该输入端口没有激励配置' };
+  let tbModule = '';
+  try {
+    tbModule = buildStimulusTestbench().moduleName;
+  } catch (error) {
+    return { ok: false, reason: `无法生成当前激励 TB：${errorText(error)}` };
+  }
+  if (!simTopOverride) return { ok: false, reason: '当前仿真不是由激励页生成的 TB' };
+  if (simTopOverride !== tbModule) {
+    return { ok: false, reason: `当前仿真顶层 ${simTopOverride} 与激励 TB ${tbModule} 不一致` };
+  }
+  if (!treeLoaded) return { ok: false, reason: '尚未读取仿真信号树' };
+  const signalName = findSimSignalName(tbModule, port.name, varByName.keys());
+  if (!signalName) return { ok: false, reason: `仿真树中未找到 ${tbModule}.${port.name}` };
+  const node = varByName.get(signalName);
+  if (!node) return { ok: false, reason: `仿真树中未找到 ${signalName}` };
+  if (node.width !== port.width) {
+    return { ok: false, reason: `端口位宽 ${port.width} 与仿真信号位宽 ${node.width} 不一致` };
+  }
+  const timeNs = simTicksToNs(lastSimTime);
+  const bits = stimulusValueAtTime(signal, port, timeNs);
+  if (bits === null) return { ok: false, reason: '无法计算当前时刻的激励值' };
+  return { ok: true, signalName, bits, timeNs };
+}
+
+function updateStimLiveEditControls(): void {
+  const button = document.getElementById('stim-deposit-live') as HTMLButtonElement | null;
+  const status = document.getElementById('stim-live-status');
+  if (!button) return;
+  const port = stimPorts.find(p => p.name === stimSelected && p.direction === 'input');
+  if (!port) {
+    button.disabled = true;
+    button.title = '选择一个输入端口';
+    if (status) status.textContent = '';
+    return;
+  }
+  const info = stimLiveDepositInfo(port);
+  button.disabled = !info.ok;
+  if (info.ok && info.signalName && info.bits && info.timeNs !== undefined) {
+    const detail = `暂停于 ${formatNs(info.timeNs)} ns：将写入 ${info.signalName} = ${info.bits}（后续 TB 事件可能覆盖）`;
+    button.title = detail;
+    if (status) status.textContent = detail;
+  } else {
+    button.title = info.reason ?? '';
+    if (status) status.textContent = info.reason ?? '';
+  }
+}
+
+async function depositStimulusToPausedSim(): Promise<void> {
+  const port = stimPorts.find(p => p.name === stimSelected && p.direction === 'input');
+  if (!port) return;
+  const info = stimLiveDepositInfo(port);
+  if (!info.ok || !info.signalName || !info.bits) {
+    showToast(info.reason ?? '当前无法写入暂停仿真', 'error');
+    return;
+  }
+  try {
+    const result = await api.setSignal('deposit', info.signalName, info.bits);
+    if (!result.ok) {
+      const message = result.error ?? '写入失败';
+      showToast(`写入暂停仿真失败：${message}`, 'error');
+      appendConsole(`[激励] 写入暂停仿真失败：${message}\n`, 'stderr');
+      return;
+    }
+    showToast(`已写入暂停仿真 ${info.signalName} = ${info.bits} @ ${formatNs(info.timeNs ?? 0)} ns`, 'success');
+    await refreshSignalValues();
+    updateStimLiveEditControls();
+  } catch (error) {
+    const message = errorText(error);
+    showToast(`写入暂停仿真失败：${message}`, 'error');
+    appendConsole(`[激励] 写入暂停仿真失败：${message}\n`, 'stderr');
+  }
+}
+
 function renderStimEditor(): void {
   const container = $('stim-editor');
   container.innerHTML = '';
@@ -4290,7 +4582,8 @@ function renderStimEditor(): void {
   }
   if (port.direction === 'output') {
     const checkpointCount = stimCheckpointCountForPort(port.name);
-    container.append(el('div', 'stim-hint', `为此输出端口指定结束时间期望值，或使用顶部「检查点…」设置指定时刻的输出期望值；均留空则仅观测波形。${checkpointCount ? `当前有 ${checkpointCount} 个检查点使用此输出。` : ''}`));
+    const assertionCount = (stimModel.assertions ?? []).filter(assertion => assertion.signal === port.name).length;
+    container.append(el('div', 'stim-hint', `为此输出端口指定结束时间期望值，或使用顶部「检查点…」设置指定时刻的输出期望值，也可用「断言…」在任意时刻对输入/输出信号做 == / != 断言；均留空则仅观测波形。${checkpointCount ? `当前有 ${checkpointCount} 个检查点使用此输出。` : ''}${assertionCount ? `当前有 ${assertionCount} 个断言检查此信号。` : ''}`));
     const validation = el('div', 'stim-validation');
     validation.id = 'stim-validation';
     validation.hidden = true;
@@ -4363,7 +4656,7 @@ function renderStimEditor(): void {
   typeSelect.className = 'select';
   const typeChoices: [string, string][] = [];
   if (port.width === 1) typeChoices.push(['clock', '时钟']);
-  typeChoices.push(['timeline', '电平/时间线'], ['random', '随机']);
+  typeChoices.push(['timeline', '电平/时间线'], ['sequence', '序列'], ['random', '随机']);
   if (!typeChoices.some(([value]) => value === signal.kind)) {
     typeChoices.push([signal.kind, signal.kind === 'clock' ? '时钟（需 1 位端口）' : signal.kind]);
   }
@@ -4380,6 +4673,8 @@ function renderStimEditor(): void {
       stimModel.signals[port.name] = { kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' };
     } else if (typeSelect.value === 'random') {
       stimModel.signals[port.name] = defaultRandomSignal();
+    } else if (typeSelect.value === 'sequence') {
+      stimModel.signals[port.name] = defaultSequenceSignal(port.width);
     } else {
       stimModel.signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
     }
@@ -4398,6 +4693,16 @@ function renderStimEditor(): void {
   const preview = el('div', 'stim-preview');
   preview.id = 'stim-preview';
   container.append(preview);
+
+  const liveRow = el('div', 'stim-live-row');
+  const liveButton = el('button', 'btn small', '写入暂停仿真') as HTMLButtonElement;
+  liveButton.type = 'button';
+  liveButton.id = 'stim-deposit-live';
+  liveButton.onclick = () => { void depositStimulusToPausedSim(); };
+  const liveStatus = el('span', 'stim-live-status');
+  liveStatus.id = 'stim-live-status';
+  liveRow.append(liveButton, liveStatus);
+  container.append(liveRow);
 
   if (signal.kind === 'clock') {
     const row = el('div', 'stim-form-row');
@@ -4484,6 +4789,75 @@ function renderStimEditor(): void {
     row.append(modeField);
     container.append(row);
     container.append(el('div', 'stim-hint', '随机信号由生成的 testbench 用 Verilog-2005 $random(seed) 按固定种子与更新间隔产生确定性伪随机值（可复现）：均匀随机每步产生新值，随机翻转每步按随机掩码翻转当前值；仿真在结束时间停止。'));
+  } else if (signal.kind === 'sequence') {
+    const useHex = port.width >= 16;
+    const row = el('div', 'stim-form-row');
+    row.append(stimNumberField('步长 (ns)', signal.step, 0.001, 0.001, value => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'sequence') return;
+      s.step = value;
+      markStimChanged();
+    }));
+    container.append(row);
+    const toolbar = el('div', 'stim-timeline-toolbar');
+    const addValueBtn = el('button', 'btn small', '＋ 添加值') as HTMLButtonElement;
+    addValueBtn.type = 'button';
+    addValueBtn.onclick = () => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'sequence') return;
+      const last = s.values[s.values.length - 1];
+      s.values.push(last && last.length === port.width ? last : '0'.repeat(port.width));
+      renderStimEditor();
+      markStimChanged();
+    };
+    toolbar.append(addValueBtn);
+    toolbar.append(el('span', 'stim-hint', `按步长 ${formatNs(signal.step)} ns 循环输出以下值；支持 x/z，${useHex ? '长位宽使用十六进制输入（0b 前缀按二进制）' : `值长度 ${port.width}，字符 0/1/x/z（也支持 0x 十六进制）`}`));
+    container.append(toolbar);
+    const table = el('div', 'stim-events');
+    const header = el('div', 'stim-events-header');
+    header.append(el('span', 'c-time', '序号'), el('span', 'c-value', useHex ? '值（十六进制）' : '值（二进制）'), el('span', 'c-act', ''));
+    table.append(header);
+    signal.values.forEach((value, index) => {
+      const valueRow = el('div', 'stim-event-row');
+      valueRow.dataset.valueIndex = String(index);
+      const order = el('span', 'mono c-time', `#${index + 1}`);
+      const valueInput = document.createElement('input');
+      valueInput.type = 'text';
+      valueInput.className = 'text-input mono c-value';
+      valueInput.spellcheck = false;
+      valueInput.autocomplete = 'off';
+      valueInput.value = formatStimulusBits(value, port.width, useHex);
+      valueInput.placeholder = useHex ? '0x...' : '0101...';
+      valueInput.addEventListener('input', () => {
+        if (!stimModel) return;
+        const s = stimModel.signals[port.name];
+        if (s?.kind !== 'sequence') return;
+        try {
+          s.values[index] = parseStimulusBits(valueInput.value, port.width, useHex);
+          clearStimEditorError();
+          markStimChanged();
+        } catch (error) {
+          setStimEditorError(`端口「${port.name}」序列值无效：${errorText(error)}`);
+        }
+      });
+      const remove = el('button', 'stim-remove', '×') as HTMLButtonElement;
+      remove.type = 'button';
+      remove.title = '删除该值';
+      remove.onclick = () => {
+        if (!stimModel) return;
+        const s = stimModel.signals[port.name];
+        if (s?.kind !== 'sequence') return;
+        s.values.splice(index, 1);
+        renderStimEditor();
+        markStimChanged();
+      };
+      valueRow.append(order, valueInput, remove);
+      table.append(valueRow);
+    });
+    container.append(table);
+    container.append(el('div', 'stim-hint', '序列由生成的 testbench 在时间 0 输出第 1 个值，此后每经过一个步长切换到下一个值并循环；仿真在结束时间停止，适合固定序列/握手控制与数据模式。'));
   } else {
     const toolbar = el('div', 'stim-timeline-toolbar');
     const addBtn = el('button', 'btn small', '＋ 添加事件') as HTMLButtonElement;
@@ -4522,6 +4896,7 @@ function renderStimEditor(): void {
     table.append(header);
     signal.events.forEach((event, index) => {
       const row = el('div', 'stim-event-row');
+      row.dataset.eventIndex = String(index);
       const timeInput = document.createElement('input');
       timeInput.type = 'number';
       timeInput.className = 'text-input mono c-time';
@@ -4576,10 +4951,11 @@ function renderStimEditor(): void {
       table.append(row);
     });
     container.append(table);
-    container.append(el('div', 'stim-hint', '修改事件后会在 0.5 秒内自动保存到 stimulus/<顶层>.ivstim；点击「生成并运行」会用 Icarus 运行到结束时间。'));
+    container.append(el('div', 'stim-hint', '在预览中拖动事件标记可调整时间（默认 0.1 ns 吸附，按住 Shift 为 0.5 ns，自动限制在 0 到结束时间并避开重复时间；标记可聚焦后用 ←/→ 调整）；点击时间线空白处会按当前值添加事件（1 位信号自动翻转 0/1）。表格仍可直接编辑精确时间与值；修改后会在 0.5 秒内自动保存到 stimulus/<顶层>.ivstim。'));
   }
   refreshStimPreview();
   refreshStimValidation();
+  updateStimLiveEditControls();
 }
 
 function ensureValidStimulus(): boolean {
@@ -4704,6 +5080,22 @@ function handleStimCheckLine(line: string): void {
   if (!stimCheckRunning || !stimPorts.length) return;
   const marker = parseStimulusMarker(line);
   if (!marker) return;
+  if (marker.kind === 'assert') {
+    const time = roundTime(marker.time ?? 0);
+    const modelAssertion = (stimModel?.assertions ?? []).find(assertion =>
+      assertion.signal === marker.port && roundTime(assertion.time) === time);
+    const op = marker.op ?? modelAssertion?.op ?? '==';
+    stimAssertionResults.set(stimAssertionKey(time, marker.port), {
+      time,
+      signal: marker.port,
+      op,
+      ok: marker.status === 'PASS',
+      expected: marker.expected,
+      actual: marker.actual,
+      error: marker.status === 'PASS' ? undefined : '断言条件不满足',
+    });
+    return;
+  }
   const port = stimPorts.find(p => p.name === marker.port && p.direction === 'output');
   if (!port) return;
   if (marker.kind === 'exp') {
@@ -4789,7 +5181,8 @@ function finishStimulusChecks(): void {
   if (!stimModel || !stimPorts.length) return;
   const expect = stimModel.expect ?? {};
   const allCheckedPorts = stimCheckedPorts();
-  if (!allCheckedPorts.length) return;
+  const assertions = stimModel.assertions ?? [];
+  if (!allCheckedPorts.length && !assertions.length) return;
   for (const port of allCheckedPorts) {
     const rawFinal = expect[port.name]?.trim() ?? '';
     if (rawFinal) {
@@ -4838,18 +5231,48 @@ function finishStimulusChecks(): void {
       });
     }
   }
+  for (const assertion of assertions) {
+    const time = roundTime(assertion.time);
+    const key = stimAssertionKey(time, assertion.signal);
+    if (stimAssertionResults.has(key)) continue;
+    const port = stimPorts.find(p => p.name === assertion.signal);
+    let expectedBits = '';
+    if (port) {
+      try { expectedBits = parseExpectedSpec(assertion.value, port.width).bits; } catch { expectedBits = ''; }
+    }
+    stimAssertionResults.set(key, {
+      time,
+      signal: assertion.signal,
+      op: assertion.op,
+      ok: false,
+      expected: expectedBits,
+      actual: '',
+      error: '仿真未输出该断言的比较结果（可能编译失败或未运行到断言时间）',
+    });
+  }
   const failures = allCheckedPorts.filter(port => !(stimCheckResults.get(port.name)?.ok ?? false)).length;
   const total = allCheckedPorts.length;
+  const assertionFailures = assertions.filter(assertion =>
+    !(stimAssertionResults.get(stimAssertionKey(roundTime(assertion.time), assertion.signal))?.ok ?? false)).length;
   const totalChecks = stimExpectedCheckCount();
   renderStimSignals();
   renderStimEditor();
-  if (failures) {
-    setStimulusStatus(`输出比较失败：${failures}/${total} 个输出不匹配`, 'error');
-    showToast(`输出比较失败：${failures}/${total} 个输出不匹配`, 'error');
-  } else {
+  const assertionDialog = document.getElementById('assertion-dialog') as HTMLDialogElement | null;
+  if (assertionDialog?.open) renderAssertionDialogRows();
+  if (failures || assertionFailures) {
+    const parts: string[] = [];
+    if (failures) parts.push(`输出比较失败：${failures}/${total} 个输出不匹配`);
+    if (assertionFailures) parts.push(`断言失败：${assertionFailures}/${assertions.length} 个断言不通过`);
+    const message = parts.join('；');
+    setStimulusStatus(message, 'error');
+    showToast(message, 'error');
+  } else if (total) {
     const suffix = totalChecks > total ? `（共 ${totalChecks} 项检查）` : '';
     setStimulusStatus(`输出比较通过：${total} 个输出全部匹配${suffix}`, 'ok');
     showToast(`输出比较通过：${total} 个输出全部匹配${suffix}`, 'success');
+  } else {
+    setStimulusStatus(`断言通过：${assertions.length} 个断言全部通过`, 'ok');
+    showToast(`断言通过：${assertions.length} 个断言全部通过`, 'success');
   }
   if (activePanel !== 'stimulus') setActivePanel('stimulus');
 }
@@ -4873,12 +5296,18 @@ async function runStimulus(): Promise<void> {
     }
     return sum + count;
   }, 0);
-  const totalChecks = expectedCount + checkpointCount;
+  const assertionCount = stimModel.assertions?.length ?? 0;
+  const totalChecks = expectedCount + checkpointCount + assertionCount;
   stimCheckResults.clear();
+  stimAssertionResults.clear();
   stimCheckBuffer = '';
   stimCheckRunning = totalChecks > 0;
+  const compareParts: string[] = [];
+  if (expectedCount) compareParts.push(`${expectedCount} 个输出期望值`);
+  if (checkpointCount) compareParts.push(`${checkpointCount} 个检查点`);
+  if (assertionCount) compareParts.push(`${assertionCount} 个断言`);
   const compareNote = totalChecks > 0
-    ? `，比较 ${expectedCount} 个输出期望值${checkpointCount ? `和 ${checkpointCount} 个检查点` : ''}\n`
+    ? `，比较 ${compareParts.join('、')}\n`
     : '\n';
   const banner = `[激励] 顶层 ${stimModel.top}，生成临时 testbench ${tb.moduleName}，运行到 ${formatNs(stimModel.stopTime)} ns${compareNote}`;
   const launched = await launchSimulation({
@@ -4888,6 +5317,7 @@ async function runStimulus(): Promise<void> {
   if (!launched) {
     stimCheckRunning = false;
     stimCheckBuffer = '';
+    stimAssertionResults.clear();
     renderStimSignals();
     renderStimEditor();
     return;
@@ -5046,6 +5476,7 @@ async function saveStimParamsDialog(event: Event): Promise<void> {
     stimPorts = ports;
     stimModel = nextModel;
     stimCheckResults.clear();
+    stimAssertionResults.clear();
     stimCheckRunning = false;
     stimCheckBuffer = '';
     stimInputError = '';
@@ -5182,6 +5613,153 @@ function saveStimCheckpointsDialog(event: Event): void {
   showToast(checks.length ? `已保存 ${checks.length} 个输出检查点` : '已清除全部输出检查点', 'success');
 }
 
+function renderAssertionDialogRows(): void {
+  const list = $('assertion-list');
+  list.replaceChildren();
+  const ports = stimPorts.filter(port => port.direction === 'input' || port.direction === 'output');
+  if (!stimAssertionDraft.length) {
+    list.append(el('div', 'panel-hint', '尚未添加断言。点击下方「添加断言」指定时间、信号与比较条件。'));
+    return;
+  }
+  stimAssertionDraft.forEach((assertion, index) => {
+    const row = el('div', 'assertion-row');
+    const head = el('div', 'checkpoint-head');
+    head.append(el('span', 'checkpoint-index', `断言 ${index + 1}`));
+    const timeLabel = el('label', 'checkpoint-time');
+    timeLabel.append(el('span', '', '时间 (ns)'));
+    const timeInput = document.createElement('input');
+    timeInput.type = 'number';
+    timeInput.className = 'text-input mono';
+    timeInput.step = '0.001';
+    timeInput.min = '0';
+    timeInput.value = Number.isFinite(assertion.time) ? String(assertion.time) : '';
+    timeInput.addEventListener('input', () => {
+      const parsed = Number(timeInput.value);
+      assertion.time = Number.isFinite(parsed) ? parsed : Number.NaN;
+    });
+    timeLabel.append(timeInput);
+    head.append(timeLabel);
+    const signalLabel = el('label', 'checkpoint-time');
+    signalLabel.append(el('span', '', '信号'));
+    const signalSelect = document.createElement('select');
+    signalSelect.className = 'select';
+    for (const port of ports) {
+      const opt = document.createElement('option');
+      opt.value = port.name;
+      opt.textContent = port.width > 1 ? `${port.name} [${port.msb}:${port.lsb}]` : port.name;
+      signalSelect.append(opt);
+    }
+    if (!ports.some(port => port.name === assertion.signal) && ports[0]) assertion.signal = ports[0].name;
+    signalSelect.value = assertion.signal;
+    signalSelect.onchange = () => { assertion.signal = signalSelect.value; };
+    signalLabel.append(signalSelect);
+    head.append(signalLabel);
+    const opLabel = el('label', 'checkpoint-time');
+    opLabel.append(el('span', '', '比较'));
+    const opSelect = document.createElement('select');
+    opSelect.className = 'select';
+    for (const op of ['==', '!=']) {
+      const opt = document.createElement('option');
+      opt.value = op;
+      opt.textContent = op === '==' ? '等于 (==)' : '不等于 (!=)';
+      opSelect.append(opt);
+    }
+    opSelect.value = assertion.op === '!=' ? '!=' : '==';
+    opSelect.onchange = () => { assertion.op = opSelect.value === '!=' ? '!=' : '=='; };
+    opLabel.append(opSelect);
+    head.append(opLabel);
+    const remove = el('button', 'stim-remove', '×') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.title = '删除该断言';
+    remove.onclick = () => {
+      stimAssertionDraft.splice(index, 1);
+      renderAssertionDialogRows();
+    };
+    head.append(remove);
+    row.append(head);
+    const valueLabel = el('label', 'checkpoint-time assertion-value');
+    valueLabel.append(el('span', '', '期望值（HEX/BIN，可含 x/z/? 通配）'));
+    const valueInput = document.createElement('input');
+    valueInput.type = 'text';
+    valueInput.className = 'text-input mono';
+    valueInput.spellcheck = false;
+    valueInput.autocomplete = 'off';
+    valueInput.placeholder = '例如 0x1f、0b101? 或 10';
+    valueInput.value = assertion.value;
+    valueInput.addEventListener('input', () => { assertion.value = valueInput.value; });
+    valueLabel.append(valueInput);
+    row.append(valueLabel);
+    const result = stimAssertionResults.get(stimAssertionKey(assertion.time, assertion.signal));
+    if (result) {
+      const line = el('div', `assertion-result ${result.ok ? 'ok' : 'fail'}`);
+      const parts = [result.ok ? '上次运行结果：通过' : '上次运行结果：失败'];
+      if (result.expected) parts.push(`期望 ${result.expected}`);
+      if (result.actual) parts.push(`实际 ${result.actual}`);
+      if (result.error) parts.push(result.error);
+      line.textContent = parts.join(' · ');
+      row.append(line);
+    }
+    list.append(row);
+  });
+}
+
+function openStimAssertionsDialog(): void {
+  if (!stimModel || !stimPorts.length) return;
+  if (!stimPorts.some(port => port.direction === 'input' || port.direction === 'output')) {
+    showToast('当前顶层没有可断言的输入/输出端口', 'info');
+    return;
+  }
+  stimAssertionDraft = (stimModel.assertions ?? []).map(assertion => ({ ...assertion }));
+  $('assertion-error').textContent = '';
+  renderAssertionDialogRows();
+  $dialog('assertion-dialog').showModal();
+}
+
+function addAssertionRow(): void {
+  if (!stimModel) return;
+  const stop = Number.isFinite(stimModel.stopTime) && stimModel.stopTime > 0 ? stimModel.stopTime : 100;
+  let lastTime = -1;
+  for (const assertion of stimAssertionDraft) {
+    if (Number.isFinite(assertion.time)) lastTime = Math.max(lastTime, assertion.time);
+  }
+  const nextTime = lastTime < 0
+    ? Math.min(10, stop)
+    : Math.min(stop, roundTime(lastTime + 10));
+  const firstPort = stimPorts.find(port => port.direction === 'output')
+    ?? stimPorts.find(port => port.direction === 'input');
+  stimAssertionDraft.push({
+    time: Number.isFinite(nextTime) ? nextTime : 0,
+    signal: firstPort?.name ?? '',
+    op: '==',
+    value: '',
+  });
+  stimAssertionDraft.sort((a, b) => (Number.isFinite(a.time) ? a.time : Infinity) - (Number.isFinite(b.time) ? b.time : Infinity));
+  renderAssertionDialogRows();
+}
+
+function saveStimAssertionsDialog(event: Event): void {
+  event.preventDefault();
+  if (!stimModel) return;
+  const assertions: StimulusAssertion[] = stimAssertionDraft.map(assertion => ({
+    time: assertion.time,
+    signal: assertion.signal,
+    op: assertion.op,
+    value: assertion.value.trim(),
+  }));
+  const candidate: Stimulus = { ...stimModel, assertions };
+  const errors = validateStimulus(candidate, stimPorts).filter(error => error.includes('断言'));
+  if (errors.length) {
+    $('assertion-error').textContent = errors.join('；');
+    return;
+  }
+  if (assertions.length) stimModel.assertions = assertions;
+  else delete stimModel.assertions;
+  $dialog('assertion-dialog').close();
+  markStimChanged();
+  updateStimControls();
+  showToast(assertions.length ? `已保存 ${assertions.length} 个断言` : '已清除全部断言', 'success');
+}
+
 function bindStimulusPanel(): void {
   $select('stim-top').addEventListener('change', () => {
     if (stimBusy) return;
@@ -5192,7 +5770,9 @@ function bindStimulusPanel(): void {
     stimSelected = null;
     stimLoadedTop = '';
     stimCheckResults.clear();
+    stimAssertionResults.clear();
     stimCheckpointDraft = [];
+    stimAssertionDraft = [];
     $input('stim-stop').value = '100';
     setStimulusStatus('');
     renderStimSignals();
@@ -5203,17 +5783,21 @@ function bindStimulusPanel(): void {
   $button('stim-refresh').onclick = () => { void loadStimulusPorts(); };
   $button('stim-params').onclick = openStimParamsDialog;
   $button('stim-checkpoints').onclick = openStimCheckpointsDialog;
+  $button('stim-assertions').onclick = openStimAssertionsDialog;
   $button('stim-regression').onclick = () => { void runRegressionSuite(); };
   $button('stim-auto').onclick = () => {
     if (!project || !stimPorts.length || !stimTop) { showToast('请先读取端口', 'error'); return; }
     const previousExpect = stimModel?.expect ? { ...stimModel.expect } : {};
     const previousParams = stimModel?.params ? { ...stimModel.params } : {};
     const previousChecks = stimModel?.checks ? stimModel.checks.map(check => ({ time: check.time, expect: { ...check.expect } })) : [];
+    const previousAssertions = stimModel?.assertions ? stimModel.assertions.map(assertion => ({ ...assertion })) : [];
     stimModel = defaultStimulus(stimTop, stimPorts);
     stimModel.expect = previousExpect;
     stimModel.params = previousParams;
     if (previousChecks.length) stimModel.checks = previousChecks;
+    if (previousAssertions.length) stimModel.assertions = previousAssertions;
     stimCheckResults.clear();
+    stimAssertionResults.clear();
     if (!stimSelected || !stimPorts.some(p => p.name === stimSelected && p.direction === 'input')) {
       stimSelected = stimPorts.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name
         ?? stimPorts.find(p => p.direction === 'input')?.name ?? stimSelected;
@@ -5256,6 +5840,11 @@ function bindStimulusPanel(): void {
   $('export-tb-close').onclick = () => $dialog('export-tb-dialog').close();
   $('export-tb-cancel').onclick = () => $dialog('export-tb-dialog').close();
   $('export-tb-form').addEventListener('submit', event => { void submitStimulusExport(event); });
+
+  $('assertion-close').onclick = () => $dialog('assertion-dialog').close();
+  $('assertion-cancel').onclick = () => $dialog('assertion-dialog').close();
+  $('assertion-add').onclick = addAssertionRow;
+  $('assertion-form').addEventListener('submit', saveStimAssertionsDialog);
 }
 
 /* ------------------------------------------------------------------ */

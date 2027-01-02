@@ -776,6 +776,30 @@ export class NetlistController {
         }
         continue;
       }
+      if (stim.kind === 'sequence') {
+        const step = Number.isFinite(stim.step) && stim.step > 0 ? stim.step : 10;
+        const values = stim.values.filter(value => typeof value === 'string');
+        if (!values.length) continue;
+        const maxEdits = 5000;
+        let count = 0;
+        for (let index = 0; index * step <= stimulus.stopTime + 1e-9 && count < maxEdits; index += 1) {
+          const time = index * step;
+          const value = values[index % values.length];
+          try {
+            edits.push({
+              id: signal.id,
+              time: Math.max(0, Math.min(endTicks, Math.round(time * TICKS_PER_NS))),
+              value: parseStimulusBits(value, signal.width, false).split('').reverse() as Vector,
+              duration: 'end',
+            });
+          } catch (error) {
+            this.options.notify(`激励值无效：${errorText(error)}`, 'error');
+            return;
+          }
+          count += 1;
+        }
+        continue;
+      }
       if (stim.kind !== 'timeline') continue;
       const events = [...stim.events].sort((a, b) => a.time - b.time);
       for (const event of events) {
