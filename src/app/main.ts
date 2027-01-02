@@ -9,14 +9,17 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
-  AppInfo, BreakpointInput, BufferInput, CompileResult, PortInfo, ProjectConfig, ProjectData,
-  LintResult, OpenTextFileRequest, ReferenceVcdFile, RegressionResult, SaveFileRequest, SignalResult, SimEvent,
-  SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult, TextFile, VcdChunk,
+  AppInfo, BreakpointInput, BufferInput, CompileResult, CreateProjectRequest, CreateProjectResponse,
+  LintResult, OpenTextFileRequest, PortInfo, ProjectConfig, ProjectData, ReferenceVcdFile, RegressionResult,
+  SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult,
+  TextFile, VcdChunk,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
-  scanProjectTree, discoverModules, writeProjectFile, renameProjectFile, deleteProjectFile, CONFIG_FILE,
+  scanProjectTree, discoverModules, writeProjectFile, renameProjectPath, deleteProjectPath,
+  moveProjectPath, CONFIG_FILE,
 } from './project';
+import { NonEmptyDirectoryError, scaffoldProject } from './project-scaffold';
 import { checkProject } from './iverilog';
 import { runSynthesis } from './synthesis-run';
 import { runSlangLint } from './lint';
@@ -87,6 +90,13 @@ async function disposeSession(): Promise<void> {
 function ensureProject(): ProjectData {
   if (!currentProject) throw new Error('尚未打开项目');
   return currentProject;
+}
+
+function ensureProjectIdleForMutation(): void {
+  if (session && (session.state === 'compiling' || session.state === 'starting'
+    || session.state === 'running' || session.state === 'stopped')) {
+    throw new Error('请先停止仿真后再修改项目文件');
+  }
 }
 
 async function openProjectPath(target: string): Promise<ProjectData> {
@@ -186,6 +196,41 @@ function registerIpc(): void {
 
   handle('project:refresh', (): Promise<ProjectData> => reloadCurrentProject());
 
+  handle('project:selectDirectory', async (): Promise<string | null> => {
+    const options: Electron.OpenDialogOptions = {
+      title: '选择项目目录',
+      properties: ['openDirectory', 'createDirectory'],
+    };
+    const result = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, options)
+      : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths.length) return null;
+    return path.resolve(result.filePaths[0]);
+  });
+
+  handle('project:create', async (event, req: CreateProjectRequest): Promise<CreateProjectResponse> => {
+    try {
+      const result = await scaffoldProject(req?.directory ?? '', {
+        name: req?.name,
+        template: req?.template,
+        top: req?.top,
+        force: req?.force === true,
+      });
+      const project = await openProjectPath(result.directory);
+      return { ok: true, project };
+    } catch (error) {
+      if (error instanceof NonEmptyDirectoryError) {
+        return {
+          ok: false,
+          needsConfirm: true,
+          error: error.message,
+          existing: error.entries.slice(0, 12),
+        };
+      }
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
   handle('project:readFile', async (event, relPath: string): Promise<string> => {
     const project = ensureProject();
     return readProjectFile(project.root, relPath);
@@ -215,13 +260,25 @@ function registerIpc(): void {
 
   handle('project:createFile', async (event, relPath: string, text?: string): Promise<ProjectData> => {
     const project = ensureProject();
+    ensureProjectIdleForMutation();
     await createProjectFile(project.root, relPath, text ?? '');
     return reloadCurrentProject();
   });
 
   handle('project:renamePath', async (event, oldRelPath: string, newRelPath: string): Promise<ProjectData> => {
     const project = ensureProject();
-    await renameProjectFile(project.root, oldRelPath, newRelPath);
+    ensureProjectIdleForMutation();
+    await renameProjectPath(project.root, oldRelPath, newRelPath);
+    await disposeSession();
+    const updated = await loadProject(project.root);
+    currentProject = updated;
+    return updated;
+  });
+
+  handle('project:movePath', async (event, relPath: string, targetDir: string): Promise<ProjectData> => {
+    const project = ensureProject();
+    ensureProjectIdleForMutation();
+    await moveProjectPath(project.root, relPath, targetDir ?? '');
     await disposeSession();
     const updated = await loadProject(project.root);
     currentProject = updated;
@@ -230,7 +287,8 @@ function registerIpc(): void {
 
   handle('project:deletePath', async (event, relPath: string): Promise<ProjectData> => {
     const project = ensureProject();
-    await deleteProjectFile(project.root, relPath);
+    ensureProjectIdleForMutation();
+    await deleteProjectPath(project.root, relPath);
     await disposeSession();
     const updated = await loadProject(project.root);
     currentProject = updated;

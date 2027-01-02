@@ -11,9 +11,20 @@ import {
 } from '../src/app/vcd';
 import { parseIcarusDiagnostics } from '../src/app/iverilog';
 import {
-  compileFileList, createProjectFile, defaultConfig, deleteProjectFile, loadProject, normalizeConfig, normalizeTiming,
-  pickDefaultTop, renameProjectFile, safeResolve, saveProjectConfig,
+  compileFileList, createProjectFile, defaultConfig, deleteProjectDirectory, deleteProjectFile,
+  deleteProjectPath, loadProject, moveProjectPath, normalizeConfig, normalizeTiming,
+  pickDefaultTop, renameProjectFile, renameProjectPath, safeResolve, saveProjectConfig,
 } from '../src/app/project';
+import {
+  autosaveEntries, createAutosaveStore, normalizeAutosaveStore, remapAutosaveStore,
+  serializeAutosaveStore, withAutosaveRecord, withoutAutosaveRecord,
+} from '../src/app/autosave';
+import {
+  PROJECT_TEMPLATES, renderTemplateFiles,
+} from '../src/app/templates';
+import {
+  NonEmptyDirectoryError, buildTemplateConfig, scaffoldProject,
+} from '../src/app/project-scaffold';
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
 import { conditionSignals, evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
 import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
@@ -852,6 +863,206 @@ b11111111 "
       await assert.rejects(() => deleteProjectFile(dir, 'README.md'), /只能删除/);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('project path move/rename/delete for directories updates config and guards paths', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-dir-ops-'));
+    try {
+      await mkdir(path.join(dir, 'rtl', 'sub'), { recursive: true });
+      await mkdir(path.join(dir, 'tb'), { recursive: true });
+      await writeFile(path.join(dir, 'rtl', 'a.v'), 'module a; endmodule\n');
+      await writeFile(path.join(dir, 'rtl', 'sub', 'b.v'), 'module b; endmodule\n');
+      await writeFile(path.join(dir, 'rtl', 'sub', 'notes.txt'), 'not verilog\n');
+      await writeFile(path.join(dir, 'tb', 'tb_a.v'), 'module tb_a; a u(); endmodule\n');
+      await writeFile(path.join(dir, 'ivstudio.json'), JSON.stringify({
+        files: ['rtl/a.v', 'rtl/sub/b.v', 'tb/tb_a.v'],
+        includes: ['rtl', 'rtl/sub', 'other'],
+        debug: {
+          breakpoints: [
+            { file: 'rtl/a.v', line: 1 },
+            { file: 'rtl/sub/b.v', line: 2 },
+            { file: 'tb/tb_a.v', line: 1 },
+          ],
+          watches: ['a.x'],
+        },
+      }));
+
+      // Rename directory: files, includes and breakpoints move by prefix.
+      await renameProjectPath(dir, 'rtl', 'src');
+      let project = await loadProject(dir);
+      assert.deepEqual(project.verilogFiles, ['src/a.v', 'src/sub/b.v', 'tb/tb_a.v']);
+      assert.deepEqual(project.config.files, ['src/a.v', 'src/sub/b.v', 'tb/tb_a.v']);
+      assert.deepEqual(project.config.includes, ['src', 'src/sub', 'other']);
+      assert.deepEqual(project.config.debug.breakpoints.map(b => b.file), ['src/a.v', 'src/sub/b.v', 'tb/tb_a.v']);
+      await assert.rejects(() => renameProjectPath(dir, 'src', 'src/inner'), /自身内部/);
+      await assert.rejects(() => renameProjectPath(dir, 'src', 'tb/tb_a.v'), /目标文件已存在|目标目录已存在/);
+      await assert.rejects(() => renameProjectPath(dir, 'src', '../escape'), /超出项目目录/);
+
+      // Move a file into another directory.
+      const movedFile = await moveProjectPath(dir, 'src/a.v', 'tb');
+      assert.equal(movedFile, 'tb/a.v');
+      project = await loadProject(dir);
+      assert.deepEqual(project.verilogFiles, ['src/sub/b.v', 'tb/a.v', 'tb/tb_a.v']);
+      assert.deepEqual(project.config.files, ['tb/a.v', 'src/sub/b.v', 'tb/tb_a.v']);
+      assert.deepEqual(project.config.debug.breakpoints.map(b => b.file), ['tb/a.v', 'src/sub/b.v', 'tb/tb_a.v']);
+      await assert.rejects(() => moveProjectPath(dir, 'tb/a.v', 'missing'), /目标目录不存在/);
+      await assert.rejects(() => moveProjectPath(dir, 'src/sub', 'src/sub/inner'), /自身内部|目标目录不存在/);
+      await assert.rejects(() => moveProjectPath(dir, 'src/sub', '../escape'), /超出项目目录/);
+      // Moving to the same parent is a no-op.
+      assert.equal(await moveProjectPath(dir, 'tb/a.v', 'tb'), 'tb/a.v');
+
+      // Move a directory including includes and breakpoints entries.
+      const movedDir = await moveProjectPath(dir, 'src/sub', 'tb');
+      assert.equal(movedDir, 'tb/sub');
+      project = await loadProject(dir);
+      assert.ok(project.verilogFiles.includes('tb/sub/b.v'));
+      assert.ok(!project.verilogFiles.includes('src/sub/b.v'));
+      assert.deepEqual(project.config.files, ['tb/a.v', 'tb/sub/b.v', 'tb/tb_a.v']);
+      assert.deepEqual(project.config.includes, ['src', 'tb/sub', 'other']);
+      assert.deepEqual(project.config.debug.breakpoints.map(b => b.file), ['tb/a.v', 'tb/sub/b.v', 'tb/tb_a.v']);
+
+      // Delete a directory recursively: config references and non-Verilog files are removed.
+      await deleteProjectDirectory(dir, 'tb');
+      project = await loadProject(dir);
+      assert.deepEqual(project.verilogFiles, []);
+      assert.deepEqual(project.config.files, []);
+      assert.deepEqual(project.config.includes, ['src', 'other']);
+      assert.deepEqual(project.config.debug.breakpoints, []);
+      await assert.rejects(() => readFile(path.join(dir, 'tb', 'sub', 'notes.txt')), /ENOENT/);
+      await assert.rejects(() => deleteProjectDirectory(dir, 'tb'), /目录不存在/);
+      await assert.rejects(() => deleteProjectPath(dir, '.'), /超出项目目录/);
+      await assert.rejects(() => deleteProjectPath(dir, '../outside'), /超出项目目录/);
+      await assert.rejects(() => deleteProjectPath(dir, 'ivstudio.json'), /只能删除/);
+      await mkdir(path.join(dir, 'node_modules'), { recursive: true });
+      await assert.rejects(() => deleteProjectPath(dir, 'node_modules'), /受保护/);
+      // File deletion wrappers keep their Verilog-only behaviour.
+      await writeFile(path.join(dir, 'src', 'c.v'), 'module c; endmodule\n');
+      await deleteProjectFile(dir, 'src/c.v');
+      await assert.rejects(() => deleteProjectFile(dir, 'src/c.v'), /文件不存在/);
+      await assert.rejects(() => deleteProjectFile(dir, 'README.md'), /只能删除/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('autosave store: legacy string entries migrate to timestamped records', () => {
+    const legacy = {
+      version: 1,
+      files: {
+        'rtl/a.v': 'module a; endmodule\n',
+        './rtl/b.v': 'module b;\n',
+        '../escape.v': 'bad',
+        'empty/../x.v': 'bad',
+        'bad.v': 42,
+      },
+    };
+    const store = normalizeAutosaveStore(legacy);
+    assert.equal(store.version, 2);
+    assert.deepEqual(store.files['rtl/a.v'], { text: 'module a; endmodule\n', savedAt: 0 });
+    assert.deepEqual(store.files['rtl/b.v'], { text: 'module b;\n', savedAt: 0 });
+    assert.equal(store.files['../escape.v'], undefined);
+    assert.equal(store.files['x.v'], undefined);
+    assert.equal(store.files['bad.v'], undefined);
+
+    const withTime = withAutosaveRecord(store, 'rtl/a.v', 'module a; // edited\n', 1700000000123);
+    assert.deepEqual(withTime.files['rtl/a.v'], { text: 'module a; // edited\n', savedAt: 1700000000123 });
+    const added = withAutosaveRecord(withTime, 'tb/tb.v', 'module tb;\n', 1800000000000);
+    const entries = autosaveEntries(added);
+    assert.deepEqual(entries.map(entry => entry.path), ['tb/tb.v', 'rtl/a.v', 'rtl/b.v']);
+    assert.equal(entries[0].savedAt, 1800000000000);
+
+    const removed = withoutAutosaveRecord(added, 'rtl/b.v');
+    assert.equal(removed.files['rtl/b.v'], undefined);
+    assert.equal(withoutAutosaveRecord(removed, 'missing.v'), removed);
+    const remapped = remapAutosaveStore(added, rel => rel.startsWith('rtl/') ? `src/${rel.slice(4)}` : rel);
+    assert.deepEqual(Object.keys(remapped.files).sort(), ['src/a.v', 'src/b.v', 'tb/tb.v']);
+    // Round-trip through serialization accepts both versions.
+    const serialized = JSON.parse(serializeAutosaveStore(added));
+    assert.equal(serialized.version, 2);
+    assert.deepEqual(normalizeAutosaveStore(serialized), added);
+    assert.deepEqual(normalizeAutosaveStore(null), createAutosaveStore());
+    assert.deepEqual(normalizeAutosaveStore({ version: 99, files: { 'a.v': 'x' } }), createAutosaveStore());
+    // Malformed object records are dropped; missing/negative timestamps normalize to 0.
+    const mixed = normalizeAutosaveStore({
+      version: 2,
+      files: {
+        'ok.v': { text: 'ok', savedAt: 123 },
+        'legacy.v': 'legacy',
+        'bad-time.v': { text: 'x', savedAt: -5 },
+        'no-text.v': { savedAt: 10 },
+      },
+    });
+    assert.deepEqual(mixed.files['ok.v'], { text: 'ok', savedAt: 123 });
+    assert.deepEqual(mixed.files['legacy.v'], { text: 'legacy', savedAt: 0 });
+    assert.deepEqual(mixed.files['bad-time.v'], { text: 'x', savedAt: 0 });
+    assert.equal(mixed.files['no-text.v'], undefined);
+  });
+
+  await test('project templates and safe scaffolding', async () => {
+    assert.deepEqual(PROJECT_TEMPLATES.map(t => t.id), ['empty', 'counter', 'combinational']);
+    assert.deepEqual(renderTemplateFiles('empty'), []);
+    const counterFiles = renderTemplateFiles('counter');
+    assert.deepEqual(counterFiles.map(f => f.path), ['rtl/counter.v', 'tb/tb_counter.v']);
+    assert.ok(counterFiles[0].content.includes('module counter'));
+    assert.ok(counterFiles[1].content.includes('module tb_counter'));
+    const customCounter = renderTemplateFiles('counter', { top: 'tb_my_counter' });
+    assert.deepEqual(customCounter.map(f => f.path), ['rtl/counter.v', 'tb/tb_my_counter.v']);
+    assert.ok(customCounter[1].content.includes('module tb_my_counter'));
+    assert.throws(() => renderTemplateFiles('counter', { top: '1bad-name' }), /合法的 Verilog 标识符/);
+    const combFiles = renderTemplateFiles('combinational');
+    assert.deepEqual(combFiles.map(f => f.path), ['rtl/comb_logic.v', 'tb/tb_comb_logic.v']);
+    assert.ok(combFiles[0].content.includes('module comb_logic'));
+    const cfg = buildTemplateConfig('counter', 'demo', { top: 'tb_custom' });
+    assert.equal(cfg.config.name, 'demo');
+    assert.equal(cfg.config.top, 'tb_custom');
+    assert.deepEqual(cfg.config.files, ['rtl/counter.v', 'tb/tb_custom.v']);
+    assert.deepEqual(cfg.config.includes, ['rtl']);
+    assert.equal(buildTemplateConfig('empty', 'blank').config.top, '');
+
+    const parent = await mkdtemp(path.join(tmpdir(), 'ivstudio-newproj-'));
+    try {
+      const emptyDir = path.join(parent, 'empty-proj');
+      const emptyResult = await scaffoldProject(emptyDir, { template: 'empty', name: '空项目' });
+      assert.equal(emptyResult.template, 'empty');
+      const emptyProject = await loadProject(emptyDir);
+      assert.equal(emptyProject.hasProjectFile, true);
+      assert.equal(emptyProject.name, '空项目');
+      assert.deepEqual(emptyProject.verilogFiles, []);
+      assert.deepEqual(emptyProject.config.files, []);
+
+      const counterDir = path.join(parent, 'counter-proj');
+      const counterResult = await scaffoldProject(counterDir, { template: 'counter', top: 'tb_demo' });
+      assert.equal(counterResult.name, 'counter-proj');
+      const counterProject = await loadProject(counterDir);
+      assert.deepEqual(counterProject.verilogFiles, ['rtl/counter.v', 'tb/tb_demo.v']);
+      assert.deepEqual(counterProject.modules, ['counter', 'tb_demo']);
+      assert.equal(counterProject.config.top, 'tb_demo');
+      assert.equal(counterProject.config.standard, '2005');
+      assert.deepEqual(counterProject.config.files, ['rtl/counter.v', 'tb/tb_demo.v']);
+
+      const combDir = path.join(parent, 'comb-proj');
+      await scaffoldProject(combDir, { template: 'combinational' });
+      const combProject = await loadProject(combDir);
+      assert.deepEqual(combProject.modules, ['comb_logic', 'tb_comb_logic']);
+      assert.equal(combProject.config.top, 'tb_comb_logic');
+
+      // Non-empty directories require explicit confirmation (force).
+      await assert.rejects(
+        () => scaffoldProject(counterDir, { template: 'empty' }),
+        (error: unknown) => error instanceof NonEmptyDirectoryError && Array.isArray((error as NonEmptyDirectoryError).entries),
+      );
+      await writeFile(path.join(counterDir, 'keep.txt'), 'keep me\n');
+      await scaffoldProject(counterDir, { template: 'empty', name: '重写项目', force: true });
+      const rewritten = await loadProject(counterDir);
+      assert.equal(rewritten.name, '重写项目');
+      assert.deepEqual(rewritten.config.files, []);
+      assert.equal(rewritten.config.top, '');
+      assert.equal(await readFile(path.join(counterDir, 'keep.txt'), 'utf8'), 'keep me\n');
+      await assert.rejects(() => scaffoldProject('', { template: 'empty' }), /请选择或输入项目目录/);
+      await assert.rejects(() => scaffoldProject(path.parse(parent).root, { template: 'empty' }), /磁盘根目录/);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
     }
   });
 

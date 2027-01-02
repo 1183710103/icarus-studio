@@ -676,6 +676,7 @@ export class WaveformView {
       radixBtn.className = 'wave-radix';
       radixBtn.textContent = RADIX_LABELS[sig.radix];
       radixBtn.title = '点击切换进制';
+      radixBtn.setAttribute('aria-label', `切换 ${sig.var.displayPath} 进制`);
       radixBtn.onclick = (event) => {
         event.stopPropagation();
         const next = RADIX_ORDER[(RADIX_ORDER.indexOf(sig.radix) + 1) % RADIX_ORDER.length];
@@ -693,6 +694,7 @@ export class WaveformView {
       remove.className = 'wave-remove';
       remove.textContent = '×';
       remove.title = '移除信号';
+      remove.setAttribute('aria-label', `移除信号 ${sig.var.displayPath}`);
       remove.onclick = () => {
         if (this.selected === sig) this.selected = null;
         this.signals = this.signals.filter(s => s !== sig);
