@@ -56,6 +56,10 @@ function probePatched(vvpPath: string): boolean {
 
 export function resolveToolchain(appRoot: string, resourcesPath?: string): ToolchainInfo {
   const waveformConverters = resolveWaveformConverters(appRoot, resourcesPath);
+  const verible = {
+    veribleFormat: findVerible(appRoot, resourcesPath, 'format'),
+    veribleLint: findVerible(appRoot, resourcesPath, 'lint'),
+  };
   for (const prefix of prefixCandidates(appRoot, resourcesPath)) {
     const binDir = path.join(prefix, 'bin');
     const iverilog = path.join(binDir, process.platform === 'win32' ? 'iverilog.exe' : 'iverilog');
@@ -63,7 +67,7 @@ export function resolveToolchain(appRoot: string, resourcesPath?: string): Toolc
     if (isExecutable(iverilog) && isExecutable(vvp)) {
       return {
         iverilog, vvp, yosys: findYosys(appRoot, resourcesPath), slang: findSlang(appRoot, resourcesPath),
-        waveformConverters, patched: probePatched(vvp), source: 'bundled', prefix,
+        waveformConverters, ...verible, patched: probePatched(vvp), source: 'bundled', prefix,
       };
     }
   }
@@ -72,12 +76,12 @@ export function resolveToolchain(appRoot: string, resourcesPath?: string): Toolc
   if (iverilog || vvp) {
     return {
       iverilog, vvp, yosys: findYosys(appRoot, resourcesPath), slang: findSlang(appRoot, resourcesPath),
-      waveformConverters, patched: probePatched(vvp), source: iverilog && vvp ? 'system' : 'missing',
+      waveformConverters, ...verible, patched: probePatched(vvp), source: iverilog && vvp ? 'system' : 'missing',
     };
   }
   return {
     iverilog: '', vvp: '', yosys: findYosys(appRoot, resourcesPath), slang: findSlang(appRoot, resourcesPath),
-    waveformConverters, patched: false, source: 'missing',
+    waveformConverters, ...verible, patched: false, source: 'missing',
   };
 }
 
@@ -129,6 +133,8 @@ export function applyToolchainEnv(info: ToolchainInfo): void {
       addFront(path.join(toolRoot, 'lib'));
     }
   }
+  if (info.veribleFormat) addFront(path.dirname(info.veribleFormat));
+  if (info.veribleLint) addFront(path.dirname(info.veribleLint));
   if (info.yosys) {
     const toolRoot = path.dirname(path.dirname(info.yosys));
     addFront(path.dirname(info.yosys));
@@ -172,4 +178,28 @@ function findYosys(appRoot: string, resourcesPath?: string): string {
   }
   for (const candidate of candidates) if (isExecutable(candidate)) return candidate;
   return findOnPath('yosys') ?? '';
+}
+
+function findVerible(appRoot: string, resourcesPath: string | undefined, kind: 'format' | 'lint'): string {
+  const base = `verible-verilog-${kind}`;
+  const exe = process.platform === 'win32' ? `${base}.exe` : base;
+  const envFile = process.env[kind === 'format' ? 'IVSTUDIO_VERIBLE_FORMAT' : 'IVSTUDIO_VERIBLE_LINT'];
+  if (envFile && isExecutable(envFile)) return envFile;
+  const dirs: string[] = [];
+  if (process.env.IVSTUDIO_VERIBLE_DIR) dirs.push(process.env.IVSTUDIO_VERIBLE_DIR);
+  dirs.push(path.join(appRoot, 'vendor', 'verible'));
+  dirs.push(path.join(appRoot, 'vendor', 'verible', 'bin'));
+  dirs.push(path.join(appRoot, 'resources', 'toolchain', 'verible', 'bin'));
+  if (resourcesPath) {
+    dirs.push(path.join(resourcesPath, 'toolchain', 'verible', 'bin'));
+    dirs.push(path.join(resourcesPath, 'toolchain', 'verible'));
+    dirs.push(path.join(resourcesPath, 'toolchain', 'bin'));
+  }
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const candidate of [path.join(dir, exe), path.join(dir, 'bin', exe)]) {
+      if (isExecutable(candidate)) return candidate;
+    }
+  }
+  return findOnPath(base) ?? '';
 }

@@ -3,6 +3,7 @@
  * references/rename data) and slang lint integration.
  */
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,11 +12,31 @@ import {
   modulePortsInOrder, occurrencesForTarget, preprocessVerilog, serializeProjectIndex, type SymbolKind,
 } from '../src/app/verilog-index';
 import { runSlangLint } from '../src/app/lint';
+import {
+  formatVeribleSource, normalizeFormatLineRange, parseVeribleLintOutput, runVeribleLint,
+  validateFormatArgs, validateLintArgs,
+} from '../src/app/verible';
 import { loadProject } from '../src/app/project';
 import { resolveToolchain } from '../src/app/toolchain';
-import type { ProjectData } from '../src/app/protocol';
+import type { ProjectData, StyleLintSettings } from '../src/app/protocol';
 
 const toolchain = resolveToolchain(process.cwd(), undefined);
+
+function findVeribleBinary(kind: 'format' | 'lint'): string {
+  const exe = `verible-verilog-${kind}${process.platform === 'win32' ? '.exe' : ''}`;
+  const envFile = process.env[kind === 'format' ? 'IVSTUDIO_VERIBLE_FORMAT' : 'IVSTUDIO_VERIBLE_LINT'];
+  if (envFile && existsSync(envFile)) return envFile;
+  const dirs: string[] = [];
+  if (process.env.IVSTUDIO_VERIBLE_DIR) dirs.push(process.env.IVSTUDIO_VERIBLE_DIR);
+  dirs.push(path.join(process.cwd(), 'vendor/verible'));
+  dirs.push('/tmp/opencode/verible');
+  for (const dir of dirs) {
+    for (const candidate of [path.join(dir, 'bin', exe), path.join(dir, exe)]) {
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return '';
+}
 
 let passed = 0;
 const failures: string[] = [];
@@ -705,6 +726,183 @@ endmodule
       // An unsupported extra argument is rejected with a Chinese error message.
       const badExtra = await runSlangLint(withLint({ mode: 'full', preset: 'strict', extra: '--not-a-real-slang-option' }), toolchain.slang, []);
       assert.ok(badExtra.error && /[\u4e00-\u9fff]/.test(badExtra.error), JSON.stringify(badExtra));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('verible: argument validation, line ranges and output parsing', () => {
+    assert.deepEqual(
+      validateLintArgs('--ruleset=all --rules=+signal-name-style --check_syntax=true'),
+      ['--ruleset=all', '--rules=+signal-name-style', '--check_syntax=true'],
+    );
+    for (const bad of [
+      '; rm -rf /', '--rules=$(whoami)', '--ruleset=oops', '--autofix=inplace',
+      '--rules_config=/etc/passwd', '--rules', 'foo', '--check_syntax=maybe',
+    ]) {
+      assert.throws(() => validateLintArgs(bad), /[\u4e00-\u9fff]/, `lint arg should be rejected: ${bad}`);
+    }
+    assert.deepEqual(
+      validateFormatArgs('--column_limit=100 --indentation_spaces=2 --port_declarations_alignment=align --try_wrap_long_lines=false --line_terminator=CRLF'),
+      ['--column_limit=100', '--indentation_spaces=2', '--port_declarations_alignment=align', '--try_wrap_long_lines=false', '--line_terminator=CRLF'],
+    );
+    for (const bad of [
+      '--inplace=true', '--lines=1-2', '--column_limit=0', '--column_limit=-1', '--column_limit=99999',
+      '--indentation_spaces=100', '--assignment_statement_alignment=weird', '--flagfile=/tmp/x',
+      '; echo x', '--stdin_name=x', '--lines=1', '--failsafe_success=true',
+    ]) {
+      assert.throws(() => validateFormatArgs(bad), /[\u4e00-\u9fff]/, `format arg should be rejected: ${bad}`);
+    }
+    assert.equal(normalizeFormatLineRange(undefined), undefined);
+    assert.deepEqual(normalizeFormatLineRange({ start: 2, end: 3 }), { start: 2, end: 3 });
+    assert.throws(() => normalizeFormatLineRange({ start: 0, end: 2 }), /[\u4e00-\u9fff]/);
+    assert.throws(() => normalizeFormatLineRange({ start: 4, end: 2 }), /[\u4e00-\u9fff]/);
+
+    const output = [
+      '/tmp/work/src/rtl/top.v:2:6-12: Signal name does not match the naming convention defined by regex pattern: [a-z_0-9]+ [Style: signal-conventions] [signal-name-style]',
+      '/tmp/work/src/rtl/top.v:2:6-12: Signal name does not match the naming convention defined by regex pattern: [a-z_0-9]+ [Style: signal-conventions] [signal-name-style]',
+      'rtl/top.v:4:1: Declared module does not match the first dot-delimited component of file name: "top" [Style: file-names] [module-filename]',
+      '/tmp/work/src/rtl/top.v:6:10: syntax error at token ";"',
+      '-:3:1-9: syntax error at token "endmodule"',
+      '/tmp/work/src/rtl/top.v: /tmp/work/src/rtl/top.v:8:3: lexical error at token "x"',
+      '/tmp/work/src/not_a_diag.txt: No such file or directory',
+    ].join('\n');
+    const diags = parseVeribleLintOutput(output, '/tmp/work/src', '/tmp/work/src');
+    assert.equal(diags.length, 5, JSON.stringify(diags));
+    assert.ok(diags.every(d => d.source === 'verible'));
+    const signal = diags.find(d => d.line === 2)!;
+    assert.equal(signal.file, 'rtl/top.v');
+    assert.equal(signal.column, 6);
+    assert.equal(signal.severity, 'warning');
+    assert.match(signal.message, /Signal name does not match/);
+    assert.match(signal.message, /\[signal-name-style\]$/);
+    assert.doesNotMatch(signal.message, /Style:/);
+    const filename = diags.find(d => d.line === 4)!;
+    assert.equal(filename.file, 'rtl/top.v');
+    assert.equal(filename.severity, 'warning');
+    assert.match(filename.message, /\[module-filename\]$/);
+    const syntax = diags.find(d => d.line === 6)!;
+    assert.equal(syntax.severity, 'error');
+    assert.equal(syntax.file, 'rtl/top.v');
+    const stdinSyntax = diags.find(d => d.line === 3)!;
+    assert.equal(stdinSyntax.file, '');
+    assert.equal(stdinSyntax.severity, 'error');
+    const lexical = diags.find(d => d.line === 8)!;
+    assert.equal(lexical.severity, 'error');
+    assert.equal(lexical.file, 'rtl/top.v');
+  });
+
+  await test('verible: disabled and missing-tool lint cases return safely', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-verible-off-'));
+    try {
+      await writeFile(path.join(dir, 'sample.v'), 'module sample;\n  wire A;\nendmodule\n');
+      const project = await loadProject(dir);
+      const withStyle = (styleLint: StyleLintSettings): ProjectData => ({
+        ...project, config: { ...project.config, styleLint },
+      });
+      const disabled = await runVeribleLint(withStyle({ enabled: false, preset: 'all', rulesFile: '', args: '' }), '', []);
+      assert.equal(disabled.ok, true);
+      assert.deepEqual(disabled.diagnostics, []);
+      assert.equal(disabled.error, undefined);
+
+      const missing = await runVeribleLint(withStyle({ enabled: true, preset: 'default', rulesFile: '', args: '' }), '', []);
+      assert.equal(missing.ok, false);
+      assert.ok(missing.error && /未找到 Verible 样式检查工具/.test(missing.error), missing.error);
+
+      const badArg = await runVeribleLint(
+        withStyle({ enabled: true, preset: 'default', rulesFile: '', args: '--autofix=inplace' }),
+        process.execPath, [],
+      );
+      assert.ok(badArg.error && /不支持的 Verible 样式检查参数/.test(badArg.error), badArg.error);
+
+      const badPath = await runVeribleLint(
+        withStyle({ enabled: true, preset: 'default', rulesFile: '../escape.rules', args: '' }),
+        process.execPath, [],
+      );
+      assert.ok(badPath.error && /路径/.test(badPath.error), badPath.error);
+
+      const missingRules = await runVeribleLint(
+        withStyle({ enabled: true, preset: 'default', rulesFile: 'missing.rules', args: '' }),
+        process.execPath, [],
+      );
+      assert.ok(missingRules.error && /规则配置文件不存在/.test(missingRules.error), missingRules.error);
+
+      const missingFormat = await formatVeribleSource('', { text: 'module x;\nendmodule\n' });
+      assert.equal(missingFormat.ok, false);
+      assert.match(missingFormat.error ?? '', /未找到 Verible 格式化工具/);
+      const emptyFormat = await formatVeribleSource('', { text: '' });
+      assert.equal(emptyFormat.ok, true);
+      assert.equal(emptyFormat.text, '');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('verible: formatter/linter integration with official release binaries', async () => {
+    const formatBin = findVeribleBinary('format');
+    const lintBin = findVeribleBinary('lint');
+    if (!formatBin || !lintBin) {
+      console.log('  (skipped: Verible binaries not found; set IVSTUDIO_VERIBLE_DIR or extract to /tmp/opencode/verible)');
+      return;
+    }
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-verible-int-'));
+    try {
+      const source = 'module style_test;\n  wire BadName = 1\'b0;\nendmodule\n';
+      await writeFile(path.join(dir, 'style_test.v'), source);
+      await writeFile(path.join(dir, 'custom.rules'), '+signal-name-style\n');
+      const project = await loadProject(dir);
+      const withStyle = (styleLint: StyleLintSettings): ProjectData => ({
+        ...project, config: { ...project.config, styleLint },
+      });
+      const allResult = await runVeribleLint(
+        withStyle({ enabled: true, preset: 'all', rulesFile: '', args: '' }), lintBin, [],
+      );
+      assert.equal(allResult.error, undefined, allResult.error);
+      assert.equal(allResult.ok, false, allResult.log);
+      const signalDiag = allResult.diagnostics.find(d =>
+        d.source === 'verible' && d.file === 'style_test.v' && d.line === 2 && /signal-name-style/.test(d.message));
+      assert.ok(signalDiag, JSON.stringify(allResult.diagnostics));
+      assert.equal(signalDiag!.severity, 'warning');
+
+      const overlayResult = await runVeribleLint(
+        withStyle({ enabled: true, preset: 'all', rulesFile: '', args: '' }), lintBin,
+        [{ path: 'style_test.v', text: 'module style_test;\n  wire ok_name = 1\'b0;\n  wire BadBuffer = 1\'b0;\nendmodule\n' }],
+      );
+      assert.equal(overlayResult.error, undefined, overlayResult.error);
+      assert.ok(overlayResult.diagnostics.some(d =>
+        d.source === 'verible' && d.file === 'style_test.v' && d.line === 3 && /signal-name-style/.test(d.message)),
+      JSON.stringify(overlayResult.diagnostics));
+
+      const rulesResult = await runVeribleLint(
+        withStyle({ enabled: true, preset: 'default', rulesFile: 'custom.rules', args: '' }), lintBin, [],
+      );
+      assert.equal(rulesResult.error, undefined, rulesResult.error);
+      assert.ok(rulesResult.diagnostics.some(d => d.file === 'style_test.v' && /signal-name-style/.test(d.message)),
+        JSON.stringify(rulesResult.diagnostics));
+
+      const src = 'module m(input wire clk,output reg [3:0] q);\nalways @(posedge clk) q<=q+1;\nendmodule\n';
+      const fmt = await formatVeribleSource(formatBin, { text: src, file: 'm.v' });
+      assert.equal(fmt.ok, true, fmt.error);
+      assert.match(fmt.text!, /input wire clk,[\s\S]*output reg \[3:0\] q/);
+      assert.match(fmt.text!, /q <= q \+ 1;/);
+
+      const partial = await formatVeribleSource(formatBin, { text: src, file: 'm.v', lineRange: { start: 2, end: 2 } });
+      assert.equal(partial.ok, true, partial.error);
+      assert.match(partial.text!, /^module m\(input wire clk,output reg \[3:0\] q\);$/m);
+      assert.match(partial.text!, /q <= q \+ 1;/);
+
+      const broken = await formatVeribleSource(formatBin, { text: 'module m;\nwire a = ;\nendmodule\n', file: 'm.v' });
+      assert.equal(broken.ok, false);
+      assert.ok(broken.error && /[\u4e00-\u9fff]/.test(broken.error), broken.error);
+      assert.ok((broken.diagnostics ?? []).some(d => d.line === 2 && d.severity === 'error'), JSON.stringify(broken.diagnostics));
+
+      const badArg = await formatVeribleSource(formatBin, { text: src, args: '--inplace=true' });
+      assert.equal(badArg.ok, false);
+      assert.ok(badArg.error && /不支持的 Verible 格式化参数/.test(badArg.error), badArg.error);
+
+      const missing = await formatVeribleSource('', { text: src });
+      assert.equal(missing.ok, false);
+      assert.ok(missing.error && /未找到 Verible 格式化工具/.test(missing.error), missing.error);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

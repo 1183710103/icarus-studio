@@ -7,12 +7,16 @@
  *     resources/app/{package.json,dist/...}
  *     resources/toolchain/iverilog/{bin,lib,...}   patched Icarus Verilog
  *     resources/toolchain/{bin,lib,libexec,share,license}  Yosys + slang + ABC + waveform converters
+ *     resources/toolchain/verible/{bin,LICENSE,NOTICE.md} Verible formatter + style linter
+ *     resources/toolchain/{bin,lib,libexec,share,license}  Yosys + slang + ABC
  *     resources/source/{app,iverilog}              corresponding source (GPL)
  *     LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs/...
  *
  * No network access is required or attempted: the Electron ZIP is taken from
  * --electron-zip, runtime/, or the local Electron cache; the toolchains come
- * from vendor/iverilog/out and --toolchain (default /opt/oss-cad-suite).
+ * from vendor/iverilog/out, --toolchain (default /opt/oss-cad-suite) and
+ * --verible-dir / IVSTUDIO_VERIBLE_DIR (default /tmp/opencode/verible or
+ * vendor/verible, pinned to Verible v0.0-4318-g18044dc8).
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -30,6 +34,7 @@ const { values: args } = parseArgs({
   options: {
     platform: { type: 'string', default: process.platform },
     toolchain: { type: 'string' },
+    'verible-dir': { type: 'string' },
     'electron-zip': { type: 'string' },
     'output-dir': { type: 'string', default: 'release' },
     'skip-archive': { type: 'boolean', default: false },
@@ -92,6 +97,55 @@ for (const name of toolBins) {
 }
 if (!(await exists(path.join(toolchainRoot, 'share/yosys')))) {
   throw new Error(`OSS CAD Suite 缺少 share/yosys（${toolchainRoot}）`);
+}
+
+// ---------------------------------------------------------------- Verible
+const VERIBLE_VERSION = 'v0.0-4318-g18044dc8';
+const veribleExe = windows ? '.exe' : '';
+const veribleBinNames = ['verible-verilog-format', 'verible-verilog-lint'].map(name => name + veribleExe);
+const veribleExplicit = args['verible-dir'] || process.env.IVSTUDIO_VERIBLE_DIR;
+let veribleRoot;
+let veribleBinaries;
+if (veribleExplicit) {
+  veribleRoot = path.resolve(veribleExplicit);
+  if (!(await exists(veribleRoot))) {
+    throw new Error(`未找到 Verible 目录：${veribleRoot}。请通过 --verible-dir 或 IVSTUDIO_VERIBLE_DIR 指定包含 verible-verilog-format / verible-verilog-lint 的目录`);
+  }
+  veribleBinaries = {};
+  for (const name of veribleBinNames) {
+    const found = path.join(veribleRoot, 'bin', name);
+    const located = (await exists(found)) ? found : await findFileRecursive(veribleRoot, name);
+    if (!located) {
+      throw new Error(`Verible 目录缺少 ${name}（${veribleRoot}）。请使用官方 ${VERIBLE_VERSION} ${windows ? 'win64' : 'linux-static-x86_64'} 发行包`);
+    }
+    veribleBinaries[name] = located;
+  }
+} else {
+  const missing = [];
+  for (const candidate of [path.join(root, 'vendor/verible'), '/tmp/opencode/verible']) {
+    if (!(await exists(candidate))) continue;
+    const found = {};
+    let complete = true;
+    for (const name of veribleBinNames) {
+      const located = (await exists(path.join(candidate, 'bin', name)))
+        ? path.join(candidate, 'bin', name)
+        : await findFileRecursive(candidate, name);
+      if (!located) { complete = false; missing.push(`${candidate} 缺少 ${name}`); break; }
+      found[name] = located;
+    }
+    if (complete) { veribleRoot = candidate; veribleBinaries = found; break; }
+  }
+  if (!veribleRoot) {
+    throw new Error(
+      `未找到 Verible 工具链（${VERIBLE_VERSION}）。请下载官方发行包并解压到 vendor/verible 或 /tmp/opencode/verible，` +
+      '或通过 --verible-dir / IVSTUDIO_VERIBLE_DIR 指定目录。\n' +
+      'Linux x86_64: https://github.com/chipsalliance/verible/releases/download/' + VERIBLE_VERSION + '/verible-' + VERIBLE_VERSION + '-linux-static-x86_64.tar.gz\n' +
+      '  SHA-256: b8a949679a10ee2f469c2966e251ff9e39c738938897691e92cbdedc89f7e88d\n' +
+      'Windows x64: https://github.com/chipsalliance/verible/releases/download/' + VERIBLE_VERSION + '/verible-' + VERIBLE_VERSION + '-win64.zip\n' +
+      '  SHA-256: 6fcb359b9bfde0c2c0a4ccc5e13a4eb0529cc7aecba70face15f87c16a10e812' +
+      (missing.length ? `\n已检查目录：${missing.join('；')}` : ''),
+    );
+  }
 }
 
 // ---------------------------------------------------------------- Electron ZIP
@@ -174,6 +228,45 @@ await cp(ivlOut, path.join(toolDir, 'iverilog'), { recursive: true, verbatimSyml
 await copyFile(path.join(root, 'vendor/iverilog/README.md'), path.join(toolDir, 'iverilog/README.md'));
 
 // ---------------------------------------------------------------- OSS CAD Suite subset (Yosys / ABC / slang / waveform converters)
+// ---------------------------------------------------------------- Verible (formatter + style linter)
+const veribleDir = path.join(toolDir, 'verible');
+await mkdir(path.join(veribleDir, 'bin'), { recursive: true });
+for (const name of veribleBinNames) {
+  const dest = path.join(veribleDir, 'bin', name);
+  await copyFile(veribleBinaries[name], dest);
+  if (!windows) await chmod(dest, 0o755);
+}
+let veribleLicenseCopied = false;
+for (const candidate of [
+  path.join(veribleRoot, 'LICENSE'),
+  path.join(root, 'vendor/verible/LICENSE'),
+]) {
+  if (await exists(candidate)) {
+    await copyFile(candidate, path.join(veribleDir, 'LICENSE'));
+    veribleLicenseCopied = true;
+    break;
+  }
+}
+if (!veribleLicenseCopied) {
+  throw new Error('缺少 Verible Apache-2.0 LICENSE 文件（请保留 vendor/verible/LICENSE 或将其复制到 Verible 目录）');
+}
+let veribleNoticeCopied = false;
+for (const candidate of [
+  path.join(veribleRoot, 'NOTICE.md'),
+  path.join(root, 'vendor/verible/NOTICE.md'),
+]) {
+  if (await exists(candidate)) {
+    await copyFile(candidate, path.join(veribleDir, 'NOTICE.md'));
+    veribleNoticeCopied = true;
+    break;
+  }
+}
+if (!veribleNoticeCopied) {
+  await writeFile(path.join(veribleDir, 'NOTICE.md'),
+    `Verible ${VERIBLE_VERSION}\nSource: https://github.com/chipsalliance/verible\nLicense: Apache-2.0\n`);
+}
+
+// ---------------------------------------------------------------- OSS CAD Suite subset (Yosys / ABC / slang)
 await mkdir(path.join(toolDir, 'bin'), { recursive: true });
 await mkdir(path.join(toolDir, 'lib'), { recursive: true });
 if (await exists(path.join(toolchainRoot, 'libexec'))) await mkdir(path.join(toolDir, 'libexec'), { recursive: true });
@@ -280,7 +373,7 @@ if (await exists(path.join(root, 'vendor/iverilog/patches'))) {
 }
 const appSource = path.join(sourceDir, 'app');
 await mkdir(appSource, { recursive: true });
-for (const rel of ['src', 'scripts', 'test', 'docs', 'package.json', 'package-lock.json', 'tsconfig.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSE.Verilog-IDE-MIT']) {
+for (const rel of ['src', 'scripts', 'test', 'docs', 'package.json', 'package-lock.json', 'tsconfig.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSE.Verilog-IDE-MIT', 'vendor/verible']) {
   const src = path.join(root, rel);
   if (await exists(src)) await cp(src, path.join(appSource, rel), { recursive: true });
 }

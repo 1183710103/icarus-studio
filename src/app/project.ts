@@ -5,7 +5,7 @@
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { BreakpointInput, DebugSettings, FileNode, LintSettings, ProjectConfig, ProjectData, Standard, SynthesisSettings, TimingSettings, WatchpointInput } from './protocol';
+import type { BreakpointInput, DebugSettings, FileNode, FormatterSettings, LintSettings, ProjectConfig, ProjectData, Standard, StyleLintSettings, SynthesisSettings, TimingSettings, WatchpointInput } from './protocol';
 import { DEFAULT_NETLIST_PALETTE, normalizeNetlistPalette } from '../netlist-palette';
 
 export const CONFIG_FILE = 'ivstudio.json';
@@ -48,6 +48,8 @@ export function defaultConfig(name = ''): ProjectConfig {
     vcdDepth: 0,
     synthesis: { template: 'rtl-debug', script: '', top: '' },
     lint: { mode: 'full', preset: 'strict', extra: '' },
+    styleLint: { enabled: true, preset: 'default', rulesFile: '', args: '' },
+    formatter: { args: '' },
     timing: { clockPeriodNs: 1, endNs: 100, delaysNs: {} },
     debug: { breakpoints: [], watches: [] },
     netlistPalette: { ...DEFAULT_NETLIST_PALETTE },
@@ -77,6 +79,25 @@ function normalizeLint(raw: unknown): LintSettings {
   const mode = input.mode === 'quick' ? 'quick' : 'full';
   const preset = input.preset === 'default' || input.preset === 'all' ? input.preset : 'strict';
   return { mode, preset, extra: typeof input.extra === 'string' ? input.extra.trim() : '' };
+}
+
+function normalizeStyleLint(raw: unknown): StyleLintSettings {
+  const input = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+  const preset = input.preset === 'all' || input.preset === 'none' ? input.preset : 'default';
+  const rulesFile = typeof input.rulesFile === 'string'
+    ? toPosix(input.rulesFile.trim().replace(/\\/g, '/')).replace(/^\.\//, '')
+    : '';
+  return {
+    enabled: input.enabled !== false,
+    preset,
+    rulesFile,
+    args: typeof input.args === 'string' ? input.args.trim() : '',
+  };
+}
+
+function normalizeFormatter(raw: unknown): FormatterSettings {
+  const input = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+  return { args: typeof input.args === 'string' ? input.args.trim() : '' };
 }
 
 function normalizeSynthesis(raw: unknown): SynthesisSettings {
@@ -163,6 +184,8 @@ function normalizeConfig(raw: unknown, fallbackName: string): ProjectConfig {
     vcdDepth: Number.isInteger(depth) && depth >= 0 ? depth : 0,
     synthesis: normalizeSynthesis(input.synthesis),
     lint: normalizeLint(input.lint),
+    styleLint: normalizeStyleLint(input.styleLint),
+    formatter: normalizeFormatter(input.formatter),
     timing: normalizeTiming(input.timing),
     debug: normalizeDebug(input.debug),
     netlistPalette: normalizeNetlistPalette(input.netlistPalette),
@@ -418,6 +441,16 @@ async function rewriteConfigReferences(
     }
     if (listChanged) {
       raw[field] = next;
+      changed = true;
+    }
+  }
+  const styleLint = raw.styleLint && typeof raw.styleLint === 'object' && !Array.isArray(raw.styleLint)
+    ? raw.styleLint as Record<string, unknown>
+    : undefined;
+  if (styleLint && typeof styleLint.rulesFile === 'string' && styleLint.rulesFile.trim()) {
+    const mapped = mapNorm(styleLint.rulesFile);
+    if (mapped !== styleLint.rulesFile) {
+      styleLint.rulesFile = mapped ?? '';
       changed = true;
     }
   }
