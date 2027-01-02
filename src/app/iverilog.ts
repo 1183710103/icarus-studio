@@ -193,6 +193,10 @@ export interface CompileOptions {
   probe?: { vcdPath: string; depth: number };
   /** Pass -Wall to iverilog (used by compile checks, not simulation runs). */
   warnings?: boolean;
+  /** Optional top-module parameter overrides passed as -P<top>.<NAME>=<value>. */
+  parameterOverrides?: Record<string, string>;
+  /** Alias for parameterOverrides. */
+  params?: Record<string, string>;
 }
 
 export interface IcarusCompileOutput {
@@ -217,7 +221,18 @@ export async function compileInOverlay(options: CompileOptions): Promise<IcarusC
   for (const include of config.includes) args.push('-I', include);
   for (const define of config.defines) args.push('-D', define);
   const top = options.top ?? config.top;
-  if (top) args.push('-s', top);
+  if (top) {
+    args.push('-s', top);
+    const overrides = options.parameterOverrides ?? options.params ?? {};
+    for (const [name, rawValue] of Object.entries(overrides)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(name)) continue;
+      if (typeof rawValue !== 'string') continue;
+      const value = rawValue.trim();
+      if (!value || value.includes('//') || value.includes('/*')) continue;
+      if (!/^[A-Za-z0-9_$'()+\-*/%<>=!&|^~?:. \[\]]+$/.test(value)) continue;
+      args.push(`-P${top}.${name}=${value}`);
+    }
+  }
   const files = [...options.files];
   if (probe && top) {
     const probePath = path.join(overlay.root, '.ivstudio_vcd_probe.v');

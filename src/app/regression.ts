@@ -8,7 +8,8 @@ import path from 'node:path';
 import { extractTopPorts } from './ports';
 import { SimSession } from './sim-session';
 import {
-  coerceStimulus, generateTestbench, uniqueTbModuleName, validateStimulus,
+  coerceStimulus, formatNs, generateTestbench, parseStimulusMarker, roundTime,
+  sanitizeParameterOverrides, uniqueTbModuleName, validateStimulus,
 } from './stimulus';
 import type { ProjectData, RegressionItem, RegressionResult, SimEvent } from './protocol';
 
@@ -16,14 +17,33 @@ function itemErrorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function parseStimExpLines(output: string): Map<string, 'PASS' | 'FAIL'> {
-  const result = new Map<string, 'PASS' | 'FAIL'>();
+interface StimulusMarkerResults {
+  exp: Map<string, 'PASS' | 'FAIL'>;
+  chk: Map<string, 'PASS' | 'FAIL'>;
+  chkFailures: { key: string; time: number; port: string }[];
+}
+
+function parseStimulusMarkers(output: string): StimulusMarkerResults {
+  const exp = new Map<string, 'PASS' | 'FAIL'>();
+  const chk = new Map<string, 'PASS' | 'FAIL'>();
+  const chkFailures: { key: string; time: number; port: string }[] = [];
   for (const rawLine of output.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    const match = /^@@STIMEXP (PASS|FAIL) (\S+)(?:\s+.*)?$/.exec(line);
-    if (match) result.set(match[2], match[1] as 'PASS' | 'FAIL');
+    const marker = parseStimulusMarker(rawLine);
+    if (!marker) continue;
+    if (marker.kind === 'exp') {
+      const previous = exp.get(marker.port);
+      if (previous === 'FAIL' || marker.status === 'FAIL') exp.set(marker.port, 'FAIL');
+      else exp.set(marker.port, 'PASS');
+      continue;
+    }
+    const time = roundTime(marker.time ?? 0);
+    const key = `${formatNs(time)}:${marker.port}`;
+    const previous = chk.get(key);
+    if (previous === 'FAIL' || marker.status === 'FAIL') chk.set(key, 'FAIL');
+    else chk.set(key, 'PASS');
+    if (marker.status === 'FAIL') chkFailures.push({ key, time, port: marker.port });
   }
-  return result;
+  return { exp, chk, chkFailures };
 }
 
 export async function runStimulusRegression(
@@ -53,9 +73,11 @@ export async function runStimulusRegression(
           && String((raw as Record<string, unknown>).top).trim()) {
         top = String((raw as Record<string, unknown>).top).trim();
       }
+      const rawRecord = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+      const params = sanitizeParameterOverrides(rawRecord.params);
       const ports = await extractTopPorts({
         iverilogPath, vvpPath, projectRoot: project.root, config: project.config,
-        verilogFiles: project.verilogFiles, top, buffers: [],
+        verilogFiles: project.verilogFiles, top, buffers: [], params,
       });
       const stimulus = coerceStimulus(raw, top, ports);
       if (!stimulus.expect) stimulus.expect = {};
@@ -66,6 +88,17 @@ export async function runStimulusRegression(
       });
       const expectedPorts = ports.filter(port =>
         port.direction === 'output' && (stimulus.expect?.[port.name] ?? '').trim() !== '');
+      const checkpointChecks: { time: number; port: typeof ports[number] }[] = [];
+      for (const check of stimulus.checks ?? []) {
+        const time = roundTime(check.time);
+        for (const port of ports) {
+          if (port.direction !== 'output') continue;
+          const rawExpect = check.expect?.[port.name];
+          if (typeof rawExpect === 'string' && rawExpect.trim() !== '') {
+            checkpointChecks.push({ time, port });
+          }
+        }
+      }
       let output = '';
       let session: SimSession | undefined;
       try {
@@ -112,12 +145,28 @@ export async function runStimulusRegression(
           });
           continue;
         }
-        const checks = parseStimExpLines(output);
+        const markers = parseStimulusMarkers(output);
         const failures: string[] = [];
         for (const port of expectedPorts) {
-          const state = checks.get(port.name);
+          const state = markers.exp.get(port.name);
           if (!state) failures.push(`${port.name}：未输出比较结果`);
           else if (state === 'FAIL') failures.push(`${port.name}：输出不匹配`);
+        }
+        const expectedCheckKeys = new Set<string>();
+        for (const { time, port } of checkpointChecks) {
+          const key = `${formatNs(time)}:${port.name}`;
+          expectedCheckKeys.add(key);
+          const state = markers.chk.get(key);
+          if (!state) {
+            failures.push(`检查点 ${port.name} @ ${formatNs(time)} ns：未输出比较结果`);
+          } else if (state === 'FAIL') {
+            failures.push(`检查点 ${port.name} @ ${formatNs(time)} ns：输出不匹配`);
+          }
+        }
+        for (const fail of markers.chkFailures) {
+          if (expectedCheckKeys.has(fail.key)) continue;
+          const message = `检查点 ${fail.port} @ ${formatNs(fail.time)} ns：输出不匹配`;
+          if (!failures.includes(message)) failures.push(message);
         }
         if (failures.length) {
           items.push({
@@ -126,11 +175,16 @@ export async function runStimulusRegression(
             ...(logTail ? { output: logTail } : {}),
           });
         } else {
+          const finalCount = expectedPorts.length;
+          const checkCount = checkpointChecks.length;
+          let summary: string;
+          if (finalCount && checkCount) summary = `${finalCount} 个输出全部匹配（含 ${checkCount} 个检查点）`;
+          else if (finalCount) summary = `${finalCount} 个输出全部匹配`;
+          else if (checkCount) summary = `${checkCount} 个检查点全部匹配`;
+          else summary = '运行完成（未设置期望值）';
           items.push({
             file, top, ok: true, status: 'passed',
-            summary: expectedPorts.length
-              ? `${expectedPorts.length} 个输出全部匹配`
-              : '运行完成（未设置期望值）',
+            summary,
           });
         }
       } catch (error) {

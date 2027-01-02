@@ -313,7 +313,12 @@ export interface IpcApi {
   inputSim(text: string): Promise<void>;
   runSynth(req: SynthRequest): Promise<SynthResult>;
   runLint(buffers: BufferInput[]): Promise<LintResult>;
-  extractPorts(req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]>;
+  extractPorts(req: {
+    buffers: BufferInput[];
+    top: string;
+    params?: Record<string, string>;
+    parameterOverrides?: Record<string, string>;
+  }): Promise<PortInfo[]>;
   runStimulusRegression(): Promise<RegressionResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;

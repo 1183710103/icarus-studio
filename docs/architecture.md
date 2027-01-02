@@ -1,6 +1,6 @@
 # 架构与设计决策
 
-> 状态：2027-01-01，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后更新。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动。项目名 `Icarus Studio` 为占位名。
 > 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
@@ -135,22 +135,37 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
     重置仿真时钟/输入时间线并同步 QIS 时间轴——已完成；
   - 未包含：配色编辑、波形/源码 → 原理图反向探测（见 M2 报告）。
 - **M3 无 TB 激励 + 导出 TB（核心已交付，见 `docs/m3-report.md`）**：
-  - Stimulus 模型（时钟/时间线，JSON 保存为 `stimulus/<top>.ivstim`）——已完成；
+  - Stimulus 模型（时钟/时间线/随机，JSON 保存为 `stimulus/<top>.ivstim`）——已完成；
   - 顶部输入端口提取（编译 + vvp 调试协议 READY/TREE，无需解析 Verilog）——已完成；
   - 时钟/复位按名称自动识别与默认激励、校验、中文错误提示——已完成；
-  - 底部「激励」面板：端口列表、时钟参数编辑、时间线事件表格编辑、自动保存、预览 TB、复制、导出 TB——已完成；
-  - 指定输出端口期望值比较：在激励面板选择输出端口输入期望值（HEX/BIN，支持 `x`/`z`/`?` 忽略位并带掩码
+  - 底部「激励」面板：端口列表、时钟参数编辑、时间线事件表格编辑、选中输入信号的紧凑离线 SVG 时间线预览
+    （时间轴、边沿/值标签、随机范围示意）、自动保存、预览 TB、复制、导出 TB——已完成；
+  - 随机激励（已完成）：`StimulusSignal` 增加 `{kind:'random'; seed; interval; mode?:'uniform'|'toggle'}`；
+    种子为 32 位整数、更新间隔最小 1 ps，校验/coerce/默认设置与 UI 均支持；生成 TB 使用 Verilog-2005
+    `$random(seed)`（>32 位按分块抽取）从 0 到 `stopTime` 按间隔确定性驱动，均匀随机直接赋值、随机翻转按随机掩码
+    XOR 当前值，相同配置与种子重复运行结果一致；
+  - 指定输出端口结束时期望值比较：在激励面板选择输出端口输入期望值（HEX/BIN，支持 `x`/`z`/`?` 忽略位并带掩码
     比较，随 `ivstim` 保存），生成 TB 在结束时间比较并输出 `@@STIMEXP` 标记，渲染进程解析后显示通过/失败、
     期望/实际/掩码/差异 —— 已完成；
-  - 顶层参数覆盖（已完成）：`Stimulus.params` 随 `ivstim` 保存，生成 TB 实例化上写入 `#(.NAME(value))`，
-    激励面板「参数…」读取项目索引中的 parameter 默认值并校验后保存——已完成；
-  - 自动生成标准 Verilog-2005 testbench（时钟发生器、时间线事件、$dumpfile/$dumpvars、$finish）——已完成；
+  - 多时间输出检查点（已完成）：`Stimulus.checks?: {time; expect}[]` 保存多个检查点，校验时间有限、
+    `0 <= time <= stopTime`、无重复时间、输出端口有效且期望值可被 `parseExpectedSpec` 解析；生成 TB 将检查点与
+    时间线事件按时间顺序合并，在对应时刻通过 `$strobe` + 预比较 wire 输出
+    `@@STIMCHK PASS|FAIL <time_ns> <port> <expected> <actual>`（postponed 区域采样，时序逻辑 NBA 已稳定），
+    `@@STIMEXP` 与结束时间 `$finish` 保持不变且只执行一次；渲染进程中「检查点…」对话框可增删改检查点时间与各输出
+    期望值，端口摘要/详情汇总全部检查点结果并在失败时显示时间，回归 runner 同样校验 `@@STIMCHK` 失败与缺失结果；
+  - 顶层参数覆盖（已完成）：`Stimulus.params` 随 `ivstim` 保存，生成 TB 实例化上写入 `#(.NAME(value))`；
+    端口提取通过 `compileInOverlay` 传入 Icarus `-P<top>.<PARAM>=<value>`（`extractTopPorts`/IPC `extractPorts`
+    支持 `params`/`parameterOverrides`），激励面板加载文件与保存参数后都按当前参数重新读取端口并修正激励位宽，
+    参数导致编译失败时在对话框显示错误；批量回归在端口提取前读取 `.ivstim` 中的参数——已完成；
+  - 自动生成标准 Verilog-2005 testbench（时钟发生器、时间线/随机激励、多时间检查点、$dumpfile/$dumpvars、$finish）——已完成；
   - 通过 SimSession `extraSources`/`topOverride` 在 IDE 内运行生成 TB，复用波形/信号树/调试——已完成；
-  - 批量激励回归（已完成）：`src/app/regression.ts` 顺序读取 `stimulus/*.ivstim`，执行端口提取、TB 生成/仿真与
-    `@@STIMEXP` 结果检查，汇总通过/失败、日志并支持复制报告——已完成；
-  - 未包含：图形化拖拽时间线、随机/握手序列/断言检查、暂停时实时改激励（见 M3 报告）。
+  - 批量激励回归（已完成）：`src/app/regression.ts` 顺序读取 `stimulus/*.ivstim`，执行端口提取（含参数覆盖）、
+    TB 生成/仿真与 `@@STIMEXP`/全部 `@@STIMCHK` 结果检查（任一检查点失败或预期检查点缺少结果即失败），
+    汇总通过/失败、失败检查点时间与日志并支持复制报告——已完成；
+  - 未包含（后续增强）：暂停时实时改激励（当前仍采用修改激励→重新生成/编译运行；已有暂停态手动 deposit/force
+    可用于单点调试）、图形化拖拽时间线、握手序列与断言检查（见 M3 报告）。
 - **M2/M3 后续打磨**：可配置快速仿真配色、波形与源码到原理图的反向交叉探测、综合参数覆盖、
-  大网表按需加载与性能验证、激励图形化时间线与断言。
+  大网表按需加载与性能验证、暂停时实时激励编辑与断言检查。
 - **M4 完善与打包（部分已交付，见 `docs/m4-report.md`）**：
   - 语言服务（已交付）：轻量项目符号索引（模块/端口/参数/信号/实例/函数/命名端口标签、跨文件解析、容错解析）；
     支持项目宏定义与文件内 `` `define``/`` `ifdef`` 等条件编译预处理（保持行列偏移），并索引 function/task

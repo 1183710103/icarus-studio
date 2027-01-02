@@ -32,6 +32,10 @@ export interface ExtractPortsOptions {
   verilogFiles: string[];
   top: string;
   buffers: BufferInput[];
+  /** Optional top-module parameter overrides (used to resolve parameterized port widths). */
+  params?: Record<string, string>;
+  /** Alias for params. */
+  parameterOverrides?: Record<string, string>;
 }
 
 export async function extractTopPorts(options: ExtractPortsOptions): Promise<PortInfo[]> {
@@ -52,6 +56,7 @@ export async function extractTopPorts(options: ExtractPortsOptions): Promise<Por
       files,
       top,
       outputPath,
+      parameterOverrides: options.params ?? options.parameterOverrides,
     });
     if (!compiled.ok) {
       const detail = compiled.diagnostics.map(d => `${d.file || '（全局）'}${d.line ? ':' + d.line : ''} ${d.message}`).join('\n');

@@ -9,8 +9,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  coerceStimulus, defaultStimulus, defaultTbModuleName, formatNs, generateTestbench,
-  formatStimulusBits, isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits, resetPolarity, uniqueTbModuleName, validateStimulus, type Stimulus,
+  coerceStimulus, defaultRandomSignal, defaultStimulus, defaultTbModuleName, formatNs, generateTestbench,
+  formatStimulusBits, isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits,
+  parseStimulusMarker, renderStimulusTimelineSvg, resetPolarity, sanitizeParameterOverrides,
+  uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
 import { extractTopPorts } from '../src/app/ports';
 import { runStimulusRegression } from '../src/app/regression';
@@ -284,6 +286,257 @@ async function main(): Promise<void> {
     }
   });
 
+  await test('checkpoints: model coercion/validation, marker parsing and SVG preview', () => {
+    const base = defaultStimulus('adder', PORTS);
+    const valid: Stimulus = JSON.parse(JSON.stringify(base));
+    valid.checks = [
+      { time: 0, expect: { sum: '0x0' } },
+      { time: 30.5, expect: { sum: '0b00000000x' } },
+    ];
+    assert.deepEqual(validateStimulus(valid, PORTS), []);
+
+    const malformed: Stimulus = JSON.parse(JSON.stringify(base));
+    (malformed as unknown as Record<string, unknown>).checks = 'bad';
+    assert.ok(validateStimulus(malformed, PORTS).some(error => error.includes('数组')));
+
+    const bad: Stimulus = JSON.parse(JSON.stringify(base));
+    bad.checks = [
+      { time: -1, expect: { sum: '0x0' } },
+      { time: 30, expect: { sum: '0xgg', clk: '0x1' } },
+      { time: 30, expect: { sum: '' } },
+      { time: Number.NaN, expect: { sum: '0x0' } },
+      { time: 101, expect: { sum: '0x3ff' } },
+    ];
+    const errors = validateStimulus(bad, PORTS);
+    assert.ok(errors.some(error => error.includes('检查点时间') && error.includes('超出范围')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('检查点') && error.includes('重复')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('检查点时间无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('输出端口「clk」无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('输出端口「sum」期望值无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('期望值为空')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('超出端口位宽')), errors.join('\n'));
+
+    const merged = coerceStimulus({
+      stopTime: 50,
+      signals: {},
+      checks: [
+        { time: 25, expect: { sum: '0x1ff', clk: '0x1' } },
+        { time: 40, expect: { sum: '0x0' } },
+        { time: 'bad', expect: { sum: '0x1' } },
+      ],
+    }, 'adder', PORTS);
+    assert.equal(merged.checks?.length, 2);
+    assert.deepEqual(merged.checks?.[0], { time: 25, expect: { sum: '0x1ff' } });
+    assert.equal(Object.keys(merged.checks?.[0]?.expect ?? {}).includes('clk'), false);
+
+    assert.deepEqual(parseStimulusMarker('@@STIMCHK PASS 30 sum 000000000 000000000'), {
+      kind: 'chk', status: 'PASS', time: 30, port: 'sum', expected: '000000000', actual: '000000000',
+    });
+    assert.deepEqual(parseStimulusMarker('@@STIMCHK FAIL 12.5 sum 000 001'), {
+      kind: 'chk', status: 'FAIL', time: 12.5, port: 'sum', expected: '000', actual: '001',
+    });
+    assert.deepEqual(parseStimulusMarker('@@STIMEXP FAIL sum 111 000'), {
+      kind: 'exp', status: 'FAIL', port: 'sum', expected: '111', actual: '000',
+    });
+    assert.equal(parseStimulusMarker('@@STIMCHK PASS bad sum 0 0'), null);
+    assert.equal(parseStimulusMarker('random output'), null);
+
+    const timelineSignal = {
+      kind: 'timeline' as const,
+      events: [{ time: 0, value: '00000001' }, { time: 20, value: '00000010' }],
+    };
+    const tlSvg = renderStimulusTimelineSvg(timelineSignal, PORTS[2], 80);
+    assert.match(tlSvg, /^<svg /);
+    assert.match(tlSvg, /时间线/);
+    assert.match(tlSvg, /80 ns/);
+    assert.match(tlSvg, /00000010/);
+    const clkSvg = renderStimulusTimelineSvg(base.signals.clk, PORTS[0], 80);
+    assert.match(clkSvg, /时钟/);
+    assert.match(clkSvg, /<path /);
+    const rndSvg = renderStimulusTimelineSvg({ kind: 'random', seed: 42, interval: 10, mode: 'toggle' }, PORTS[2], 80);
+    assert.match(rndSvg, /随机/);
+    assert.match(rndSvg, /种子 42/);
+    assert.match(rndSvg, /<path /);
+  });
+
+  await test('generated testbench emits chronological @@STIMCHK markers with final expect intact', async () => {
+    const mirrorV = `module mirror (
+  input  wire [1:0] a,
+  output wire [1:0] y
+);
+  assign y = ~a;
+endmodule
+`;
+    const mirrorPorts: PortInfo[] = [
+      { name: 'a', direction: 'input', width: 2, msb: 1, lsb: 0 },
+      { name: 'y', direction: 'output', width: 2, msb: 1, lsb: 0 },
+    ];
+    const stimulus = defaultStimulus('mirror', mirrorPorts);
+    (stimulus.signals.a as { events: { time: number; value: string }[] }).events = [
+      { time: 0, value: '00' },
+      { time: 20, value: '01' },
+      { time: 40, value: '10' },
+    ];
+    stimulus.stopTime = 60;
+    stimulus.checks = [
+      { time: 0, expect: { y: '0b11' } },
+      { time: 10, expect: { y: '0b11' } },
+      { time: 20, expect: { y: '0b10' } },
+      { time: 30, expect: { y: '0b1?' } },
+      { time: 60, expect: { y: '0b01' } },
+    ];
+    stimulus.expect = { y: '0b01' };
+    assert.deepEqual(validateStimulus(stimulus, mirrorPorts), []);
+    const tb = generateTestbench(stimulus, mirrorPorts);
+    assert.match(tb.source, /@@STIMCHK %0s 20 y/);
+    assert.match(tb.source, /@@STIMCHK %0s 30 y/);
+    assert.match(tb.source, /\$finish;/);
+    assert.equal((tb.source.match(/\$finish/g) ?? []).length, 1, tb.source);
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-chk-'));
+    try {
+      await writeFile(path.join(dir, 'mirror.v'), mirrorV);
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_mirror', '-o', 'sim.vvp', 'mirror.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+      const pass = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+      assert.match(pass.stdout, /@@STIMCHK PASS 0 y 11 11/);
+      assert.match(pass.stdout, /@@STIMCHK PASS 10 y 11 11/);
+      assert.match(pass.stdout, /@@STIMCHK PASS 20 y 10 10/);
+      assert.match(pass.stdout, /@@STIMCHK PASS 30 y 10 10/);
+      assert.match(pass.stdout, /@@STIMCHK PASS 60 y 01 01/);
+      assert.match(pass.stdout, /@@STIMEXP PASS y 01/);
+      assert.doesNotMatch(pass.stdout, /@@STIMCHK FAIL/);
+      const vcdText = await readFile(path.join(dir, 'iv_tb_mirror.vcd'), 'utf8');
+      const parser = new VcdParser();
+      parser.append(vcdText);
+      parser.finish();
+      const maxPs = parser.data.maxTime * parser.data.timescalePs;
+      assert.ok(maxPs >= 60000 && maxPs <= 60000, `maxTimePs=${maxPs}`);
+
+      const failing: Stimulus = JSON.parse(JSON.stringify(stimulus));
+      failing.checks!.push({ time: 50, expect: { y: '0b00' } });
+      const tbFail = generateTestbench(failing, mirrorPorts);
+      await writeFile(path.join(dir, 'tb.v'), tbFail.source);
+      const compiledFail = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_mirror', '-o', 'sim.vvp', 'mirror.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiledFail.status, 0, compiledFail.stdout + compiledFail.stderr);
+      const runFail = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(runFail.status, 0, runFail.stdout + runFail.stderr);
+      assert.match(runFail.stdout, /@@STIMCHK FAIL 50 y 00 01/);
+      assert.match(runFail.stdout, /@@STIMEXP PASS y 01/);
+      assert.equal((tbFail.source.match(/\$finish/g) ?? []).length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('random stimulus: coercion, validation, deterministic generated TB runs with Icarus', async () => {
+    const randV = `module randmod (
+  input  wire [7:0]  a,
+  input  wire [3:0]  b,
+  input  wire [39:0] w,
+  output wire [7:0]  y,
+  output wire [3:0]  z,
+  output wire [39:0] wy
+);
+  assign y = a;
+  assign z = b;
+  assign wy = w;
+endmodule
+`;
+    const randPorts: PortInfo[] = [
+      { name: 'a', direction: 'input', width: 8, msb: 7, lsb: 0 },
+      { name: 'b', direction: 'input', width: 4, msb: 3, lsb: 0 },
+      { name: 'w', direction: 'input', width: 40, msb: 39, lsb: 0 },
+      { name: 'y', direction: 'output', width: 8, msb: 7, lsb: 0 },
+      { name: 'z', direction: 'output', width: 4, msb: 3, lsb: 0 },
+      { name: 'wy', direction: 'output', width: 40, msb: 39, lsb: 0 },
+    ];
+    assert.deepEqual(defaultRandomSignal(), { kind: 'random', seed: 1, interval: 10, mode: 'uniform' });
+    const merged = coerceStimulus({
+      stopTime: 30,
+      signals: {
+        a: { kind: 'random', seed: 7, interval: 2.5, mode: 'toggle' },
+        b: { kind: 'random' },
+      },
+    }, 'randmod', randPorts);
+    assert.deepEqual(merged.signals.a, { kind: 'random', seed: 7, interval: 2.5, mode: 'toggle' });
+    assert.deepEqual(merged.signals.b, { kind: 'random', seed: 1, interval: 10, mode: 'uniform' });
+
+    const bad = defaultStimulus('randmod', randPorts);
+    bad.signals.a = { kind: 'random', seed: 1.5, interval: 0.0001, mode: 'weird' as 'uniform' };
+    const errors = validateStimulus(bad, randPorts);
+    assert.ok(errors.some(error => error.includes('种子必须为整数')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('更新间隔')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('模式无效')), errors.join('\n'));
+    const badSeed = defaultStimulus('randmod', randPorts);
+    badSeed.signals.a = { kind: 'random', seed: 2147483648, interval: 10, mode: 'uniform' };
+    assert.ok(validateStimulus(badSeed, randPorts).some(error => error.includes('32 位')));
+
+    const stimulus = defaultStimulus('randmod', randPorts);
+    stimulus.signals.a = { kind: 'random', seed: 42, interval: 5, mode: 'uniform' };
+    stimulus.signals.b = { kind: 'random', seed: 7, interval: 4, mode: 'toggle' };
+    stimulus.signals.w = { kind: 'random', seed: 99, interval: 7, mode: 'uniform' };
+    stimulus.stopTime = 23;
+    assert.deepEqual(validateStimulus(stimulus, randPorts), []);
+    const tb = generateTestbench(stimulus, randPorts);
+    assert.equal(generateTestbench(stimulus, randPorts).source, tb.source);
+    assert.match(tb.source, /stim_rnd_seed_0 = 42;/);
+    assert.match(tb.source, /stim_rnd_seed_1 = 7;/);
+    assert.match(tb.source, /stim_rnd_seed_2 = 99;/);
+    assert.match(tb.source, /\$random\(stim_rnd_seed_0\)/);
+    assert.match(tb.source, /#5;/);
+    assert.match(tb.source, /b = b \^ stim_rnd_tmp_1;/);
+    assert.match(tb.source, /stim_rnd_tmp_2\[39:32\] = \$random\(stim_rnd_seed_2\);/);
+    assert.equal((tb.source.match(/\$finish/g) ?? []).length, 1);
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-random-'));
+    try {
+      await writeFile(path.join(dir, 'randmod.v'), randV);
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_randmod', '-o', 'sim.vvp', 'randmod.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+
+      const runAndSample = async () => {
+        const run = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+        assert.equal(run.status, 0, run.stdout + run.stderr);
+        const vcdText = await readFile(path.join(dir, 'iv_tb_randmod.vcd'), 'utf8');
+        const parser = new VcdParser();
+        parser.append(vcdText);
+        parser.finish();
+        const ps = parser.data.timescalePs;
+        const ticksAt = (ns: number) => (ns * 1000) / ps;
+        const pick = (pathName: string, ns: number) => {
+          const variable = parser.data.varByPath.get(pathName);
+          assert.ok(variable, [...parser.data.varByPath.keys()].join(','));
+          return valueAtTime(parser.data, variable!, ticksAt(ns));
+        };
+        return {
+          a: [0.1, 4.5, 5.5, 10.5, 15.5, 20.5].map(ns => pick('iv_tb_randmod.a', ns)),
+          b: [0.1, 3.5, 4.5, 8.5, 12.5, 16.5, 20.5].map(ns => pick('iv_tb_randmod.b', ns)),
+          w: [0.1, 7.5, 14.5, 21.5].map(ns => pick('iv_tb_randmod.w', ns)),
+          y: [0.1, 5.5, 10.5, 15.5, 20.5].map(ns => pick('iv_tb_randmod.y', ns)),
+          z: [0.1, 4.5, 8.5, 12.5, 16.5, 20.5].map(ns => pick('iv_tb_randmod.b', ns)),
+        };
+      };
+      const first = await runAndSample();
+      assert.equal(first.a[0], first.a[1]);
+      assert.ok(new Set(first.a).size >= 3, JSON.stringify(first.a));
+      assert.equal(first.b[0], '0000');
+      assert.equal(first.b[1], '0000');
+      assert.ok(first.b.slice(2).some(value => value !== '0000'), JSON.stringify(first.b));
+      assert.ok(first.w.every(value => value.length === 40));
+      assert.ok(new Set(first.w).size >= 2, JSON.stringify(first.w));
+      assert.equal(first.y[0], first.a[0]);
+      assert.equal(first.y[1], first.a[2]);
+      assert.equal(first.y[2], first.a[3]);
+      const second = await runAndSample();
+      assert.deepEqual(second, first);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('extractTopPorts reads ports from unsaved buffers through the debug server', async () => {
     const { dir, project } = await makeProject();
     try {
@@ -423,6 +676,99 @@ endmodule
     }, 'sel', portList);
     assert.deepEqual(coerced.params, { WIDTH: '16' });
     assert.deepEqual(generateTestbench(coerced, portList).source.match(/\.WIDTH\(16\)/) !== null, true);
+  });
+
+  await test('parameter overrides update extracted port widths and regression uses ivstim params', async () => {
+    const paramV = `module paramtop #(parameter W = 8) (
+  input  wire [W-1:0] a,
+  output wire [W-1:0] y
+);
+  assign y = a;
+endmodule
+`;
+    const { dir, project } = await makeProject({ 'paramtop.v': paramV });
+    try {
+      const defaultPorts = await extractTopPorts({
+        iverilogPath, vvpPath, projectRoot: dir, config: project.config,
+        verilogFiles: project.verilogFiles, top: 'paramtop', buffers: [],
+      });
+      assert.deepEqual(defaultPorts.map(p => [p.name, p.width]), [['a', 8], ['y', 8]]);
+      const widePorts = await extractTopPorts({
+        iverilogPath, vvpPath, projectRoot: dir, config: project.config,
+        verilogFiles: project.verilogFiles, top: 'paramtop', buffers: [],
+        params: { W: '16' },
+      });
+      assert.deepEqual(widePorts.map(p => [p.name, p.direction, p.width, p.msb, p.lsb]), [
+        ['a', 'input', 16, 15, 0],
+        ['y', 'output', 16, 15, 0],
+      ]);
+      const aliasPorts = await extractTopPorts({
+        iverilogPath, vvpPath, projectRoot: dir, config: project.config,
+        verilogFiles: project.verilogFiles, top: 'paramtop', buffers: [],
+        parameterOverrides: { W: '16' },
+      });
+      assert.deepEqual(aliasPorts.map(p => p.width), [16, 16]);
+      assert.deepEqual(sanitizeParameterOverrides({ W: '16', 'bad-name': '1', X: '1;bad', EMPTY: ' ' }), { W: '16' });
+
+      await import('node:fs/promises').then(fs => fs.mkdir(path.join(dir, 'stimulus'), { recursive: true }));
+      await writeFile(path.join(dir, 'stimulus', 'wide.ivstim'), JSON.stringify({
+        version: 1, top: 'paramtop', stopTime: 10, params: { W: '16' },
+        signals: {
+          a: { kind: 'timeline', events: [{ time: 0, value: '0001001000110100' }] },
+        },
+        expect: { y: '0x1234' },
+      }));
+      const result = await runStimulusRegression(project, iverilogPath, vvpPath);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.passed, 1, JSON.stringify(result));
+      assert.equal(result.items[0].ok, true);
+      assert.match(result.items[0].summary, /1 个输出全部匹配/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('batch regression treats checkpoint mismatch and missing results as failures', async () => {
+    const inv = 'module inv(input wire a, output wire y);\n  assign y = ~a;\nendmodule\n';
+    const early = '`timescale 1ns/1ps\nmodule early(input wire a, output wire y);\n  assign y = a;\n  initial #1 $finish;\nendmodule\n';
+    const { dir, project } = await makeProject({ 'inv.v': inv, 'early.v': early });
+    try {
+      await import('node:fs/promises').then(fs => fs.mkdir(path.join(dir, 'stimulus'), { recursive: true }));
+      const base = {
+        version: 1, top: 'inv', stopTime: 20,
+        signals: { a: { kind: 'timeline', events: [{ time: 0, value: '0' }, { time: 10, value: '1' }] } },
+      };
+      await writeFile(path.join(dir, 'stimulus', 'a_chk_pass.ivstim'), JSON.stringify({
+        ...base,
+        checks: [{ time: 5, expect: { y: '1' } }, { time: 15, expect: { y: '0' } }],
+        expect: { y: '0' },
+      }));
+      await writeFile(path.join(dir, 'stimulus', 'b_chk_fail.ivstim'), JSON.stringify({
+        ...base,
+        checks: [{ time: 15, expect: { y: '1' } }],
+      }));
+      await writeFile(path.join(dir, 'stimulus', 'c_chk_missing.ivstim'), JSON.stringify({
+        version: 1, top: 'early', stopTime: 20,
+        signals: { a: { kind: 'timeline', events: [{ time: 0, value: '0' }] } },
+        checks: [{ time: 5, expect: { y: '0' } }],
+      }));
+      const result = await runStimulusRegression(project, iverilogPath, vvpPath);
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.passed, 1, JSON.stringify(result));
+      assert.equal(result.failed, 2, JSON.stringify(result));
+      const pass = result.items.find(item => item.file.endsWith('a_chk_pass.ivstim'))!;
+      assert.equal(pass.ok, true, JSON.stringify(pass));
+      assert.match(pass.summary, /1 个输出全部匹配（含 2 个检查点）/);
+      const fail = result.items.find(item => item.file.endsWith('b_chk_fail.ivstim'))!;
+      assert.equal(fail.ok, false);
+      assert.match(fail.summary, /检查点 y @ 15 ns：输出不匹配/);
+      assert.match(fail.output ?? '', /@@STIMCHK FAIL 15 y/);
+      const missing = result.items.find(item => item.file.endsWith('c_chk_missing.ivstim'))!;
+      assert.equal(missing.ok, false);
+      assert.match(missing.summary, /检查点 y @ 5 ns：未输出比较结果/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   await test('batch regression runs stimulus/*.ivstim files and summarizes expectation pass/fail', async () => {

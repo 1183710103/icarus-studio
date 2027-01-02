@@ -150,6 +150,7 @@
             <button id="stim-refresh" class="btn small" title="重新读取所选模块的端口">读取端口</button>
             <button id="stim-auto" class="btn small" title="按端口名重新生成时钟、复位和默认输入">默认激励</button>
             <button id="stim-params" class="btn small" title="覆盖顶层模块的 parameter 参数" disabled>参数…</button>
+            <button id="stim-checkpoints" class="btn small" title="在指定仿真时刻检查多个输出端口的期望值" disabled>检查点…</button>
             <button id="stim-regression" class="btn small" title="批量运行 stimulus/*.ivstim 并汇总输出比较结果" disabled>批量回归</button>
             <span class="stim-sep"></span>
             <label for="stim-stop">结束时间</label>
@@ -334,6 +335,25 @@
     </form>
   </dialog>
 
+  <dialog id="checkpoint-dialog" class="dialog checkpoint-dialog">
+    <form id="checkpoint-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>输出检查点</h2>
+        <button type="button" class="icon-btn" id="checkpoint-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-note">在每个检查点时间比较指定输出端口的期望值（HEX/BIN，支持 x/z/? 忽略位）；结束时间期望值仍在输出端口详情中设置。修改后点击「保存检查点」写入 .ivstim，生成 TB 时会按时间顺序与输入事件合并，并在结束时间统一结束仿真。</div>
+        <div id="checkpoint-list" class="checkpoint-list"></div>
+        <button type="button" class="btn small" id="checkpoint-add">＋ 添加检查点</button>
+        <div class="dialog-error" id="checkpoint-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="checkpoint-cancel">取消</button>
+        <button type="submit" class="btn primary">保存检查点</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="regression-dialog" class="dialog regression-dialog">
     <div class="dialog-form">
       <div class="dialog-header">
@@ -343,7 +363,7 @@
       <div class="dialog-body">
         <div id="regression-summary" class="ref-summary"></div>
         <div id="regression-list" class="regression-list"></div>
-        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口、生成 testbench、仿真并检查期望输出；失败的激励会显示日志尾部。</div>
+        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口（含参数覆盖）、生成 testbench、仿真并检查结束时期望值与全部输出检查点；失败的激励会显示差异与日志尾部。</div>
       </div>
       <div class="dialog-footer">
         <button type="button" class="btn" id="regression-copy" disabled>复制报告</button>

@@ -355,7 +355,10 @@ function registerIpc(): void {
     return readReferenceVcdFile(filePath.trim());
   });
 
-  handle('stimulus:ports', async (event, req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]> => {
+  handle('stimulus:ports', async (event, req: {
+    buffers: BufferInput[]; top: string;
+    params?: Record<string, string>; parameterOverrides?: Record<string, string>;
+  }): Promise<PortInfo[]> => {
     const project = ensureProject();
     const tc = toolchain();
     if (!tc.iverilog || !tc.vvp) throw new Error('未找到 Icarus Verilog，无法读取模块端口');
@@ -368,6 +371,7 @@ function registerIpc(): void {
       verilogFiles: project.verilogFiles,
       top: req?.top ?? '',
       buffers: req?.buffers ?? [],
+      params: req?.params ?? req?.parameterOverrides,
     });
   });
 

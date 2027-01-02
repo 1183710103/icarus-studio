@@ -553,6 +553,7 @@ export class NetlistController {
         }
         continue;
       }
+      if (stim.kind !== 'timeline') continue;
       const events = [...stim.events].sort((a, b) => a.time - b.time);
       for (const event of events) {
         if (event.time > stimulus.stopTime + 1e-9) continue;

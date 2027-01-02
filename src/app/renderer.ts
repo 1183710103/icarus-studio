@@ -24,8 +24,10 @@ import {
   synthesisInputFiles,
 } from './synthesis';
 import {
-  coerceStimulus, compareOutputBits, defaultStimulus, formatBitsDisplay, formatNs, formatStimulusBits,
-  generateTestbench, parseExpectedSpec, parseStimulusBits, uniqueTbModuleName, validateStimulus, type Stimulus,
+  coerceStimulus, compareOutputBits, defaultRandomSignal, defaultStimulus, formatBitsDisplay, formatNs,
+  formatStimulusBits, generateTestbench, parseExpectedSpec, parseStimulusBits, parseStimulusMarker,
+  renderStimulusTimelineSvg, roundTime, sanitizeParameterOverrides, uniqueTbModuleName, validateStimulus,
+  type Stimulus, type StimulusCheckpoint,
 } from './stimulus';
 import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
@@ -329,7 +331,9 @@ let stimSelected: string | null = null;
 let stimLoadedTop = '';
 let stimBusy = false;
 let stimSaveTimer: ReturnType<typeof setTimeout> | undefined;
-interface StimCheckResult {
+interface StimCheckSample {
+  kind: 'final' | 'checkpoint';
+  time?: number;
   ok: boolean;
   expectedBits: string;
   actualBits: string;
@@ -337,7 +341,19 @@ interface StimCheckResult {
   diffBits: string;
   error?: string;
 }
+interface StimCheckResult {
+  ok: boolean;
+  expectedBits: string;
+  actualBits: string;
+  maskBits: string;
+  diffBits: string;
+  error?: string;
+  /** Failure checkpoint time in ns, when the first failure is a checkpoint. */
+  time?: number;
+  samples: StimCheckSample[];
+}
 const stimCheckResults = new Map<string, StimCheckResult>();
+let stimCheckpointDraft: StimulusCheckpoint[] = [];
 let regressionResult: RegressionResult | null = null;
 let regressionBusy = false;
 let stimCheckRunning = false;
@@ -2764,6 +2780,10 @@ function bindDialogs(): void {
   $('param-close').addEventListener('click', () => $dialog('param-dialog').close());
   $('param-cancel').addEventListener('click', () => $dialog('param-dialog').close());
   $('param-form').addEventListener('submit', event => { void saveStimParamsDialog(event); });
+  $('checkpoint-close').addEventListener('click', () => $dialog('checkpoint-dialog').close());
+  $('checkpoint-cancel').addEventListener('click', () => $dialog('checkpoint-dialog').close());
+  $('checkpoint-add').addEventListener('click', () => addCheckpointRow());
+  $('checkpoint-form').addEventListener('submit', event => saveStimCheckpointsDialog(event));
   $('regression-close').addEventListener('click', () => $dialog('regression-dialog').close());
   $('regression-ok').addEventListener('click', () => $dialog('regression-dialog').close());
   $('regression-copy').addEventListener('click', () => {
@@ -3329,6 +3349,7 @@ function syncStimTopOptions(): void {
 function resetStimulusState(): void {
   if (stimSaveTimer) { clearTimeout(stimSaveTimer); stimSaveTimer = undefined; }
   stimCheckResults.clear();
+  stimCheckpointDraft = [];
   stimCheckRunning = false;
   stimCheckBuffer = '';
   stimInputError = '';
@@ -3360,8 +3381,11 @@ function updateStimControls(): void {
   $button('stim-export').disabled = !ready || busy;
   $button('stim-run').disabled = !ready || busy;
   $button('stim-params').disabled = !ready || busy;
+  $button('stim-checkpoints').disabled = !ready || busy;
   const paramCount = Object.keys(stimModel?.params ?? {}).filter(name => (stimModel?.params?.[name] ?? '').trim()).length;
   $button('stim-params').textContent = paramCount ? `参数(${paramCount})…` : '参数…';
+  const checkpointCount = stimModel?.checks?.length ?? 0;
+  $button('stim-checkpoints').textContent = checkpointCount ? `检查点(${checkpointCount})…` : '检查点…';
   $button('stim-regression').disabled = !project || !project.modules.length || busy;
 }
 
@@ -3382,8 +3406,6 @@ async function loadStimulusPorts(): Promise<void> {
   $('stim-editor').replaceChildren(el('div', 'panel-hint', '正在读取端口…'));
   setStimulusStatus('正在读取端口…');
   try {
-    const ports = await api.extractPorts({ buffers: collectBuffers(), top });
-    if (!project || $select('stim-top').value !== top) return;
     let raw: unknown = null;
     let loadedFromFile = false;
     try {
@@ -3393,6 +3415,10 @@ async function loadStimulusPorts(): Promise<void> {
         loadedFromFile = true;
       }
     } catch { raw = null; }
+    const rawRecord = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+    const params = sanitizeParameterOverrides(rawRecord.params);
+    const ports = await api.extractPorts({ buffers: collectBuffers(), top, params });
+    if (!project || $select('stim-top').value !== top) return;
     stimPorts = ports;
     stimLoadedTop = top;
     stimModel = raw ? coerceStimulus(raw, top, ports) : defaultStimulus(top, ports);
@@ -3427,14 +3453,50 @@ async function loadStimulusPorts(): Promise<void> {
   }
 }
 
+function stimCheckpointCountForPort(name: string): number {
+  let count = 0;
+  for (const check of stimModel?.checks ?? []) {
+    if ((check.expect?.[name] ?? '').trim()) count += 1;
+  }
+  return count;
+}
+
+function stimCheckedPorts(): PortInfo[] {
+  if (!stimModel || !stimPorts.length) return [];
+  const expect = stimModel.expect ?? {};
+  return stimPorts.filter(port => {
+    if (port.direction !== 'output') return false;
+    if ((expect[port.name] ?? '').trim()) return true;
+    return (stimModel!.checks ?? []).some(check => (check.expect?.[port.name] ?? '').trim() !== '');
+  });
+}
+
+function stimExpectedCheckCount(): number {
+  if (!stimModel || !stimPorts.length) return 0;
+  const expect = stimModel.expect ?? {};
+  let count = 0;
+  for (const port of stimPorts) {
+    if (port.direction !== 'output') continue;
+    if ((expect[port.name] ?? '').trim()) count += 1;
+    count += stimCheckpointCountForPort(port.name);
+  }
+  return count;
+}
+
 function stimSummaryForPort(port: PortInfo): string {
   if (port.direction === 'output') {
     const raw = stimModel?.expect?.[port.name]?.trim();
-    if (!raw) return '输出观测';
+    const checkpointCount = stimCheckpointCountForPort(port.name);
+    if (!raw && !checkpointCount) return '输出观测';
+    const check = stimCheckResults.get(port.name);
+    if (check) {
+      if (check.ok) return check.samples.length > 1 || checkpointCount ? `通过(${check.samples.length})` : '通过';
+      if (check.time !== undefined) return `不匹配 @${formatNs(check.time)}ns`;
+      return '不匹配';
+    }
+    if (!raw) return `检查点 ${checkpointCount} 个`;
     try {
       const spec = parseExpectedSpec(raw, port.width);
-      const check = stimCheckResults.get(port.name);
-      if (check) return check.ok ? '通过' : '不匹配';
       return `期望 ${formatBitsDisplay(spec.bits)}`;
     } catch {
       return '期望值无效';
@@ -3444,6 +3506,7 @@ function stimSummaryForPort(port: PortInfo): string {
   const signal = stimModel?.signals[port.name];
   if (!signal) return '—';
   if (signal.kind === 'clock') return `时钟 ${formatNs(signal.period)}ns`;
+  if (signal.kind === 'random') return `随机 ${formatNs(signal.interval)}ns`;
   if (signal.events.length <= 1) {
     const value = signal.events[0]?.value ?? '';
     return `常量 ${value ? formatStimulusBits(value, port.width, port.width >= 16) : '—'}`;
@@ -3510,9 +3573,29 @@ function markStimChanged(): void {
   stimDirtyChanged();
 }
 
+function refreshStimPreview(): void {
+  const box = document.getElementById('stim-preview');
+  if (!box || !stimModel) return;
+  const port = stimPorts.find(p => p.name === stimSelected);
+  if (!port || port.direction !== 'input') {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const signal = stimModel.signals[port.name];
+  if (!signal) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = renderStimulusTimelineSvg(signal, port, stimModel.stopTime);
+}
+
 function stimDirtyChanged(): void {
   refreshStimValidation();
   renderStimSignals();
+  refreshStimPreview();
   setStimulusStatus('正在保存…');
   if (stimSaveTimer) clearTimeout(stimSaveTimer);
   stimSaveTimer = setTimeout(() => { stimSaveTimer = undefined; void saveStimulusNow(); }, 500);
@@ -3571,14 +3654,15 @@ function renderStimEditor(): void {
     return;
   }
   if (port.direction === 'output') {
-    container.append(el('div', 'stim-hint', '为此输出端口指定期望值后，运行结束时会自动比较实际输出；留空则仅观测波形。'));
+    const checkpointCount = stimCheckpointCountForPort(port.name);
+    container.append(el('div', 'stim-hint', `为此输出端口指定结束时间期望值，或使用顶部「检查点…」设置指定时刻的输出期望值；均留空则仅观测波形。${checkpointCount ? `当前有 ${checkpointCount} 个检查点使用此输出。` : ''}`));
     const validation = el('div', 'stim-validation');
     validation.id = 'stim-validation';
     validation.hidden = true;
     container.append(validation);
     const row = el('div', 'stim-form-row');
     const field = el('label', 'stim-field');
-    field.append(el('span', '', '期望值（HEX 或 BIN，可空）'));
+    field.append(el('span', '', '结束时间期望值（HEX 或 BIN，可空）'));
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'text-input mono stim-expect-input';
@@ -3598,11 +3682,12 @@ function renderStimEditor(): void {
     field.append(input);
     row.append(field);
     container.append(row);
-    container.append(el('div', 'stim-hint', '不带前缀默认按十六进制解析；纯 0/1 且长度等于位宽时按二进制解析；也可显式使用 0x / 0b 前缀。二进制中的 x/z/? 或十六进制中的 x/? 表示忽略对应位，比较在结束时间进行，结果会显示在左侧端口列表与下方。'));
+    container.append(el('div', 'stim-hint', '不带前缀默认按十六进制解析；纯 0/1 且长度等于位宽时按二进制解析；也可显式使用 0x / 0b 前缀。二进制中的 x/z/? 或十六进制中的 x/? 表示忽略对应位；左侧摘要、下方结果与批量回归会汇总结束时间和全部检查点的比较结果。'));
     const check = stimCheckResults.get(port.name);
     if (check) {
       const box = el('div', `stim-check-result ${check.ok ? 'ok' : 'fail'}`);
       box.append(el('div', 'stim-check-title', check.ok ? '输出比较通过' : '输出比较不匹配'));
+      if (check.time !== undefined) box.append(el('div', 'stim-check-line', `失败检查点时间：${formatNs(check.time)} ns`));
       if (check.error) box.append(el('div', 'stim-check-line', check.error));
       if (check.expectedBits) box.append(el('div', 'stim-check-line', `期望 HEX：${formatBitsDisplay(check.expectedBits)}`));
       if (check.maskBits && !/^1+$/.test(check.maskBits)) box.append(el('div', 'stim-check-line', `比较掩码 HEX：${formatBitsDisplay(check.maskBits)}`));
@@ -3613,6 +3698,16 @@ function renderStimEditor(): void {
         if (diffIndex >= 0) {
           const bitFromLsb = check.expectedBits.length - 1 - diffIndex;
           box.append(el('div', 'stim-check-line', `首个差异位：bit ${bitFromLsb}（从 LSB=0 计）`));
+        }
+      }
+      if (check.samples.length) {
+        box.append(el('div', 'stim-check-line', '全部检查结果：'));
+        for (const sample of check.samples) {
+          const when = sample.kind === 'checkpoint' ? `检查点 ${formatNs(sample.time ?? 0)} ns` : '结束时间';
+          const detail = sample.ok
+            ? '通过'
+            : `不匹配${sample.expectedBits ? `，期望 ${formatBitsDisplay(sample.expectedBits)}` : ''}${sample.actualBits ? `，实际 ${formatBitsDisplay(sample.actualBits)}` : ''}${sample.error ? `（${sample.error}）` : ''}`;
+          box.append(el('div', 'stim-check-line', `${when}：${detail}`));
         }
       }
       container.append(box);
@@ -3626,38 +3721,48 @@ function renderStimEditor(): void {
     stimModel.signals[port.name] = signal;
   }
 
-  if (port.width === 1) {
-    const row = el('div', 'stim-form-row');
-    const field = el('label', 'stim-field');
-    field.append(el('span', '', '激励类型'));
-    const select = document.createElement('select');
-    select.className = 'select';
-    for (const [value, label] of [['clock', '时钟'], ['timeline', '电平/时间线']]) {
-      const opt = document.createElement('option');
-      opt.value = value;
-      opt.textContent = label;
-      select.append(opt);
-    }
-    select.value = signal.kind;
-    select.onchange = () => {
-      if (!stimModel) return;
-      if (select.value === 'clock') {
-        stimModel.signals[port.name] = { kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' };
-      } else {
-        stimModel.signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0' }] };
-      }
-      renderStimEditor();
-      markStimChanged();
-    };
-    field.append(select);
-    row.append(field);
-    container.append(row);
+  const typeRow = el('div', 'stim-form-row');
+  const typeField = el('label', 'stim-field');
+  typeField.append(el('span', '', '激励类型'));
+  const typeSelect = document.createElement('select');
+  typeSelect.className = 'select';
+  const typeChoices: [string, string][] = [];
+  if (port.width === 1) typeChoices.push(['clock', '时钟']);
+  typeChoices.push(['timeline', '电平/时间线'], ['random', '随机']);
+  if (!typeChoices.some(([value]) => value === signal.kind)) {
+    typeChoices.push([signal.kind, signal.kind === 'clock' ? '时钟（需 1 位端口）' : signal.kind]);
   }
+  for (const [value, label] of typeChoices) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = label;
+    typeSelect.append(opt);
+  }
+  typeSelect.value = signal.kind;
+  typeSelect.onchange = () => {
+    if (!stimModel) return;
+    if (typeSelect.value === 'clock') {
+      stimModel.signals[port.name] = { kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' };
+    } else if (typeSelect.value === 'random') {
+      stimModel.signals[port.name] = defaultRandomSignal();
+    } else {
+      stimModel.signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
+    }
+    renderStimEditor();
+    markStimChanged();
+  };
+  typeField.append(typeSelect);
+  typeRow.append(typeField);
+  container.append(typeRow);
 
   const validation = el('div', 'stim-validation');
   validation.id = 'stim-validation';
   validation.hidden = true;
   container.append(validation);
+
+  const preview = el('div', 'stim-preview');
+  preview.id = 'stim-preview';
+  container.append(preview);
 
   if (signal.kind === 'clock') {
     const row = el('div', 'stim-form-row');
@@ -3706,6 +3811,44 @@ function renderStimEditor(): void {
     row.append(initField);
     container.append(row);
     container.append(el('div', 'stim-hint', '时钟由生成的 testbench 用 initial/forever 延时产生；周期、占空比和初相位精度为 1 ps。'));
+  } else if (signal.kind === 'random') {
+    const row = el('div', 'stim-form-row');
+    row.append(stimNumberField('种子（整数）', signal.seed, 1, -2147483648, value => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'random') return;
+      s.seed = value;
+      markStimChanged();
+    }, true));
+    row.append(stimNumberField('更新间隔 (ns)', signal.interval, 0.001, 0.001, value => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'random') return;
+      s.interval = value;
+      markStimChanged();
+    }));
+    const modeField = el('label', 'stim-field');
+    modeField.append(el('span', '', '随机模式'));
+    const modeSelect = document.createElement('select');
+    modeSelect.className = 'select';
+    for (const [value, label] of [['uniform', '均匀随机'], ['toggle', '随机翻转']]) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      modeSelect.append(opt);
+    }
+    modeSelect.value = signal.mode === 'toggle' ? 'toggle' : 'uniform';
+    modeSelect.onchange = () => {
+      if (!stimModel) return;
+      const s = stimModel.signals[port.name];
+      if (s?.kind !== 'random') return;
+      s.mode = modeSelect.value === 'toggle' ? 'toggle' : 'uniform';
+      markStimChanged();
+    };
+    modeField.append(modeSelect);
+    row.append(modeField);
+    container.append(row);
+    container.append(el('div', 'stim-hint', '随机信号由生成的 testbench 用 Verilog-2005 $random(seed) 按固定种子与更新间隔产生确定性伪随机值（可复现）：均匀随机每步产生新值，随机翻转每步按随机掩码翻转当前值；仿真在结束时间停止。'));
   } else {
     const toolbar = el('div', 'stim-timeline-toolbar');
     const addBtn = el('button', 'btn small', '＋ 添加事件') as HTMLButtonElement;
@@ -3800,6 +3943,7 @@ function renderStimEditor(): void {
     container.append(table);
     container.append(el('div', 'stim-hint', '修改事件后会在 0.5 秒内自动保存到 stimulus/<顶层>.ivstim；点击「生成并运行」会用 Icarus 运行到结束时间。'));
   }
+  refreshStimPreview();
   refreshStimValidation();
 }
 
@@ -3892,45 +4036,113 @@ function consumeStimCheckOutput(text: string): void {
   }
 }
 
+function recordStimCheckSample(port: PortInfo, sample: StimCheckSample): void {
+  const existing = stimCheckResults.get(port.name);
+  const samples: StimCheckSample[] = existing ? [...existing.samples] : [];
+  const keyOf = (s: StimCheckSample) => `${s.kind}:${s.kind === 'checkpoint' ? s.time ?? '' : ''}`;
+  const key = keyOf(sample);
+  const index = samples.findIndex(s => keyOf(s) === key);
+  if (index >= 0) samples[index] = sample;
+  else samples.push(sample);
+  samples.sort((a, b) => {
+    if (a.kind === 'final' && b.kind === 'final') return 0;
+    if (a.kind === 'final') return 1;
+    if (b.kind === 'final') return -1;
+    return (a.time ?? 0) - (b.time ?? 0);
+  });
+  const failed = samples.find(s => !s.ok);
+  const primary = failed ?? samples[samples.length - 1];
+  if (!primary) return;
+  stimCheckResults.set(port.name, {
+    ok: !failed,
+    expectedBits: primary.expectedBits,
+    actualBits: primary.actualBits,
+    maskBits: primary.maskBits,
+    diffBits: primary.diffBits,
+    error: primary.error,
+    time: primary.kind === 'checkpoint' ? primary.time : undefined,
+    samples,
+  });
+}
+
 function handleStimCheckLine(line: string): void {
-  if (!stimCheckRunning || !line.startsWith('@@STIMEXP ')) return;
-  const match = /^@@STIMEXP\s+(PASS|FAIL)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?$/.exec(line);
-  if (!match || !stimPorts.length) return;
-  const status = match[1];
-  const portName = match[2];
-  const port = stimPorts.find(p => p.name === portName && p.direction === 'output');
+  if (!stimCheckRunning || !stimPorts.length) return;
+  const marker = parseStimulusMarker(line);
+  if (!marker) return;
+  const port = stimPorts.find(p => p.name === marker.port && p.direction === 'output');
   if (!port) return;
-  if (status === 'PASS') {
-    const actualBits = match[3] ?? '';
-    const raw = stimModel?.expect?.[portName]?.trim() ?? '';
+  if (marker.kind === 'exp') {
+    const raw = stimModel?.expect?.[marker.port]?.trim() ?? '';
     let spec: { bits: string; mask: string } | null = null;
-    try { spec = parseExpectedSpec(raw, port.width); } catch { /* ignore */ }
-    if (!spec) return;
-    const cmp = compareOutputBits(spec.bits, actualBits, spec.mask);
-    stimCheckResults.set(portName, {
-      ok: cmp.ok,
-      expectedBits: spec.bits,
-      actualBits: cmp.actual,
-      maskBits: spec.mask,
-      diffBits: cmp.diff,
-      error: cmp.error,
-    });
-  } else {
-    const expectedBits = match[3] ?? '';
-    const actualBits = match[4] ?? '';
-    const raw = stimModel?.expect?.[portName]?.trim() ?? '';
-    let mask = '1'.repeat(port.width);
-    try { mask = parseExpectedSpec(raw, port.width).mask; } catch { /* default full compare */ }
-    const cmp = compareOutputBits(expectedBits, actualBits, mask);
-    stimCheckResults.set(portName, {
-      ok: false,
-      expectedBits,
-      actualBits: cmp.actual,
-      maskBits: cmp.mask,
-      diffBits: cmp.diff,
-      error: cmp.error,
-    });
+    try { spec = parseExpectedSpec(raw, port.width); } catch { spec = null; }
+    const actualRaw = marker.actual ?? '';
+    if (marker.status === 'PASS') {
+      if (spec) {
+        const cmp = compareOutputBits(spec.bits, actualRaw, spec.mask);
+        recordStimCheckSample(port, {
+          kind: 'final',
+          ok: cmp.ok,
+          expectedBits: spec.bits,
+          actualBits: cmp.actual,
+          maskBits: spec.mask,
+          diffBits: cmp.diff,
+          error: cmp.error,
+        });
+      } else {
+        recordStimCheckSample(port, {
+          kind: 'final',
+          ok: true,
+          expectedBits: '',
+          actualBits: actualRaw.toLowerCase(),
+          maskBits: '1'.repeat(port.width),
+          diffBits: '',
+        });
+      }
+    } else {
+      const expectedBits = marker.expected ?? spec?.bits ?? '';
+      const maskBits = spec?.mask ?? '1'.repeat(port.width);
+      const cmp = compareOutputBits(expectedBits || '0'.repeat(port.width), actualRaw, maskBits);
+      recordStimCheckSample(port, {
+        kind: 'final',
+        ok: false,
+        expectedBits,
+        actualBits: cmp.actual,
+        maskBits: cmp.mask,
+        diffBits: cmp.diff,
+        error: cmp.error,
+      });
+    }
+    return;
   }
+  const time = roundTime(marker.time ?? 0);
+  const checkpoint = (stimModel?.checks ?? []).find(check => roundTime(check.time) === time);
+  const raw = checkpoint?.expect?.[marker.port]?.trim() ?? '';
+  let spec: { bits: string; mask: string } | null = null;
+  try { if (raw) spec = parseExpectedSpec(raw, port.width); } catch { spec = null; }
+  const expectedBits = spec?.bits ?? marker.expected ?? '';
+  const maskBits = spec?.mask ?? '1'.repeat(port.width);
+  const actualRaw = marker.actual ?? '';
+  let ok = marker.status === 'PASS';
+  let actualBits = '';
+  let diffBits = '';
+  let error: string | undefined;
+  if (actualRaw) {
+    const cmp = compareOutputBits(expectedBits || '0'.repeat(port.width), actualRaw, maskBits);
+    actualBits = cmp.actual;
+    diffBits = cmp.diff;
+    error = cmp.error;
+    if (marker.status === 'PASS' && spec) ok = cmp.ok;
+  }
+  recordStimCheckSample(port, {
+    kind: 'checkpoint',
+    time,
+    ok: marker.status === 'FAIL' ? false : ok,
+    expectedBits: spec?.bits ?? marker.expected ?? '',
+    actualBits,
+    maskBits: spec?.mask ?? maskBits,
+    diffBits,
+    error,
+  });
 }
 
 function finishStimulusChecks(): void {
@@ -3941,36 +4153,68 @@ function finishStimulusChecks(): void {
   stimCheckRunning = false;
   if (!stimModel || !stimPorts.length) return;
   const expect = stimModel.expect ?? {};
-  const outputPorts = stimPorts.filter(p => p.direction === 'output' && (expect[p.name] ?? '').trim());
-  if (!outputPorts.length) return;
-  for (const port of outputPorts) {
-    if (stimCheckResults.has(port.name)) continue;
-    let expectedBits = '';
-    let maskBits = '1'.repeat(port.width);
-    try {
-      const spec = parseExpectedSpec(expect[port.name], port.width);
-      expectedBits = spec.bits;
-      maskBits = spec.mask;
-    } catch { /* validation handles */ }
-    stimCheckResults.set(port.name, {
-      ok: false,
-      expectedBits,
-      actualBits: '',
-      maskBits,
-      diffBits: '',
-      error: '仿真未输出比较结果（可能编译失败或未运行到结束时间）',
-    });
+  const allCheckedPorts = stimCheckedPorts();
+  if (!allCheckedPorts.length) return;
+  for (const port of allCheckedPorts) {
+    const rawFinal = expect[port.name]?.trim() ?? '';
+    if (rawFinal) {
+      const existing = stimCheckResults.get(port.name);
+      if (!existing?.samples.some(sample => sample.kind === 'final')) {
+        let expectedBits = '';
+        let maskBits = '1'.repeat(port.width);
+        try {
+          const spec = parseExpectedSpec(rawFinal, port.width);
+          expectedBits = spec.bits;
+          maskBits = spec.mask;
+        } catch { /* validation handles */ }
+        recordStimCheckSample(port, {
+          kind: 'final',
+          ok: false,
+          expectedBits,
+          actualBits: '',
+          maskBits,
+          diffBits: '',
+          error: '仿真未输出结束时间比较结果（可能编译失败或未运行到结束时间）',
+        });
+      }
+    }
+    for (const checkpoint of stimModel.checks ?? []) {
+      const rawCheck = checkpoint.expect?.[port.name]?.trim() ?? '';
+      if (!rawCheck) continue;
+      const time = roundTime(checkpoint.time);
+      const existing = stimCheckResults.get(port.name);
+      if (existing?.samples.some(sample => sample.kind === 'checkpoint' && sample.time === time)) continue;
+      let expectedBits = '';
+      let maskBits = '1'.repeat(port.width);
+      try {
+        const spec = parseExpectedSpec(rawCheck, port.width);
+        expectedBits = spec.bits;
+        maskBits = spec.mask;
+      } catch { /* validation handles */ }
+      recordStimCheckSample(port, {
+        kind: 'checkpoint',
+        time,
+        ok: false,
+        expectedBits,
+        actualBits: '',
+        maskBits,
+        diffBits: '',
+        error: '仿真未输出该检查点的比较结果（可能编译失败或未运行到检查点时间）',
+      });
+    }
   }
-  const failures = [...stimCheckResults.values()].filter(item => !item.ok).length;
-  const total = outputPorts.length;
+  const failures = allCheckedPorts.filter(port => !(stimCheckResults.get(port.name)?.ok ?? false)).length;
+  const total = allCheckedPorts.length;
+  const totalChecks = stimExpectedCheckCount();
   renderStimSignals();
   renderStimEditor();
   if (failures) {
     setStimulusStatus(`输出比较失败：${failures}/${total} 个输出不匹配`, 'error');
     showToast(`输出比较失败：${failures}/${total} 个输出不匹配`, 'error');
   } else {
-    setStimulusStatus(`输出比较通过：${total} 个输出全部匹配`, 'ok');
-    showToast(`输出比较通过：${total} 个输出全部匹配`, 'success');
+    const suffix = totalChecks > total ? `（共 ${totalChecks} 项检查）` : '';
+    setStimulusStatus(`输出比较通过：${total} 个输出全部匹配${suffix}`, 'ok');
+    showToast(`输出比较通过：${total} 个输出全部匹配${suffix}`, 'success');
   }
   if (activePanel !== 'stimulus') setActivePanel('stimulus');
 }
@@ -3987,11 +4231,21 @@ async function runStimulus(): Promise<void> {
   await saveStimulusNow();
   const expect = stimModel.expect ?? {};
   const expectedCount = stimPorts.filter(p => p.direction === 'output' && (expect[p.name] ?? '').trim()).length;
+  const checkpointCount = (stimModel.checks ?? []).reduce((sum, check) => {
+    let count = 0;
+    for (const port of stimPorts) {
+      if (port.direction === 'output' && (check.expect?.[port.name] ?? '').trim()) count += 1;
+    }
+    return sum + count;
+  }, 0);
+  const totalChecks = expectedCount + checkpointCount;
   stimCheckResults.clear();
   stimCheckBuffer = '';
-  stimCheckRunning = expectedCount > 0;
-  const banner = `[激励] 顶层 ${stimModel.top}，生成临时 testbench ${tb.moduleName}，运行到 ${formatNs(stimModel.stopTime)} ns` +
-    (expectedCount ? `，比较 ${expectedCount} 个输出期望值\n` : '\n');
+  stimCheckRunning = totalChecks > 0;
+  const compareNote = totalChecks > 0
+    ? `，比较 ${expectedCount} 个输出期望值${checkpointCount ? `和 ${checkpointCount} 个检查点` : ''}\n`
+    : '\n';
+  const banner = `[激励] 顶层 ${stimModel.top}，生成临时 testbench ${tb.moduleName}，运行到 ${formatNs(stimModel.stopTime)} ns${compareNote}`;
   const launched = await launchSimulation({
     topOverride: tb.moduleName,
     extraSources: [{ path: '.ivstudio_tb.v', text: tb.source }],
@@ -4003,7 +4257,7 @@ async function runStimulus(): Promise<void> {
     renderStimEditor();
     return;
   }
-  if (expectedCount > 0) setStimulusStatus('正在仿真并比较输出…');
+  if (totalChecks > 0) setStimulusStatus('正在仿真并比较输出…');
 }
 
 function regressionReportText(result: RegressionResult): string {
@@ -4110,7 +4364,7 @@ function openStimParamsDialog(): void {
     row.append(input);
     list.append(row);
   }
-  $('param-note').textContent = `参数覆盖写入生成 TB 的 ${stimTop} #(.参数(值)) 实例，留空使用模块默认值。若参数影响端口位宽，请重新读取端口并确保激励位宽匹配。`;
+  $('param-note').textContent = `参数覆盖写入生成 TB 的 ${stimTop} #(.参数(值)) 实例，留空使用模块默认值。保存后会按新参数重新读取端口，使参数化端口位宽与激励配置一致。`;
   $('param-error').textContent = '';
   $dialog('param-dialog').showModal();
   list.querySelector<HTMLInputElement>('.param-input')?.focus();
@@ -4118,23 +4372,179 @@ function openStimParamsDialog(): void {
 
 async function saveStimParamsDialog(event: Event): Promise<void> {
   event.preventDefault();
-  if (!stimModel) return;
+  if (!stimModel || !stimTop) return;
   const params: Record<string, string> = {};
   $('param-list').querySelectorAll<HTMLInputElement>('.param-input').forEach(input => {
     const name = input.dataset.param ?? '';
     const value = input.value.trim();
     if (name && value) params[name] = value;
   });
-  const errors = validateStimulus({ ...stimModel, params }, stimPorts).filter(error => error.startsWith('参数'));
-  if (errors.length) {
-    $('param-error').textContent = errors.join('；');
+  const paramErrors = validateStimulus({ ...stimModel, params }, stimPorts).filter(error => error.startsWith('参数'));
+  if (paramErrors.length) {
+    $('param-error').textContent = paramErrors.join('；');
     return;
   }
-  stimModel.params = params;
-  $dialog('param-dialog').close();
+  const errorEl = $('param-error');
+  errorEl.textContent = '';
+  stimBusy = true;
+  updateStimControls();
+  try {
+    const ports = await api.extractPorts({ buffers: collectBuffers(), top: stimTop, params });
+    if (!stimModel) return;
+    const previousModel: Stimulus = { ...stimModel, params };
+    const nextModel = coerceStimulus(previousModel, stimTop, ports);
+    for (const port of ports) {
+      if (port.direction !== 'input') continue;
+      const signal = nextModel.signals[port.name];
+      if (!signal || signal.kind !== 'timeline') continue;
+      for (const timelineEvent of signal.events) {
+        if (timelineEvent.value.length === port.width) continue;
+        try {
+          timelineEvent.value = parseStimulusBits(timelineEvent.value, port.width, port.width >= 16);
+        } catch {
+          timelineEvent.value = '0'.repeat(Math.max(1, port.width));
+        }
+      }
+    }
+    nextModel.params = params;
+    if (!nextModel.expect) nextModel.expect = {};
+    stimPorts = ports;
+    stimModel = nextModel;
+    stimCheckResults.clear();
+    stimCheckRunning = false;
+    stimCheckBuffer = '';
+    stimInputError = '';
+    if (!stimSelected || !ports.some(p => p.name === stimSelected)) {
+      stimSelected = ports.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name
+        ?? ports.find(p => p.direction === 'input')?.name
+        ?? ports[0]?.name
+        ?? null;
+    }
+    $input('stim-stop').value = String(stimModel.stopTime);
+    $dialog('param-dialog').close();
+    renderStimSignals();
+    renderStimEditor();
+    markStimChanged();
+    updateStimControls();
+    showToast(Object.keys(params).length ? `已应用 ${Object.keys(params).length} 个参数覆盖并更新端口位宽` : '已恢复默认参数并更新端口', 'success');
+  } catch (error) {
+    errorEl.textContent = `参数覆盖后读取端口失败：${errorText(error)}`;
+  } finally {
+    stimBusy = false;
+    updateStimControls();
+  }
+}
+
+function renderCheckpointDialogRows(): void {
+  const list = $('checkpoint-list');
+  list.replaceChildren();
+  const outputs = stimPorts.filter(port => port.direction === 'output');
+  if (!stimCheckpointDraft.length) {
+    list.append(el('div', 'panel-hint', '尚未添加检查点。点击下方「添加检查点」设置时间与输出期望值。'));
+    return;
+  }
+  stimCheckpointDraft.forEach((checkpoint, index) => {
+    const row = el('div', 'checkpoint-row');
+    const head = el('div', 'checkpoint-head');
+    head.append(el('span', 'checkpoint-index', `检查点 ${index + 1}`));
+    const timeLabel = el('label', 'checkpoint-time');
+    timeLabel.append(el('span', '', '时间 (ns)'));
+    const timeInput = document.createElement('input');
+    timeInput.type = 'number';
+    timeInput.className = 'text-input mono';
+    timeInput.step = '0.001';
+    timeInput.min = '0';
+    timeInput.value = Number.isFinite(checkpoint.time) ? String(checkpoint.time) : '';
+    timeInput.addEventListener('input', () => {
+      const parsed = Number(timeInput.value);
+      checkpoint.time = Number.isFinite(parsed) ? parsed : Number.NaN;
+    });
+    timeLabel.append(timeInput);
+    head.append(timeLabel);
+    const remove = el('button', 'stim-remove', '×') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.title = '删除该检查点';
+    remove.onclick = () => {
+      stimCheckpointDraft.splice(index, 1);
+      renderCheckpointDialogRows();
+    };
+    head.append(remove);
+    row.append(head);
+    const portsBox = el('div', 'checkpoint-ports');
+    if (!outputs.length) portsBox.append(el('span', 'panel-hint', '当前顶层没有输出端口'));
+    for (const port of outputs) {
+      const cell = el('label', 'checkpoint-port');
+      const caption = port.width > 1 ? `${port.name} [${port.msb}:${port.lsb}]` : port.name;
+      cell.append(el('span', 'checkpoint-port-name', caption));
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'text-input mono';
+      input.spellcheck = false;
+      input.autocomplete = 'off';
+      input.placeholder = '留空不检查';
+      input.value = checkpoint.expect[port.name] ?? '';
+      input.addEventListener('input', () => {
+        const value = input.value.trim();
+        if (value) checkpoint.expect[port.name] = value;
+        else delete checkpoint.expect[port.name];
+      });
+      cell.append(input);
+      portsBox.append(cell);
+    }
+    row.append(portsBox);
+    list.append(row);
+  });
+}
+
+function openStimCheckpointsDialog(): void {
+  if (!stimModel || !stimPorts.length) return;
+  if (!stimPorts.some(port => port.direction === 'output')) {
+    showToast('当前顶层没有输出端口，无法设置输出检查点', 'info');
+    return;
+  }
+  stimCheckpointDraft = (stimModel.checks ?? []).map(checkpoint => ({
+    time: checkpoint.time,
+    expect: { ...checkpoint.expect },
+  }));
+  $('checkpoint-error').textContent = '';
+  renderCheckpointDialogRows();
+  $dialog('checkpoint-dialog').showModal();
+}
+
+function addCheckpointRow(): void {
+  if (!stimModel) return;
+  const stop = Number.isFinite(stimModel.stopTime) && stimModel.stopTime > 0 ? stimModel.stopTime : 100;
+  let lastTime = -1;
+  for (const checkpoint of stimCheckpointDraft) {
+    if (Number.isFinite(checkpoint.time)) lastTime = Math.max(lastTime, checkpoint.time);
+  }
+  const nextTime = lastTime < 0
+    ? Math.min(10, stop)
+    : Math.min(stop, Math.round((lastTime + 10) * 1000) / 1000);
+  stimCheckpointDraft.push({ time: Number.isFinite(nextTime) ? nextTime : 0, expect: {} });
+  stimCheckpointDraft.sort((a, b) => (Number.isFinite(a.time) ? a.time : Infinity) - (Number.isFinite(b.time) ? b.time : Infinity));
+  renderCheckpointDialogRows();
+}
+
+function saveStimCheckpointsDialog(event: Event): void {
+  event.preventDefault();
+  if (!stimModel) return;
+  const checks: StimulusCheckpoint[] = stimCheckpointDraft.map(checkpoint => ({
+    time: checkpoint.time,
+    expect: { ...checkpoint.expect },
+  }));
+  const candidate: Stimulus = { ...stimModel, checks };
+  const errors = validateStimulus(candidate, stimPorts).filter(error => error.includes('检查点'));
+  if (errors.length) {
+    $('checkpoint-error').textContent = errors.join('；');
+    return;
+  }
+  if (checks.length) stimModel.checks = checks;
+  else delete stimModel.checks;
+  $dialog('checkpoint-dialog').close();
   markStimChanged();
   updateStimControls();
-  showToast(Object.keys(params).length ? `已设置 ${Object.keys(params).length} 个参数覆盖` : '已恢复默认参数', 'success');
+  showToast(checks.length ? `已保存 ${checks.length} 个输出检查点` : '已清除全部输出检查点', 'success');
 }
 
 function bindStimulusPanel(): void {
@@ -4146,6 +4556,8 @@ function bindStimulusPanel(): void {
     stimModel = null;
     stimSelected = null;
     stimLoadedTop = '';
+    stimCheckResults.clear();
+    stimCheckpointDraft = [];
     $input('stim-stop').value = '100';
     setStimulusStatus('');
     renderStimSignals();
@@ -4155,14 +4567,17 @@ function bindStimulusPanel(): void {
   });
   $button('stim-refresh').onclick = () => { void loadStimulusPorts(); };
   $button('stim-params').onclick = openStimParamsDialog;
+  $button('stim-checkpoints').onclick = openStimCheckpointsDialog;
   $button('stim-regression').onclick = () => { void runRegressionSuite(); };
   $button('stim-auto').onclick = () => {
     if (!project || !stimPorts.length || !stimTop) { showToast('请先读取端口', 'error'); return; }
     const previousExpect = stimModel?.expect ? { ...stimModel.expect } : {};
     const previousParams = stimModel?.params ? { ...stimModel.params } : {};
+    const previousChecks = stimModel?.checks ? stimModel.checks.map(check => ({ time: check.time, expect: { ...check.expect } })) : [];
     stimModel = defaultStimulus(stimTop, stimPorts);
     stimModel.expect = previousExpect;
     stimModel.params = previousParams;
+    if (previousChecks.length) stimModel.checks = previousChecks;
     stimCheckResults.clear();
     if (!stimSelected || !stimPorts.some(p => p.name === stimSelected && p.direction === 'input')) {
       stimSelected = stimPorts.find(p => p.direction === 'input' && stimModel!.signals[p.name]?.kind === 'clock')?.name
