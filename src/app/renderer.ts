@@ -16,6 +16,11 @@ import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
 import { buildReplacePreview, replaceText, searchFiles, searchText, type ReplacePreview, type SearchMatch, type SearchOptions } from './search';
 import { extractFsmsFromFiles, type FsmMachine } from './fsm';
 import { escapeXml, renderFsmDiagram } from './fsm-view';
+import {
+  analyzeModuleDependencies, filterDependencyGraph, renderDependencyDiagram,
+  type DependencyEdge, type DependencyGraphAnalysis,
+  type DependencyGraphFilter, type DependencyNode,
+} from './dependency-graph';
 import { formatTimePs, formatValue, type VcdData } from './vcd';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
@@ -359,6 +364,11 @@ let fsmSelectedIndex = 0;
 let fsmViewBox = { x: 0, y: 0, width: 1, height: 1 };
 let fsmBaseViewBox = { x: 0, y: 0, width: 1, height: 1 };
 let fsmOpenSeq = 0;
+let depAnalysis: DependencyGraphAnalysis | null = null;
+let depViewBox = { x: 0, y: 0, width: 1, height: 1 };
+let depBaseViewBox = { x: 0, y: 0, width: 1, height: 1 };
+let depOpenSeq = 0;
+let depFocusModule: string | null = null;
 
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
@@ -632,6 +642,14 @@ function renderModuleTree(): void {
         if (viewMode === 'netlist') setView('code');
         void openFile(node.file, { line: node.line && node.line > 0 ? node.line : 1 });
       };
+      row.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        showTreeMenu(event.clientX, event.clientY, [
+          { label: '查看模块依赖图', action: () => { void openDependencyDialog({ module: node.moduleName }); } },
+          { label: '刷新模块树', action: () => { void refreshProjectIndex(); } },
+        ]);
+      });
       parent.append(row);
       if (hasChildren && !collapsed) renderNodes(node.children, parent, depth + 1, kind);
     }
@@ -794,10 +812,11 @@ function renderFileTree(): void {
           event.stopPropagation();
           showTreeMenu(event.clientX, event.clientY, [
             { label: '在此新建 Verilog 文件…', action: () => openNewFileDialog(node.relPath) },
+            { label: '查看模块依赖图', action: () => { void openDependencyDialog(); } },
             { label: '重命名目录…', action: () => openRenameDialog(node.relPath, 'dir') },
             { label: '删除目录', action: () => { void deleteTreeEntry(node.relPath, 'dir'); } },
             { label: '刷新文件树', action: () => { void refreshProject(); } },
-          ], 3);
+          ], 4);
         });
         parent.append(row);
         if (!collapsed && node.children) build(node.children, parent, depth + 1);
@@ -820,10 +839,11 @@ function renderFileTree(): void {
           showTreeMenu(event.clientX, event.clientY, [
             { label: '在同目录新建 Verilog 文件…', action: () => openNewFileDialog(parentDir) },
             { label: '查看状态机（FSM）', action: () => { void openFsmDialog({ file: node.relPath }); } },
+            { label: '查看模块依赖图', action: () => { void openDependencyDialog({ file: node.relPath }); } },
             { label: '重命名…', action: () => openRenameDialog(node.relPath, 'file') },
             { label: '删除文件', action: () => { void deleteTreeEntry(node.relPath, 'file'); } },
             { label: '刷新文件树', action: () => { void refreshProject(); } },
-          ], 3);
+          ], 4);
         });
         parent.append(row);
       }
@@ -1904,7 +1924,7 @@ function jumpFsmSource(file: string, line: number): void {
   void openFile(file, { line: line > 0 ? line : 1 });
 }
 
-async function collectFsmSources(): Promise<{ file: string; text: string }[]> {
+async function collectProjectSources(): Promise<{ file: string; text: string }[]> {
   if (!project) return [];
   const projectRef = project;
   return Promise.all(projectRef.verilogFiles.map(async file => {
@@ -2115,7 +2135,7 @@ async function openFsmDialog(opts: { file?: string } = {}): Promise<void> {
   $('fsm-meta').textContent = '';
   $('fsm-summary').replaceChildren();
   $('fsm-side-list').replaceChildren();
-  const files = await collectFsmSources();
+  const files = await collectProjectSources();
   if (seq !== fsmOpenSeq || !project || project.root !== root) return;
   const result = extractFsmsFromFiles(files);
   fsmMachines = result.machines;
@@ -2201,6 +2221,425 @@ function bindFsmDialog(): void {
     zoomFsmView(factor, event.clientX, event.clientY);
   }, { passive: false });
   wrap.addEventListener('dblclick', () => { if (fsmSvgElement()) fitFsmView(); });
+}
+
+/* ------------------------------------------------------------------ */
+/* Module dependency graph dialog                                      */
+/* ------------------------------------------------------------------ */
+
+function setDepStatus(text: string, title = ''): void {
+  const status = $('dep-status');
+  status.textContent = text;
+  status.title = title;
+}
+
+function depLineButton(file: string, line: number | undefined, label?: string): HTMLButtonElement | null {
+  if (!line || line <= 0) return null;
+  const btn = el('button', 'fsm-line-btn', label ?? `行 ${line}`) as HTMLButtonElement;
+  btn.type = 'button';
+  btn.title = `跳转到源码 ${file}:${line}`;
+  btn.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    depJumpSource(file, line);
+  });
+  return btn;
+}
+
+function depJumpSource(file: string, line: number): void {
+  const dialog = $dialog('dependency-dialog');
+  if (dialog.open) dialog.close();
+  setView('code');
+  void openFile(file, { line: line > 0 ? line : 1 });
+}
+
+function jumpDependencyNode(node: DependencyNode): void {
+  if (node.file) {
+    depJumpSource(node.file, node.line && node.line > 0 ? node.line : 1);
+    return;
+  }
+  const incoming = depAnalysis?.edges.find(edge => edge.to === node.name && edge.instances.length);
+  if (incoming) {
+    const loc = incoming.instances[0];
+    depJumpSource(loc.file, loc.line > 0 ? loc.line : 1);
+    return;
+  }
+  showToast(`模块 ${node.name} 未在项目中定义，也没有实例位置`, 'info');
+}
+
+function jumpDependencyEdge(edge: DependencyEdge): void {
+  if (edge.instances.length) {
+    const loc = edge.instances[0];
+    depJumpSource(loc.file, loc.line > 0 ? loc.line : 1);
+    return;
+  }
+  const fromNode = depAnalysis?.nodes.find(node => node.name === edge.from);
+  if (fromNode?.file) {
+    depJumpSource(fromNode.file, fromNode.line && fromNode.line > 0 ? fromNode.line : 1);
+    return;
+  }
+  const toNode = depAnalysis?.nodes.find(node => node.name === edge.to);
+  if (toNode?.file) depJumpSource(toNode.file, toNode.line && toNode.line > 0 ? toNode.line : 1);
+}
+
+function currentDependencyFilters(): DependencyGraphFilter {
+  return {
+    search: $input('dep-search').value,
+    hideTestbench: $input('dep-hide-tb').checked,
+    onlyCycles: $input('dep-only-cycles').checked,
+    showExternal: $input('dep-show-external').checked,
+  };
+}
+
+function depSvgElement(): SVGSVGElement | null {
+  const wrap = $('dep-canvas-wrap');
+  return wrap.querySelector('svg');
+}
+
+function applyDepViewBox(): void {
+  const svg = depSvgElement();
+  if (!svg) return;
+  svg.setAttribute('viewBox', `${depViewBox.x} ${depViewBox.y} ${depViewBox.width} ${depViewBox.height}`);
+}
+
+function fitDepView(): void {
+  if (!depSvgElement()) return;
+  depViewBox = { ...depBaseViewBox };
+  applyDepViewBox();
+}
+
+function zoomDepView(factor: number, clientX?: number, clientY?: number): void {
+  if (!depSvgElement() || depViewBox.width <= 0 || depViewBox.height <= 0) return;
+  const minW = depBaseViewBox.width * 0.2;
+  const maxW = depBaseViewBox.width * 5;
+  const newW = clamp(depViewBox.width * factor, minW, maxW);
+  const applied = newW / depViewBox.width;
+  if (Math.abs(applied - 1) < 0.0001) return;
+  const newH = depViewBox.height * applied;
+  const wrap = $('dep-canvas-wrap');
+  const rect = wrap.getBoundingClientRect();
+  let anchorX = depViewBox.x + depViewBox.width / 2;
+  let anchorY = depViewBox.y + depViewBox.height / 2;
+  if (clientX !== undefined && clientY !== undefined && rect.width > 0 && rect.height > 0) {
+    const scale = Math.min(rect.width / depViewBox.width, rect.height / depViewBox.height);
+    if (scale > 0) {
+      const offsetX = (rect.width - depViewBox.width * scale) / 2;
+      const offsetY = (rect.height - depViewBox.height * scale) / 2;
+      anchorX = depViewBox.x + (clientX - rect.left - offsetX) / scale;
+      anchorY = depViewBox.y + (clientY - rect.top - offsetY) / scale;
+    }
+  }
+  depViewBox = {
+    x: anchorX - (anchorX - depViewBox.x) * applied,
+    y: anchorY - (anchorY - depViewBox.y) * applied,
+    width: newW,
+    height: newH,
+  };
+  applyDepViewBox();
+}
+
+function renderDepSummary(analysis: DependencyGraphAnalysis): void {
+  const summary = $('dep-summary');
+  summary.replaceChildren();
+  summary.append(el('div', 'dep-summary-title', '项目模块依赖'));
+  const addRow = (label: string, value: string): void => {
+    const row = el('div', 'dep-summary-row');
+    row.append(`${label}：`, el('strong', '', value));
+    summary.append(row);
+  };
+  addRow('顶层模块', analysis.topName || '未识别');
+  addRow('模块 / 外部', `${analysis.counts.modules} / ${analysis.counts.external}`);
+  addRow('依赖边', String(analysis.counts.edges));
+  addRow('根模块 / 未使用', `${analysis.roots.length} / ${analysis.unused.length}`);
+  addRow('测试平台', String(analysis.tbModules.length));
+  if (analysis.roots.length) {
+    const shown = analysis.roots.slice(0, 8).join('、');
+    addRow('根模块列表', analysis.roots.length > 8 ? `${shown} 等 ${analysis.roots.length} 个` : shown);
+  }
+
+  let hasWarnings = false;
+  const warnings = el('div', 'dep-summary-warnings');
+  if (analysis.cycles.length) {
+    hasWarnings = true;
+    warnings.append(el('div', 'dep-summary-warning', `检测到 ${analysis.cycles.length} 组循环依赖：`));
+    for (const cycle of analysis.cycles.slice(0, 12)) {
+      const row = el('div', 'dep-cycle-row');
+      const path = [...cycle, cycle[0]].join(' → ');
+      const btn = el('button', 'dep-cycle-link', path) as HTMLButtonElement;
+      btn.type = 'button';
+      btn.title = '跳转到循环中第一个模块的定义';
+      btn.addEventListener('click', () => {
+        const node = analysis.nodes.find(item => item.name === cycle[0]);
+        if (node) jumpDependencyNode(node);
+      });
+      row.append('· ', btn);
+      warnings.append(row);
+    }
+    if (analysis.cyclesTruncated) warnings.append(el('div', 'dep-summary-warning', '（循环列表已截断，仅列出前部分）'));
+    if (analysis.cycles.length > 12) warnings.append(el('div', 'dep-summary-warning', `… 其余 ${analysis.cycles.length - 12} 组未列出`));
+  }
+  if (analysis.duplicates.length) {
+    hasWarnings = true;
+    warnings.append(el('div', 'dep-summary-warning', `发现 ${analysis.duplicates.length} 个重复定义模块：`));
+    for (const duplicate of analysis.duplicates.slice(0, 8)) {
+      const defs = duplicate.definitions.map(def => `${def.file}:${def.line}`).join('，');
+      warnings.append(el('div', 'dep-summary-warning', `· ${duplicate.name}：${defs}`));
+    }
+    if (analysis.duplicates.length > 8) warnings.append(el('div', 'dep-summary-warning', `… 其余 ${analysis.duplicates.length - 8} 个未列出`));
+  }
+  if (analysis.unused.length) {
+    hasWarnings = true;
+    const shown = analysis.unused.slice(0, 12).join('、');
+    warnings.append(el('div', 'dep-summary-warning', `未使用/未接入顶层的模块（${analysis.unused.length}）：${shown}${analysis.unused.length > 12 ? ' 等' : ''}`));
+  }
+  if (hasWarnings) summary.append(warnings);
+}
+
+function renderDepSideList(
+  analysis: DependencyGraphAnalysis,
+  subset: { nodes: DependencyNode[]; edges: DependencyEdge[] },
+): void {
+  const list = $('dep-side-list');
+  list.replaceChildren();
+  if (!subset.nodes.length) {
+    const message = analysis.nodes.length
+      ? '没有匹配当前筛选条件的模块。'
+      : '未在项目中解析到模块。\n请确认项目文件包含 module 定义。';
+    list.append(el('div', 'dep-side-empty', message));
+    return;
+  }
+  const outgoing = new Map<string, DependencyEdge[]>();
+  for (const edge of subset.edges) {
+    const edges = outgoing.get(edge.from) ?? [];
+    edges.push(edge);
+    outgoing.set(edge.from, edges);
+  }
+  for (const node of subset.nodes) {
+    const cardClass = 'dep-module-card'
+      + (node.external ? ' external' : '')
+      + (node.cycle ? ' cycle' : '')
+      + (node.unused ? ' unused' : '')
+      + (depFocusModule === node.name ? ' selected' : '');
+    const card = el('div', cardClass);
+    card.dataset.module = node.name;
+    const head = el('div', 'dep-module-head');
+    const nameBtn = el('button', 'dep-module-name', node.name) as HTMLButtonElement;
+    nameBtn.type = 'button';
+    nameBtn.title = node.file
+      ? `${node.name} · ${node.file}:${node.line ?? 1}（点击跳转到模块定义）`
+      : `${node.name} · 外部/未知模块（点击跳转到实例位置）`;
+    nameBtn.addEventListener('click', () => jumpDependencyNode(node));
+    head.append(nameBtn);
+    if (node.top) head.append(el('span', 'fsm-badge', '顶层'));
+    if (node.tb) head.append(el('span', 'fsm-badge', 'TB'));
+    if (node.external) head.append(el('span', 'fsm-badge', '外部'));
+    if (node.unused) head.append(el('span', 'fsm-badge', '未用'));
+    if (node.cycle) head.append(el('span', 'fsm-badge', '环内'));
+    if (node.file) {
+      const lineBtn = depLineButton(node.file, node.line);
+      if (lineBtn) head.append(lineBtn);
+    }
+    card.append(head);
+    card.append(el(
+      'div',
+      'dep-module-meta',
+      `扇入 ${node.fanIn}（${node.instanceIn} 实例） · 扇出 ${node.fanOut}（${node.instanceOut} 实例）`,
+    ));
+    if (node.external) card.append(el('div', 'dep-module-sub', '未在项目中定义（外部/未知模块）'));
+    else if (node.tb) card.append(el('div', 'dep-module-sub', '测试平台模块'));
+    const edges = outgoing.get(node.name) ?? [];
+    if (edges.length) {
+      const deps = el('div', 'dep-deps');
+      for (const edge of edges) {
+        const row = el(
+          'button',
+          'dep-dep-row' + (edge.external ? ' external' : '') + (edge.cycle ? ' cycle' : ''),
+        ) as HTMLButtonElement;
+        row.type = 'button';
+        const loc = edge.instances[0];
+        row.title = `${node.name} → ${edge.to} · ${edge.count} 个实例${loc ? ` · ${loc.file}:${loc.line}` : ''}（点击跳转到实例位置）`;
+        row.append(el('span', 'dep-dep-arrow', '→'));
+        const main = el('span', 'dep-dep-main');
+        main.append(el('span', 'dep-dep-target', edge.to));
+        if (edge.external) main.append(el('span', 'dep-dep-loc', '（外部）'));
+        if (edge.count > 1) main.append(' ', el('span', 'dep-dep-count', `×${edge.count}`));
+        if (loc) main.append(el('span', 'dep-dep-loc', ` · ${loc.file}:${loc.line}`));
+        row.append(main);
+        row.addEventListener('click', () => jumpDependencyEdge(edge));
+        deps.append(row);
+      }
+      card.append(deps);
+    }
+    list.append(card);
+  }
+}
+
+function renderDependencyView(): void {
+  if (!depAnalysis) return;
+  const subset = filterDependencyGraph(depAnalysis, currentDependencyFilters());
+  const render = renderDependencyDiagram(subset);
+  depBaseViewBox = { x: 0, y: 0, width: Math.max(1, render.width), height: Math.max(1, render.height) };
+  depViewBox = { ...depBaseViewBox };
+  const wrap = $('dep-canvas-wrap');
+  wrap.classList.remove('dragging');
+  if (!depAnalysis.nodes.length) {
+    wrap.replaceChildren(el('div', 'dep-canvas-empty', '未在项目中解析到模块。\n请确认项目文件包含 module 定义。'));
+  } else if (!subset.nodes.length) {
+    wrap.replaceChildren(el('div', 'dep-canvas-empty', '没有匹配当前筛选条件的模块。'));
+  } else {
+    wrap.innerHTML = `<svg id="dep-svg" class="dep-svg" viewBox="0 0 ${render.width} ${render.height}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="模块依赖图">${render.inner}</svg>`;
+    if (depFocusModule) {
+      for (const node of wrap.querySelectorAll<SVGGElement>('.dep-node')) {
+        if (node.getAttribute('data-module') === depFocusModule) node.classList.add('selected');
+      }
+    }
+  }
+  $('dep-meta').textContent = `显示 ${subset.nodes.length}/${depAnalysis.nodes.length} 个模块 · ${subset.edges.length} 条依赖边 · 循环 ${depAnalysis.cycles.length} 组`;
+  renderDepSummary(depAnalysis);
+  renderDepSideList(depAnalysis, subset);
+  setDepStatus(
+    `共 ${depAnalysis.counts.modules} 个模块 · ${depAnalysis.counts.external} 个外部模块 · ${depAnalysis.counts.edges} 条依赖边 · 点击节点/边或右侧条目跳转源码`,
+    depAnalysis.cycles.length
+      ? `循环依赖：${depAnalysis.cycles.map(cycle => [...cycle, cycle[0]].join(' → ')).join('；')}`
+      : '',
+  );
+}
+
+function openDependencyDialogAtCursor(): void {
+  const line = editor?.getPosition()?.lineNumber ?? 1;
+  const mod = activePath ? moduleAtPosition(verilogIndex, activePath, line) : undefined;
+  void openDependencyDialog({ module: mod?.name, file: activePath ?? undefined });
+}
+
+async function openDependencyDialog(opts: { module?: string; file?: string } = {}): Promise<void> {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  const root = project.root;
+  const seq = ++depOpenSeq;
+  const dialog = $dialog('dependency-dialog');
+  $input('dep-search').value = '';
+  $input('dep-hide-tb').checked = false;
+  $input('dep-only-cycles').checked = false;
+  $input('dep-show-external').checked = true;
+  depFocusModule = opts.module ?? null;
+  if (!dialog.open) dialog.showModal();
+  setDepStatus('正在分析项目模块依赖…');
+  $('dep-meta').textContent = '';
+  $('dep-canvas-wrap').replaceChildren(el('div', 'dep-canvas-empty', '正在分析项目模块依赖…'));
+  $('dep-summary').replaceChildren();
+  $('dep-side-list').replaceChildren();
+  const files = await collectProjectSources();
+  if (seq !== depOpenSeq || !project || project.root !== root) return;
+  const sources = files.map(item => ({ path: item.file, text: item.text }));
+  const freshIndex = buildProjectIndex(sources, indexOptions());
+  depAnalysis = analyzeModuleDependencies(freshIndex, {
+    topHints: [project.config.top, project.config.synthesis.top],
+    sources,
+  });
+  if (depFocusModule && !depAnalysis.nodes.some(node => node.name === depFocusModule)) {
+    depFocusModule = null;
+  }
+  if (!depFocusModule && opts.file) {
+    const inFile = depAnalysis.nodes.find(node => !node.external && node.file === opts.file);
+    if (inFile) depFocusModule = inFile.name;
+  }
+  renderDependencyView();
+}
+
+function bindDependencyDialog(): void {
+  const close = () => $dialog('dependency-dialog').close();
+  $('dep-close').addEventListener('click', close);
+  $('dep-ok').addEventListener('click', close);
+  const refresh = (): void => { if (depAnalysis) renderDependencyView(); };
+  $input('dep-search').addEventListener('input', refresh);
+  $input('dep-hide-tb').addEventListener('change', refresh);
+  $input('dep-only-cycles').addEventListener('change', refresh);
+  $input('dep-show-external').addEventListener('change', refresh);
+  $('dep-zoom-in').addEventListener('click', () => zoomDepView(0.8));
+  $('dep-zoom-out').addEventListener('click', () => zoomDepView(1.25));
+  $('dep-fit').addEventListener('click', fitDepView);
+
+  const wrap = $('dep-canvas-wrap');
+  let dragMoved = false;
+  let pan: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    viewX: number;
+    viewY: number;
+    scale: number;
+    captured: boolean;
+  } | null = null;
+  wrap.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !depSvgElement()) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || depViewBox.width <= 0 || depViewBox.height <= 0) return;
+    const scale = Math.min(rect.width / depViewBox.width, rect.height / depViewBox.height);
+    if (!(scale > 0)) return;
+    dragMoved = false;
+    pan = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      viewX: depViewBox.x,
+      viewY: depViewBox.y,
+      scale,
+      captured: false,
+    };
+  });
+  wrap.addEventListener('pointermove', event => {
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    const px = event.clientX - pan.startX;
+    const py = event.clientY - pan.startY;
+    if (!dragMoved && Math.hypot(px, py) <= 3) return;
+    if (!dragMoved) {
+      dragMoved = true;
+      try { wrap.setPointerCapture(event.pointerId); pan.captured = true; } catch { /* ignore */ }
+      wrap.classList.add('dragging');
+    }
+    depViewBox = { ...depViewBox, x: pan.viewX - px / pan.scale, y: pan.viewY - py / pan.scale };
+    applyDepViewBox();
+    event.preventDefault();
+  });
+  const endPan = (event: PointerEvent): void => {
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    const captured = pan.captured;
+    pan = null;
+    wrap.classList.remove('dragging');
+    if (captured) {
+      try { wrap.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    }
+  };
+  wrap.addEventListener('pointerup', endPan);
+  wrap.addEventListener('pointercancel', endPan);
+  wrap.addEventListener('wheel', event => {
+    if (!depSvgElement()) return;
+    event.preventDefault();
+    const factor = Math.exp(clamp(event.deltaY, -600, 600) * 0.0012);
+    zoomDepView(factor, event.clientX, event.clientY);
+  }, { passive: false });
+  wrap.addEventListener('dblclick', () => { if (depSvgElement()) fitDepView(); });
+  wrap.addEventListener('click', event => {
+    if (dragMoved) { dragMoved = false; return; }
+    if (!depAnalysis) return;
+    const target = event.target as Element | null;
+    const nodeEl = target?.closest?.('.dep-node') as SVGGElement | null;
+    if (nodeEl) {
+      const name = nodeEl.getAttribute('data-module') ?? '';
+      const node = depAnalysis.nodes.find(item => item.name === name);
+      if (node) jumpDependencyNode(node);
+      return;
+    }
+    const edgeEl = target?.closest?.('.dep-edge-hit, .dep-edge-label-group') as Element | null;
+    if (edgeEl) {
+      const from = edgeEl.getAttribute('data-from') ?? '';
+      const to = edgeEl.getAttribute('data-to') ?? '';
+      const edge = depAnalysis.edges.find(item => item.from === from && item.to === to);
+      if (edge) jumpDependencyEdge(edge);
+    }
+  });
 }
 
 async function runProjectSearch(): Promise<void> {
@@ -2423,6 +2862,8 @@ function applyProject(next: ProjectData): void {
   if (searchDialog?.open) searchDialog.close();
   const fsmDialog = document.getElementById('fsm-dialog') as HTMLDialogElement | null;
   if (fsmDialog?.open) fsmDialog.close();
+  const dependencyDialog = document.getElementById('dependency-dialog') as HTMLDialogElement | null;
+  if (dependencyDialog?.open) dependencyDialog.close();
   const waveGroupsDialog = document.getElementById('wave-groups-dialog') as HTMLDialogElement | null;
   if (waveGroupsDialog?.open) waveGroupsDialog.close();
   const checksOverviewDialog = document.getElementById('checks-overview-dialog') as HTMLDialogElement | null;
@@ -3012,6 +3453,7 @@ function updateControls(): void {
   $button('btn-view-netlist').disabled = !netlistController?.hasDesign();
   $button('btn-locate-netlist').disabled = !hasProject || !netlistController?.hasDesign() || !activePath;
   $button('btn-fsm').disabled = !hasProject;
+  $button('btn-depgraph').disabled = !hasProject;
   $button('btn-run').disabled = !hasProject || busy || active;
   $button('btn-pause').disabled = simState !== 'running';
   $button('btn-continue').disabled = simState !== 'stopped';
@@ -4284,6 +4726,11 @@ function workbenchCommands(): PaletteCommand[] {
       run: () => setView('code'),
     },
     {
+      id: 'dependency-graph', title: '查看模块依赖图…', category: '视图', shortcut: 'Ctrl+Alt+D',
+      keywords: ['dependency graph', 'dependencies', 'modules', 'imports', '依赖图', '模块依赖图', '循环依赖'],
+      run: () => { void openDependencyDialog({ file: activePath ?? undefined }); },
+    },
+    {
       id: 'view-netlist', title: '切换到网表视图', category: '视图', keywords: ['netlist', 'schematic', 'synthesis'],
       run: () => {
         if (!netlistController?.hasDesign()) { showToast('请先综合生成网表', 'info'); return; }
@@ -5323,6 +5770,7 @@ function bindDialogs(): void {
   $('recovery-ok').addEventListener('click', () => $dialog('recovery-dialog').close());
   $('recovery-clear-all').addEventListener('click', clearAllAutosave);
   bindFsmDialog();
+  bindDependencyDialog();
 }
 
 function renderRecentProjects(): void {
@@ -5395,6 +5843,7 @@ function bindToolbar(): void {
   $button('btn-view-netlist').onclick = () => { if (netlistController?.hasDesign()) setView('netlist'); };
   $button('btn-locate-netlist').onclick = () => { locateCurrentSourceInNetlist(); };
   $button('btn-fsm').onclick = () => { void openFsmDialog({ file: activePath ?? undefined }); };
+  $button('btn-depgraph').onclick = () => { void openDependencyDialog({ file: activePath ?? undefined }); };
   $button('btn-run').onclick = () => { void runSim(); };
   $button('btn-pause').onclick = () => { void pauseSim(); };
   $button('btn-continue').onclick = () => { void continueSim(); };
@@ -5517,6 +5966,14 @@ function bindEditor(): void {
     run: () => { void openFsmDialog({ file: activePath ?? undefined }); },
   });
   editor.addAction({
+    id: 'ivstudio.openDependencyGraph',
+    label: '查看模块依赖图',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.42,
+    precondition: 'editorTextFocus',
+    run: () => { openDependencyDialogAtCursor(); },
+  });
+  editor.addAction({
     id: 'ivstudio.insertModuleHeaderComment',
     label: '插入模块头注释',
     contextMenuGroupId: 'navigation',
@@ -5607,6 +6064,11 @@ function bindKeyboard(): void {
     if (ctrl && event.altKey && !event.shiftKey && event.key.toLowerCase() === 'm') {
       event.preventDefault();
       if (!event.repeat) void openFsmDialog({ file: activePath ?? undefined });
+      return;
+    }
+    if (ctrl && event.altKey && !event.shiftKey && event.key.toLowerCase() === 'd') {
+      event.preventDefault();
+      if (!event.repeat) openDependencyDialogAtCursor();
       return;
     }
     if (event.key === 'F5' && !event.shiftKey) {
