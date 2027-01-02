@@ -33,6 +33,8 @@ export interface SymbolInfo {
   macroBody?: string;
   /** Default value expression of a parameter/localparam, when present. */
   parameterValue?: string;
+  /** Leading comment text extracted immediately above the declaration. */
+  docComment?: string;
 }
 
 export interface IndexedOccurrence {
@@ -44,9 +46,11 @@ export interface IndexedOccurrence {
   start: number;
   end: number;
   moduleName: string;
-  role: 'moduleDecl' | 'moduleRef' | 'decl' | 'ref' | 'portLabel' | 'include';
+  role: 'moduleDecl' | 'moduleRef' | 'decl' | 'ref' | 'portLabel' | 'paramLabel' | 'include';
   targetKey?: string;
   moduleType?: string;
+  /** Named parameter override expression text for `paramLabel` occurrences. */
+  value?: string;
 }
 
 export interface ModuleInfo {
@@ -58,6 +62,8 @@ export interface ModuleInfo {
   symbols: Map<string, SymbolInfo>;
   /** Port names in declaration order (as far as parsed). */
   portNames: string[];
+  /** Leading comment text extracted immediately above the module declaration. */
+  docComment?: string;
 }
 
 export interface ProjectIndex {
@@ -326,6 +332,58 @@ function varKind(typeText: string | undefined): SymbolKind {
 
 function symbolKey(moduleName: string, name: string): string {
   return `sym:${moduleName}#${name}`;
+}
+
+/** Strip comment markers and normalize one extracted comment block into plain text. */
+function normalizeExtractedComment(text: string): string | undefined {
+  const clean = text
+    .replace(/\r\n?|\n/g, ' ')
+    .replace(/\*\//g, '* /')
+    .replace(/\/\*/g, '/ *')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+  return clean || undefined;
+}
+
+/** Extract contiguous comments immediately above a 1-based source line. */
+function extractLeadingCommentFromLines(lines: string[], line: number): string | undefined {
+  let idx = Math.min(lines.length, Math.max(0, Math.trunc(line) - 1)) - 1;
+  const parts: string[] = [];
+  while (idx >= 0) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed) break;
+    if (trimmed.startsWith('//')) {
+      const text = normalizeExtractedComment(trimmed.replace(/^\/\/+/, ''));
+      if (text) parts.unshift(text);
+      idx -= 1;
+      continue;
+    }
+    if (trimmed.endsWith('*/')) {
+      let start = idx;
+      while (start >= 0 && !lines[start].includes('/*')) start -= 1;
+      if (start < 0 || !lines[start].trim().startsWith('/*')) break;
+      const block = lines.slice(start, idx + 1).join('\n');
+      const open = block.indexOf('/*');
+      const close = block.lastIndexOf('*/');
+      if (open < 0 || close <= open) break;
+      const body = block.slice(open + 2, close)
+        .split(/\r?\n/)
+        .map(part => part.replace(/^\s*\*+\s?/, '').trim())
+        .filter(Boolean)
+        .join(' ');
+      const text = normalizeExtractedComment(body);
+      if (text) parts.unshift(text);
+      idx = start - 1;
+      continue;
+    }
+    break;
+  }
+  return parts.length ? normalizeExtractedComment(parts.join(' ')) : undefined;
+}
+
+/** Extract contiguous leading comments (line or block) immediately above a 1-based line. */
+export function extractLeadingComment(source: string, line: number): string | undefined {
+  return extractLeadingCommentFromLines(source.replace(/\r\n?/g, '\n').split('\n'), line);
 }
 
 export interface BuildIndexOptions {
@@ -970,8 +1028,16 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
     }
   }
 
-  for (const { source, tokens } of prepared) {
+  for (const { source, result: preprocessed, tokens } of prepared) {
     const file = source.path;
+    const commentLines = preprocessed.text.replace(/\r\n?/g, '\n').split('\n');
+    const commentCache = new Map<number, string | undefined>();
+    const commentAt = (line: number): string | undefined => {
+      if (commentCache.has(line)) return commentCache.get(line);
+      const comment = extractLeadingCommentFromLines(commentLines, line);
+      commentCache.set(line, comment);
+      return comment;
+    };
     let cursor = 0;
     while (cursor < tokens.length) {
       // Find next module / macromodule keyword.
@@ -988,9 +1054,11 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       for (let i = modStart + 2; i < tokens.length; i += 1) {
         if (tokens[i].kind === 'keyword' && tokens[i].text === 'endmodule') { modEnd = i; break; }
       }
+      const moduleDoc = commentAt(nameTok.line);
       const moduleInfo: ModuleInfo = {
         name: moduleName, file, line: nameTok.line, column: nameTok.column, endColumn: nameTok.column + nameTok.text.length,
         symbols: new Map(), portNames: [],
+        ...(moduleDoc ? { docComment: moduleDoc } : {}),
       };
       const moduleKey = `mod:${moduleName}`;
       const existingModule = index.modules.get(moduleName);
@@ -1000,6 +1068,7 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       const moduleSymbol: SymbolInfo = {
         key: moduleKey, kind: 'module', name: moduleName, moduleName, file,
         line: nameTok.line, column: nameTok.column, endColumn: nameTok.column + nameTok.text.length,
+        ...(moduleDoc ? { docComment: moduleDoc } : {}),
       };
       if (canDefine) {
         index.symbols.set(moduleKey, moduleSymbol);
@@ -1026,6 +1095,7 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
         const name = tok.text;
         const key = symbolKey(moduleName, name);
         const existing = symbols.get(key);
+        const doc = commentAt(tok.line);
         if (existing) {
           if (extra.direction) {
             // A real port declaration replaces a header placeholder / variable symbol
@@ -1065,6 +1135,7 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
               existing.endColumn = tok.column + tok.text.length;
             }
           }
+          if (doc) existing.docComment = doc;
           if (canDefine) {
             index.symbols.set(key, existing);
             addOccurrence(tokenOccurrence(tok, file, moduleName, occurrenceRole, { targetKey: key }));
@@ -1072,7 +1143,8 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
           return existing;
         }
         const symbol: SymbolInfo = {
-          key, kind, name, moduleName, file, line: tok.line, column: tok.column, endColumn: tok.column + tok.text.length, ...extra,
+          key, kind, name, moduleName, file, line: tok.line, column: tok.column, endColumn: tok.column + tok.text.length,
+          ...(doc ? { docComment: doc } : {}), ...extra,
         };
         symbols.set(key, symbol);
         if (canDefine) {
@@ -1086,16 +1158,19 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
         excluded.add(nt.index);
         const key = prefix + nt.text;
         const existing = index.symbols.get(key);
+        const doc = commentAt(nt.line);
         if (existing) {
           if (extra.direction) existing.direction = extra.direction;
           if (extra.detail) existing.detail = extra.detail;
           existing.rangeText = extra.rangeText ?? existing.rangeText;
           existing.signed = extra.signed ?? existing.signed;
           if (existing.kind === 'other' && kind !== 'other') existing.kind = kind;
+          if (doc) existing.docComment = doc;
         } else {
           const symbol: SymbolInfo = {
             key, kind, name: nt.text, moduleName, file,
-            line: nt.line, column: nt.column, endColumn: nt.column + nt.text.length, ...extra,
+            line: nt.line, column: nt.column, endColumn: nt.column + nt.text.length,
+            ...(doc ? { docComment: doc } : {}), ...extra,
           };
           index.symbols.set(key, symbol);
           symbols.set(key, symbol);
@@ -1534,7 +1609,7 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
         if (tok.kind === 'ident' && !excluded.has(tok.index)) {
           const parsed = tryParseInstance(tokens, k, modEnd, excluded);
           if (parsed) {
-            const { typeTok, instTok, portLabels, next } = parsed;
+            const { typeTok, instTok, portLabels, paramLabels, next } = parsed;
             excluded.add(typeTok.index);
             excluded.add(instTok.index);
             index.symbols.set(symbolKey(moduleName, instTok.text), {
@@ -1548,6 +1623,12 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
               symbols.set(symbolKey(moduleName, instTok.text), index.symbols.get(symbolKey(moduleName, instTok.text))!);
               for (const label of portLabels) {
                 addOccurrence(tokenOccurrence(label, file, moduleName, 'portLabel', { moduleType: typeTok.text }));
+              }
+              for (const param of paramLabels) {
+                addOccurrence(tokenOccurrence(param.token, file, moduleName, 'paramLabel', {
+                  moduleType: typeTok.text,
+                  ...(param.value ? { value: param.value } : {}),
+                }));
               }
             }
             k = next;
@@ -1590,15 +1671,26 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       const targetModule = index.modules.get(occ.moduleType);
       const key = targetModule ? symbolKey(occ.moduleType, occ.name) : undefined;
       occ.targetKey = key && targetModule!.symbols.has(key) ? key : undefined;
+    } else if (occ.role === 'paramLabel' && occ.moduleType) {
+      const targetModule = index.modules.get(occ.moduleType);
+      const key = targetModule ? symbolKey(occ.moduleType, occ.name) : undefined;
+      const symbol = key ? targetModule!.symbols.get(key) : undefined;
+      occ.targetKey = symbol && (symbol.kind === 'parameter' || symbol.kind === 'localparam') ? key : undefined;
     }
   }
   return index;
+}
+
+interface ParsedParamLabel {
+  token: Token;
+  value?: string;
 }
 
 interface ParsedInstance {
   typeTok: Token;
   instTok: Token;
   portLabels: Token[];
+  paramLabels: ParsedParamLabel[];
   next: number;
 }
 
@@ -1606,11 +1698,31 @@ function tryParseInstance(tokens: Token[], start: number, end: number, excluded:
   const typeTok = tokens[start];
   if (typeTok.kind !== 'ident' || excluded.has(typeTok.index)) return undefined;
   let j = start + 1;
+  const paramLabels: ParsedParamLabel[] = [];
   // Optional parameter override: #( ... )
   if (tokens[j]?.text === '#') {
     if (tokens[j + 1]?.text !== '(') return undefined;
     const close = findMatching(tokens, j + 1, end, '(', ')');
     if (close < 0) return undefined;
+    let depth = 0;
+    for (let i = j + 2; i < close; i += 1) {
+      const t = tokens[i];
+      if (t.text === '(' || t.text === '[' || t.text === '{') { depth += 1; continue; }
+      if (t.text === ')' || t.text === ']' || t.text === '}') { depth = Math.max(0, depth - 1); continue; }
+      if (depth === 0 && t.text === '.' && tokens[i + 1]?.kind === 'ident') {
+        const labelTok = tokens[i + 1];
+        let value: string | undefined;
+        if (tokens[i + 2]?.text === '(') {
+          const valueClose = findMatching(tokens, i + 2, close, '(', ')');
+          if (valueClose > 0) {
+            value = tokens.slice(i + 3, valueClose).map(part => part.text).join('').trim() || undefined;
+            i = valueClose;
+          }
+        }
+        paramLabels.push({ token: labelTok, ...(value ? { value } : {}) });
+        i += 1;
+      }
+    }
     j = close + 1;
   }
   const instTok = tokens[j];
@@ -1644,7 +1756,7 @@ function tryParseInstance(tokens: Token[], start: number, end: number, excluded:
   // Find the terminating ';' after ')' (support multiple instances by scanning to semicolon).
   let semi = closeParen + 1;
   while (semi < end && tokens[semi].text !== ';') semi += 1;
-  return { typeTok, instTok, portLabels, next: semi + 1 };
+  return { typeTok, instTok, portLabels, paramLabels, next: semi + 1 };
 }
 
 export const INDEX_WORKER_PROTOCOL_VERSION = 1;
@@ -1657,6 +1769,7 @@ export interface SerializedModuleInfo {
   endColumn: number;
   symbols: SymbolInfo[];
   portNames: string[];
+  docComment?: string;
 }
 
 export interface SerializedProjectIndex {
@@ -1686,6 +1799,7 @@ export function serializeProjectIndex(index: ProjectIndex): SerializedProjectInd
     modules: [...index.modules.values()].map(mod => ({
       name: mod.name, file: mod.file, line: mod.line, column: mod.column, endColumn: mod.endColumn,
       symbols: [...mod.symbols.values()], portNames: [...mod.portNames],
+      ...(mod.docComment ? { docComment: mod.docComment } : {}),
     })),
     symbols: [...index.symbols.values()],
     occurrences: [...index.occurrences],
@@ -1708,6 +1822,7 @@ export function deserializeProjectIndex(data: SerializedProjectIndex): ProjectIn
     index.modules.set(mod.name, {
       name: mod.name, file: mod.file, line: mod.line, column: mod.column, endColumn: mod.endColumn,
       symbols, portNames: [...(mod.portNames ?? [])],
+      ...(mod.docComment ? { docComment: mod.docComment } : {}),
     });
   }
   for (const symbol of data.symbols) index.symbols.set(symbol.key, symbol);

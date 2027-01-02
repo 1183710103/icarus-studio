@@ -40,7 +40,11 @@ import {
   renderDependencyDiagram, type DependencyEdge, type DependencyNode,
 } from '../src/app/dependency-graph';
 import { resolveWaveSignalDeclaration } from '../src/app/wave-signal-reveal';
-import { buildProjectIndex } from '../src/app/verilog-index';
+import { buildProjectIndex, deserializeProjectIndex, serializeProjectIndex } from '../src/app/verilog-index';
+import { inlayHintsForFile } from '../src/app/inlay-hints';
+import {
+  generateModuleSkeleton, planQuickFixes, resolveIncludeTargetPath, suggestModuleFilePath,
+} from '../src/app/quick-fixes';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
 } from '../src/app/waveform-compare';
@@ -2285,6 +2289,284 @@ endmodule
     assert.equal(insertCommentBeforeLine(crlf, 1, '/* a */'), '/* a */\r\nmodule x;\r\nendmodule\r\n');
   });
 
+
+  await test('module docs: leading comment extraction, markdown escaping and header preservation', () => {
+    const source = `// 顶层模块描述 | 含管道
+// 第二行说明 */ 与 /*
+module fifo #(
+  // 位宽参数
+  parameter WIDTH = 8,
+  // 深度参数
+  parameter DEPTH = 16
+) (
+  // 时钟输入
+  input wire clk,
+  // 数据 | 输入
+  input wire [WIDTH-1:0] din,
+  // 备用 | 转义 \\| 数据
+  output wire [WIDTH-1:0] dout
+);
+  // 指针位宽
+  localparam PTR_W = 4;
+  wire empty;
+  assign dout = din;
+endmodule
+
+/*
+ * 多行块注释
+ * 第二行
+ */
+module legacy(clk, q);
+  // 时钟
+  input wire clk;
+  // 输出
+  output wire q;
+  assign q = clk;
+endmodule
+
+// 与模块隔开空行
+
+module blank_sep(a);
+  // 与端口隔开空行
+
+  input wire a;
+endmodule
+`;
+    const index = buildProjectIndex([{ path: 'docs.v', text: source }]);
+    const fifo = collectModuleDoc(index, 'fifo')!;
+    assert.equal(fifo.description, '顶层模块描述 | 含管道 第二行说明 * / 与 / *');
+    assert.equal(fifo.parameters.find(p => p.name === 'WIDTH')!.description, '位宽参数');
+    assert.equal(fifo.parameters.find(p => p.name === 'DEPTH')!.description, '深度参数');
+    assert.equal(fifo.localparams.find(p => p.name === 'PTR_W')!.description, '指针位宽');
+    assert.equal(fifo.ports.find(p => p.name === 'clk')!.description, '时钟输入');
+    assert.equal(fifo.ports.find(p => p.name === 'din')!.description, '数据 | 输入');
+    assert.equal(fifo.ports.find(p => p.name === 'dout')!.description, '备用 | 转义 \\| 数据');
+
+    const md = renderModuleMarkdown(fifo);
+    assert.ok(md.includes('| `din` | input | [WIDTH-1:0] | wire | 数据 \\| 输入 |'));
+    assert.ok(md.includes('| `dout` | output | [WIDTH-1:0] | wire | 备用 \\| 转义 \\| 数据 |'));
+    assert.ok(md.includes('| `WIDTH` | parameter | — | `8` | 位宽参数 |'));
+
+    const legacy = collectModuleDoc(index, 'legacy')!;
+    assert.equal(legacy.description, '多行块注释 第二行');
+    assert.equal(legacy.ports.find(p => p.name === 'clk')!.description, '时钟');
+    assert.equal(legacy.ports.find(p => p.name === 'q')!.description, '输出');
+
+    const blank = collectModuleDoc(index, 'blank_sep')!;
+    assert.equal(blank.description, '待补充');
+    assert.equal(blank.ports.find(p => p.name === 'a')!.description, '待补充');
+
+    // Generated header comments keep extracted descriptions when available.
+    const header = generateModuleHeaderComment(fifo);
+    assert.ok(header.includes('* 顶层模块描述 | 含管道 第二行说明 * / 与 / *'));
+    assert.match(header, /\*   - WIDTH \(parameter\) = 8 — 位宽参数/);
+    assert.match(header, /\*   - input wire clk — 时钟输入/);
+    assert.match(header, /\*   - input wire \[WIDTH-1:0\] din — 数据 \| 输入/);
+    const inserted = insertCommentBeforeLine(source, 2, header);
+    assert.ok(inserted.includes(header));
+
+    // Comments survive worker/index serialization.
+    const roundTrip = deserializeProjectIndex(serializeProjectIndex(index));
+    assert.equal(roundTrip.modules.get('fifo')?.docComment, '顶层模块描述 | 含管道 第二行说明 * / 与 / *');
+    assert.equal(roundTrip.symbols.get('sym:fifo#WIDTH')?.docComment, '位宽参数');
+    assert.equal(collectModuleDoc(roundTrip, 'fifo')!.ports[0].description, '时钟输入');
+  });
+
+  await test('inlay hints: named port direction/width and parameter override labels', () => {
+    const source = `module sink #(parameter WIDTH = 8, parameter DEPTH = 16) (
+  input wire clk,
+  input wire [7:0] data,
+  input wire [WIDTH-1:0] bus,
+  output wire valid,
+  output reg [3:0] count
+);
+endmodule
+module top(input wire clk, input wire [7:0] d, output wire v);
+  wire [3:0] c;
+  wire unknown_sig;
+  sink #(.WIDTH(16), .DEPTH(32), .NOPE(5)) u0 (
+    .clk(clk),
+    .data(d),
+    .bus(d),
+    .valid(v),
+    .count(c),
+    .missing(unknown_sig)
+  );
+endmodule
+`;
+    const index = buildProjectIndex([{ path: 'top.v', text: source }]);
+    const lines = source.split('\n');
+    const lineOf = (needle: string) => lines.findIndex(line => line.includes(needle)) + 1;
+    const all = inlayHintsForFile(index, 'top.v', { startLineNumber: 1, endLineNumber: lines.length });
+    const hintAt = (name: string, role: 'portLabel' | 'paramLabel') => {
+      const occ = index.occurrences.find(o => o.role === role && o.name === name && o.file === 'top.v')!;
+      return all.find(h => h.line === occ.line && h.column === occ.endColumn);
+    };
+    assert.equal(hintAt('clk', 'portLabel')?.label, '输入 1位');
+    assert.equal(hintAt('data', 'portLabel')?.label, '输入 8位');
+    assert.equal(hintAt('bus', 'portLabel')?.label, '输入 [WIDTH-1:0]');
+    assert.equal(hintAt('valid', 'portLabel')?.label, '输出 1位');
+    assert.equal(hintAt('count', 'portLabel')?.label, '输出 4位');
+    assert.equal(hintAt('WIDTH', 'paramLabel')?.label, '参数=16');
+    assert.equal(hintAt('DEPTH', 'paramLabel')?.label, '参数=32');
+    assert.equal(hintAt('NOPE', 'paramLabel')?.label, '参数=5');
+    assert.equal(hintAt('missing', 'portLabel'), undefined);
+
+    const withUnresolved = inlayHintsForFile(index, 'top.v', {
+      startLineNumber: 1, endLineNumber: lines.length,
+    }, { includeUnresolved: true });
+    const missingOcc = index.occurrences.find(o => o.role === 'portLabel' && o.name === 'missing')!;
+    assert.equal(withUnresolved.find(h => h.line === missingOcc.line && h.column === missingOcc.endColumn)?.label, '未找到');
+
+    // Only occurrences in the visible range produce hints.
+    const dataLine = lineOf('.data(d)');
+    const visible = inlayHintsForFile(index, 'top.v', { startLineNumber: dataLine, endLineNumber: dataLine });
+    assert.ok(visible.length >= 1);
+    assert.ok(visible.every(h => h.line === dataLine));
+    assert.ok(visible.some(h => h.label === '输入 8位'));
+
+    // Editing the source and re-indexing refreshes hint data (unsaved model flow).
+    const edited = source.replace('output reg [3:0] count', 'output reg [7:0] count');
+    const editedIndex = buildProjectIndex([{ path: 'top.v', text: edited }]);
+    const editedHints = inlayHintsForFile(editedIndex, 'top.v', { startLineNumber: 1, endLineNumber: lines.length });
+    const countOcc = editedIndex.occurrences.find(o => o.role === 'portLabel' && o.name === 'count')!;
+    assert.equal(editedHints.find(h => h.line === countOcc.line && h.column === countOcc.endColumn)?.label, '输出 8位');
+  });
+
+  await test('quick fixes: missing include, missing module skeleton and unresolved wire declaration', () => {
+    assert.equal(resolveIncludeTargetPath('rtl/top.v', 'missing.vh'), 'rtl/missing.vh');
+    assert.equal(resolveIncludeTargetPath('top.v', 'defs/inc.vh'), 'defs/inc.vh');
+    assert.equal(resolveIncludeTargetPath('rtl/top.v', '../inc/defs.vh'), 'inc/defs.vh');
+    assert.equal(resolveIncludeTargetPath('rtl/top.v', '../../escape.vh'), undefined);
+    assert.equal(resolveIncludeTargetPath('rtl/top.v', 'missing.h'), undefined);
+    assert.equal(suggestModuleFilePath('rtl/top.v', 'foo', []), 'rtl/foo.v');
+    assert.equal(suggestModuleFilePath('tb/tb_top.v', 'foo', ['rtl/existing.v']), 'rtl/foo.v');
+    assert.match(generateModuleSkeleton('foo', ['clk', 'data']), /module foo \(/);
+
+    const source = `\`include "missing.vh"
+\`include "../../escape.vh"
+module top(input wire clk, input wire [7:0] din, output wire [7:0] dout);
+  wire existing;
+  assign existing = din[0];
+  missing_mod #(.WIDTH(4)) u_missing (
+    .clk(clk),
+    .data(din),
+    .out(dout)
+  );
+  assign result = din;
+  // ghost_comment should never become an occurrence
+  initial $display("ghost_string");
+endmodule
+`;
+    const index = buildProjectIndex([{ path: 'rtl/top.v', text: source }]);
+    const lines = source.split('\n');
+    const lineOf = (needle: string) => lines.findIndex(line => line.includes(needle)) + 1;
+    const rangeAt = (line: number, column: number) => ({
+      startLineNumber: line, startColumn: column, endLineNumber: line, endColumn: column,
+    });
+    const missingIncludeOcc = index.occurrences.find(o => o.role === 'include' && o.name === 'missing.vh')!;
+    const includeFixes = planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: [],
+      range: rangeAt(missingIncludeOcc.line, missingIncludeOcc.column + 1),
+    });
+    const includeFix = includeFixes.find(fix => fix.kind === 'create-file' && fix.action === 'create-include');
+    assert.ok(includeFix && includeFix.kind === 'create-file');
+    assert.equal(includeFix.title, '创建缺失头文件并打开');
+    assert.equal(includeFix.targetPath, 'rtl/missing.vh');
+    assert.equal(includeFix.requiresConfirm, false);
+    assert.match(includeFix.content, /缺失头文件/);
+
+    const escapeOcc = index.occurrences.find(o => o.role === 'include' && o.name.includes('escape'))!;
+    assert.equal(planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: [],
+      range: rangeAt(escapeOcc.line, escapeOcc.column + 1),
+    }).length, 0);
+
+    const existingInclude = planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: ['rtl/missing.vh'],
+      range: rangeAt(missingIncludeOcc.line, missingIncludeOcc.column + 1),
+    });
+    assert.equal(existingInclude.length, 0);
+
+    const moduleRefOcc = index.occurrences.find(o => o.role === 'moduleRef' && o.name === 'missing_mod')!;
+    const moduleFixes = planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: [],
+      range: rangeAt(moduleRefOcc.line, moduleRefOcc.column + 1),
+    });
+    const moduleFix = moduleFixes.find(fix => fix.kind === 'create-file' && fix.action === 'create-module');
+    assert.ok(moduleFix && moduleFix.kind === 'create-file');
+    assert.equal(moduleFix.title, '创建模块定义文件');
+    assert.equal(moduleFix.targetPath, 'rtl/missing_mod.v');
+    assert.match(moduleFix.content, /module missing_mod \(/);
+    assert.match(moduleFix.content, /input wire clk/);
+    assert.match(moduleFix.content, /input wire data/);
+    assert.match(moduleFix.content, /input wire out/);
+    assert.match(moduleFix.content, /endmodule/);
+    assert.equal(planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: ['rtl/missing_mod.v'],
+      range: rangeAt(moduleRefOcc.line, moduleRefOcc.column + 1),
+    }).length, 0);
+
+    const resultOcc = index.occurrences.find(o => o.role === 'ref' && o.name === 'result')!;
+    const wireFixes = planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: [],
+      range: rangeAt(resultOcc.line, resultOcc.column + 1),
+    });
+    assert.equal(wireFixes.length, 1);
+    const wireFix = wireFixes[0];
+    assert.ok(wireFix.kind === 'declare-wire');
+    assert.equal(wireFix.title, '在模块中声明 wire result');
+    assert.equal(wireFix.declaration, 'wire result;');
+    assert.equal(wireFix.insertLine, lineOf('wire existing;') + 1);
+    assert.equal(wireFix.insertColumn, 1);
+    assert.equal(wireFix.text, '  wire result;\n');
+
+    // Strings/comments/system tasks are not identifier reference occurrences.
+    const ghostLine = lineOf('ghost_string');
+    assert.equal(planQuickFixes({
+      index, file: 'rtl/top.v', source, existingFiles: [],
+      range: rangeAt(ghostLine, source.split('\n')[ghostLine - 1].indexOf('ghost_string') + 2),
+    }).length, 0);
+  });
+
+  await test('quick fixes: width inference from port connection, part select and sized literal', () => {
+    const source = `module sink (
+  input wire [7:0] data,
+  output wire [3:0] count
+);
+endmodule
+module top(input wire clk);
+  wire [3:0] existing;
+  sink u0 (.data(from_port), .count(to_port));
+  assign from_literal = 8'hAA;
+  assign sliced = existing[3:0];
+  assign literal_ok = 4'b1010;
+endmodule
+`;
+    const index = buildProjectIndex([{ path: 'rtl/width.v', text: source }]);
+    const lines = source.split('\n');
+    const rangeFor = (name: string) => {
+      const occ = index.occurrences.find(o => o.role === 'ref' && o.name === name)!;
+      return { startLineNumber: occ.line, startColumn: occ.column + 1, endLineNumber: occ.line, endColumn: occ.column + 1 };
+    };
+    const planFor = (name: string) => planQuickFixes({
+      index, file: 'rtl/width.v', source, existingFiles: [], range: rangeFor(name),
+    })[0];
+    const fromPort = planFor('from_port');
+    assert.ok(fromPort && fromPort.kind === 'declare-wire');
+    assert.equal(fromPort.declaration, 'wire [7:0] from_port;');
+    assert.equal(fromPort.title, '在模块中声明 wire [7:0] from_port');
+    const toPort = planFor('to_port');
+    assert.ok(toPort && toPort.kind === 'declare-wire');
+    assert.equal(toPort.declaration, 'wire [3:0] to_port;');
+    const fromLiteral = planFor('from_literal');
+    assert.ok(fromLiteral && fromLiteral.kind === 'declare-wire');
+    assert.equal(fromLiteral.declaration, 'wire [7:0] from_literal;');
+    const sliced = planFor('sliced');
+    assert.ok(sliced && sliced.kind === 'declare-wire');
+    assert.equal(sliced.declaration, 'wire sliced;');
+    assert.equal(sliced.insertLine, lines.findIndex(line => line.includes('wire [3:0] existing;')) + 2);
+  });
 
   await test('waveform format detection, converter mapping and child environment', async () => {
     assert.equal(waveformFormatFromPath('/tmp/a.vcd'), 'vcd');

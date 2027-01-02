@@ -103,7 +103,7 @@ export function collectModuleDoc(
       ...(rangeText ? { rangeText } : {}),
       ...(width !== undefined ? { width } : {}),
       type: portTypeLabel(symbol),
-      description: cleanText(portDescriptions[symbol.name]),
+      description: cleanText(portDescriptions[symbol.name] ?? symbol.docComment),
     };
   });
   const parameters: ModuleDocParameter[] = [];
@@ -123,7 +123,7 @@ export function collectModuleDoc(
       ...(symbol.rangeText?.trim() ? { rangeText: symbol.rangeText.trim() } : {}),
       ...(defaultValue ? { defaultValue } : {}),
       signed: symbol.signed === true,
-      description: cleanText(parameterDescriptions[symbol.name] ?? parameterDescription(symbol)),
+      description: cleanText(parameterDescriptions[symbol.name] ?? symbol.docComment ?? parameterDescription(symbol)),
     };
     if (entry.kind === 'localparam') localparams.push(entry);
     else parameters.push(entry);
@@ -136,7 +136,7 @@ export function collectModuleDoc(
     name: mod.name,
     file: mod.file,
     line: mod.line,
-    description: cleanText(options.description),
+    description: cleanText(options.description ?? mod.docComment),
     ports,
     parameters,
     localparams,
@@ -144,13 +144,31 @@ export function collectModuleDoc(
   };
 }
 
+function escapeTableCellText(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '\\' && value[i + 1] === '|') {
+      out += '\\|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      out += '\\|';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function mdCell(value: string): string {
-  const clean = value.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
+  const clean = escapeTableCellText(value.replace(/\r?\n/g, ' ')).trim();
   return clean || '—';
 }
 
 function mdCode(value: string | undefined): string {
-  const clean = (value ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
+  const clean = escapeTableCellText((value ?? '').replace(/\r?\n/g, ' ')).trim();
   if (!clean) return '—';
   if (!clean.includes('`')) return `\`${clean}\``;
   return `\`\` ${clean} \`\``;
@@ -293,7 +311,8 @@ export function generateModuleHeaderComment(doc: ModuleDoc): string {
       const range = param.rangeText ? ` ${safe(param.rangeText)}` : '';
       const value = param.defaultValue ? ` = ${safe(param.defaultValue)}` : '';
       const signed = param.signed ? ' signed' : '';
-      lines.push(` *   - ${safe(param.name)} (${param.kind}${signed})${range}${value}`);
+      const desc = param.description && param.description !== DESCRIPTION_PLACEHOLDER ? ` — ${safe(param.description)}` : '';
+      lines.push(` *   - ${safe(param.name)} (${param.kind}${signed})${range}${value}${desc}`);
     }
   }
   lines.push(' *');
@@ -303,7 +322,8 @@ export function generateModuleHeaderComment(doc: ModuleDoc): string {
   } else {
     for (const port of doc.ports) {
       const range = port.rangeText ? ` ${safe(port.rangeText)}` : '';
-      lines.push(` *   - ${port.direction} ${safe(port.type)}${range} ${safe(port.name)}`);
+      const desc = port.description && port.description !== DESCRIPTION_PLACEHOLDER ? ` — ${safe(port.description)}` : '';
+      lines.push(` *   - ${port.direction} ${safe(port.type)}${range} ${safe(port.name)}${desc}`);
     }
   }
   if (doc.instances.length) {

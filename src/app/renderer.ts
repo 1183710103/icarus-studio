@@ -73,6 +73,8 @@ import {
   collectModuleDoc, generateModuleHeaderComment, renderModuleMarkdown, renderProjectMarkdown,
   type ModuleDoc,
 } from './module-docs';
+import { inlayHintsForFile } from './inlay-hints';
+import { planQuickFixes, type CreateFileQuickFix } from './quick-fixes';
 
 Object.assign(globalThis, { MonacoEnvironment: { getWorker: () => new Worker('./editor-worker.js') } });
 
@@ -293,6 +295,12 @@ function setupMonaco(): void {
       'editorGlyphMargin.background': '#10161f',
       'editorIndentGuide.background1': '#1c2a3a',
       'editorWhitespace.foreground': '#2c3c4f',
+      'editorInlayHint.foreground': '#8aa4c0',
+      'editorInlayHint.background': '#1b2a3a99',
+      'editorInlayHint.parameterForeground': '#8fc7ff',
+      'editorInlayHint.parameterBackground': '#1b2a3a99',
+      'editorInlayHint.typeForeground': '#8fd8c2',
+      'editorInlayHint.typeBackground': '#1b2a3a99',
     },
   });
 }
@@ -384,6 +392,16 @@ let editingWatchpoint: string | null = null;
 const collapsedDirs = new Set<string>();
 const collapsedModules = new Set<string>();
 let sidebarMode: 'files' | 'modules' = 'files';
+const INLAY_HINTS_STORAGE_KEY = 'ivstudio.inlayHints';
+function loadInlayHintsEnabled(): boolean {
+  try {
+    return localStorage.getItem(INLAY_HINTS_STORAGE_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+let inlayHintsEnabled = loadInlayHintsEnabled();
+let inlayHintsChangeEmitter: monaco.Emitter<void> | null = null;
 
 let simState: SimState = 'idle';
 let simTopOverride: string | null = null;
@@ -4616,6 +4634,39 @@ function runEditorAction(id: string): void {
   void action.run();
 }
 
+function toggleInlayHints(): void {
+  inlayHintsEnabled = !inlayHintsEnabled;
+  try { localStorage.setItem(INLAY_HINTS_STORAGE_KEY, inlayHintsEnabled ? 'on' : 'off'); } catch { /* ignore */ }
+  editor?.updateOptions({
+    inlayHints: { enabled: inlayHintsEnabled ? 'on' : 'off', fontSize: 11, padding: true },
+  });
+  inlayHintsChangeEmitter?.fire();
+  showToast(inlayHintsEnabled ? '已开启端口/参数内联提示' : '已关闭端口/参数内联提示', 'success');
+}
+
+async function applyCreateFileQuickFix(plan: CreateFileQuickFix): Promise<void> {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  if (plan.requiresConfirm) {
+    const message = plan.confirmMessage ?? `将在项目中创建 ${plan.targetPath}，是否继续？`;
+    if (!window.confirm(message)) return;
+  }
+  try {
+    const next = await api.createFile(plan.targetPath, plan.content);
+    project = next;
+    projectModules = [...next.modules];
+    collapsedDirs.clear();
+    renderProject();
+    void refreshProjectIndex();
+    const opened = await openFile(plan.targetPath, { line: 1 });
+    if (opened) showToast(`已创建 ${plan.targetPath}`, 'success');
+  } catch (error) {
+    showToast(`创建文件失败：${errorText(error)}`, 'error');
+  }
+}
+
 function runNetlistUiButton(id: string): void {
   if (!netlistController?.hasDesign()) {
     showToast('请先综合生成网表', 'info');
@@ -4698,6 +4749,11 @@ function workbenchCommands(): PaletteCommand[] {
     {
       id: 'insert-module-instance', title: '插入模块实例…', category: '编辑',
       keywords: ['module', 'instance', 'instantiate', 'insert module'], run: openModuleInstanceDialog,
+    },
+    {
+      id: 'toggle-inlay-hints', title: '切换端口/参数内联提示', category: '编辑',
+      keywords: ['inlay hints', 'inline hints', 'port', 'parameter', '内联提示', '参数', '端口'],
+      run: toggleInlayHints,
     },
     {
       id: 'docs-copy-current-module', title: '复制当前模块文档(Markdown)', category: '文档',
@@ -5938,9 +5994,22 @@ function bindEditor(): void {
     folding: true,
     foldingHighlight: true,
     showFoldingControls: 'mouseover',
+    inlayHints: {
+      enabled: inlayHintsEnabled ? 'on' : 'off',
+      fontSize: 11,
+      padding: true,
+    },
   });
   bpDecorations = editor.createDecorationsCollection();
   execDecorations = editor.createDecorationsCollection();
+  editor.addAction({
+    id: 'ivstudio.toggleInlayHints',
+    label: '切换端口/参数内联提示',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.28,
+    precondition: 'editorTextFocus',
+    run: () => { toggleInlayHints(); },
+  });
   editor.addAction({
     id: 'ivstudio.locateSourceInNetlist',
     label: '在网表中定位当前源码',
@@ -8444,6 +8513,7 @@ function indexOptions(): BuildIndexOptions {
 function applyProjectIndex(next: ProjectIndex): void {
   verilogIndex = next;
   if (sidebarMode === 'modules') renderModuleTree();
+  inlayHintsChangeEmitter?.fire();
 }
 
 function disableIndexWorker(): void {
@@ -8805,6 +8875,91 @@ function registerLanguageProviders(): void {
       return result;
     },
   });
+
+  inlayHintsChangeEmitter = new monaco.Emitter<void>();
+  monaco.languages.registerInlayHintsProvider('verilog2005', {
+    onDidChangeInlayHints: inlayHintsChangeEmitter.event,
+    provideInlayHints(model, range) {
+      if (!inlayHintsEnabled) return { hints: [], dispose() { /* noop */ } };
+      const rel = relPathForModel(model);
+      if (!rel) return { hints: [], dispose() { /* noop */ } };
+      const specs = inlayHintsForFile(verilogIndex, rel, {
+        startLineNumber: range.startLineNumber,
+        endLineNumber: range.endLineNumber,
+      });
+      const kindFor = (kind: 'port' | 'parameter'): monaco.languages.InlayHintKind =>
+        kind === 'parameter' ? monaco.languages.InlayHintKind.Parameter : monaco.languages.InlayHintKind.Type;
+      return {
+        hints: specs.map(spec => ({
+          position: { lineNumber: spec.line, column: spec.column },
+          label: spec.label,
+          kind: kindFor(spec.kind),
+          tooltip: spec.tooltip,
+          paddingLeft: spec.paddingLeft,
+          paddingRight: spec.paddingRight,
+        })),
+        dispose() { /* noop */ },
+      };
+    },
+  });
+
+  monaco.editor.registerCommand('ivstudio.quickfix.createFile', (_accessor, plan: CreateFileQuickFix) => {
+    void applyCreateFileQuickFix(plan);
+  });
+  monaco.languages.registerCodeActionProvider('verilog2005', {
+    provideCodeActions(model, range) {
+      const rel = relPathForModel(model);
+      if (!rel || !project) return { actions: [], dispose() { /* noop */ } };
+      rebuildIndexNow();
+      const existingFiles = new Set<string>([
+        ...project.verilogFiles,
+        ...docs.keys(),
+        ...indexTexts.keys(),
+      ]);
+      const plans = planQuickFixes({
+        index: verilogIndex,
+        file: rel,
+        source: model.getValue(),
+        existingFiles,
+        range: {
+          startLineNumber: range.startLineNumber,
+          startColumn: range.startColumn,
+          endLineNumber: range.endLineNumber,
+          endColumn: range.endColumn,
+        },
+      });
+      const actions: monaco.languages.CodeAction[] = plans.map(plan => {
+        if (plan.kind === 'declare-wire') {
+          const edit: monaco.languages.WorkspaceEdit = {
+            edits: [{
+              resource: model.uri,
+              versionId: model.getVersionId(),
+              textEdit: {
+                range: new monaco.Range(plan.insertLine, plan.insertColumn, plan.insertLine, plan.insertColumn),
+                text: plan.text,
+              },
+            }],
+          };
+          return {
+            title: plan.title,
+            kind: 'quickfix',
+            isPreferred: true,
+            edit,
+          };
+        }
+        return {
+          title: plan.title,
+          kind: 'quickfix',
+          command: {
+            id: 'ivstudio.quickfix.createFile',
+            title: plan.title,
+            arguments: [plan],
+          },
+        };
+      });
+      return { actions, dispose() { /* noop */ } };
+    },
+  }, { providedCodeActionKinds: ['quickfix'] });
 }
 
 
