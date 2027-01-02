@@ -460,9 +460,10 @@
       <div class="dialog-body">
         <div id="regression-summary" class="ref-summary"></div>
         <div id="regression-list" class="regression-list"></div>
-        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口（含参数覆盖）、生成 testbench、仿真并检查结束时期望值、全部输出检查点与激励断言；失败的激励会显示差异与日志尾部。</div>
+        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口（含参数覆盖）、生成 testbench、仿真并检查结束时期望值、全部输出检查点与激励断言；失败的激励会显示差异、日志尾部与各项耗时；完成后可点击「仅重跑失败」只重跑失败项并合并结果，也可点击失败项文件路径或「在激励页打开」切换到对应顶层。</div>
       </div>
       <div class="dialog-footer">
+        <button type="button" class="btn" id="regression-rerun-failed" title="仅重新运行当前结果中失败的 .ivstim 激励，并将新结果合并回列表" disabled>仅重跑失败</button>
         <button type="button" class="btn" id="regression-copy" disabled>复制报告</button>
         <span class="dialog-spacer"></span>
         <button type="button" class="btn primary" id="regression-ok">关闭</button>

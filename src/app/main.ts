@@ -473,12 +473,13 @@ function registerIpc(): void {
     });
   });
 
-  handle('stimulus:regression', async (): Promise<RegressionResult> => {
+  handle('stimulus:regression', async (event, req?: string[] | { files?: string[] }): Promise<RegressionResult> => {
     const project = ensureProject();
     const tc = toolchain();
     if (!tc.iverilog || !tc.vvp) throw new Error('未找到 Icarus Verilog，无法运行激励回归');
     if (!tc.patched) throw new Error('需要带调试补丁的 vvp 才能运行激励回归，请先运行 npm run ivdbg:build');
-    return runStimulusRegression(project, tc.iverilog, tc.vvp);
+    const files = Array.isArray(req) ? req : req?.files;
+    return runStimulusRegression(project, tc.iverilog, tc.vvp, files);
   });
 
   handle('lint:run', async (event, buffers: BufferInput[]): Promise<LintResult> => {

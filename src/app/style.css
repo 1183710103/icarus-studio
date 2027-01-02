@@ -1602,6 +1602,21 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .regression-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .regression-file { font-family: var(--font-mono); font-size: 11.5px; color: #d8e6f7; word-break: break-all; }
 .regression-top { color: var(--muted-2); font-size: 10.5px; }
+.regression-duration { color: #9ab0c8; font-size: 10.5px; font-family: var(--font-mono); }
+.regression-file.clickable { cursor: pointer; text-decoration: underline dotted rgba(216, 230, 247, 0.45); }
+.regression-file.clickable:hover { color: #fff; text-decoration-color: var(--accent); }
+.regression-open {
+  margin-left: auto;
+  height: 19px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: rgba(126, 150, 180, 0.08);
+  color: #cfe0f5;
+  cursor: pointer;
+}
+.regression-open:hover { border-color: var(--accent); color: #fff; background: rgba(90, 233, 189, 0.12); }
 .regression-badge { display: inline-block; padding: 0 5px; line-height: 16px; border-radius: 3px; border: 1px solid var(--border); font-size: 10.5px; }
 .regression-badge.ok { color: #9adfcf; border-color: #2f6f62; }
 .regression-badge.fail { color: #ffb3bd; border-color: #7a4b54; }

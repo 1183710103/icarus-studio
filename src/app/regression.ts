@@ -57,24 +57,54 @@ function parseStimulusMarkers(output: string): StimulusMarkerResults {
   return { exp, chk, chkFailures, assert: assertion, assertFailures };
 }
 
+export type RegressionFilter = string[] | { files?: string[] };
+
+function normalizeRegressionFilter(filter: string[]): Set<string> {
+  const wanted = new Set<string>();
+  for (const entry of filter) {
+    if (typeof entry !== 'string') continue;
+    let value = entry.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!value) continue;
+    if (!value.includes('/')) value = `stimulus/${value}`;
+    wanted.add(value);
+  }
+  return wanted;
+}
+
 export async function runStimulusRegression(
   project: ProjectData,
   iverilogPath: string,
   vvpPath: string,
+  filter?: RegressionFilter,
 ): Promise<RegressionResult> {
+  const runStart = performance.now();
+  const elapsed = () => Math.max(0, Math.round(performance.now() - runStart));
   const stimulusDir = path.join(project.root, 'stimulus');
   let names: string[];
   try {
     names = (await fs.readdir(stimulusDir)).filter(name => name.toLowerCase().endsWith('.ivstim')).sort();
   } catch {
-    return { ok: false, items: [], passed: 0, failed: 0, error: '项目中没有 stimulus 目录或 .ivstim 激励文件' };
+    return { ok: false, items: [], passed: 0, failed: 0, totalDurationMs: elapsed(), error: '项目中没有 stimulus 目录或 .ivstim 激励文件' };
   }
   if (!names.length) {
-    return { ok: false, items: [], passed: 0, failed: 0, error: 'stimulus 目录中没有 .ivstim 激励文件' };
+    return { ok: false, items: [], passed: 0, failed: 0, totalDurationMs: elapsed(), error: 'stimulus 目录中没有 .ivstim 激励文件' };
+  }
+  const filterList = Array.isArray(filter) ? filter : filter?.files;
+  if (filterList !== undefined) {
+    const wanted = normalizeRegressionFilter(filterList);
+    names = names.filter(name => wanted.has(`stimulus/${name}`) || wanted.has(name));
+    if (!names.length) {
+      return {
+        ok: false, items: [], passed: 0, failed: 0, totalDurationMs: elapsed(),
+        error: '指定的激励筛选列表为空或没有匹配的 .ivstim 文件',
+      };
+    }
   }
 
   const items: RegressionItem[] = [];
   for (const name of names) {
+    const itemStart = performance.now();
+    const itemElapsed = () => Math.max(0, Math.round(performance.now() - itemStart));
     const file = `stimulus/${name}`;
     let top = path.basename(name, path.extname(name));
     let raw: unknown = null;
@@ -156,6 +186,7 @@ export async function runStimulusRegression(
         if (!run.ok) {
           items.push({
             file, top, ok: false, status: 'failed',
+            durationMs: itemElapsed(),
             summary: run.error ?? '仿真失败',
             ...(logTail ? { output: logTail } : {}),
           });
@@ -203,6 +234,7 @@ export async function runStimulusRegression(
         if (failures.length) {
           items.push({
             file, top, ok: false, status: 'failed',
+            durationMs: itemElapsed(),
             summary: failures.join('；'),
             ...(logTail ? { output: logTail } : {}),
           });
@@ -223,12 +255,14 @@ export async function runStimulusRegression(
           else summary = '运行完成（未设置期望值）';
           items.push({
             file, top, ok: true, status: 'passed',
+            durationMs: itemElapsed(),
             summary,
           });
         }
       } catch (error) {
         items.push({
           file, top, ok: false, status: 'failed',
+          durationMs: itemElapsed(),
           summary: itemErrorText(error),
           ...(output.trim() ? { output: output.trim().slice(-2000) } : {}),
         });
@@ -238,11 +272,12 @@ export async function runStimulusRegression(
     } catch (error) {
       items.push({
         file, top, ok: false, status: 'failed',
+        durationMs: itemElapsed(),
         summary: itemErrorText(error),
       });
     }
   }
   const passed = items.filter(item => item.ok).length;
   const failed = items.length - passed;
-  return { ok: failed === 0, items, passed, failed };
+  return { ok: failed === 0, items, passed, failed, totalDurationMs: elapsed() };
 }

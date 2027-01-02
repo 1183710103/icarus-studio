@@ -6,7 +6,7 @@
  * formatting uses the file's $timescale converted to picoseconds.
  */
 
-export type Radix = 'bin' | 'hex' | 'oct' | 'dec';
+export type Radix = 'bin' | 'hex' | 'oct' | 'dec' | 'sdec' | 'ascii';
 
 export interface VcdVar {
   /** VCD identifier code (changes are shared by vars with the same id). */
@@ -382,6 +382,28 @@ function octDigit(bits: string): string {
   return hasX ? 'X' : 'Z';
 }
 
+function unknownSummary(norm: string): string {
+  if (/^x+$/.test(norm)) return 'x';
+  if (/^z+$/.test(norm)) return 'z';
+  return 'X';
+}
+
+/** Decode binary bits as bytes; printable ASCII stays as-is, others use \xHH / \\ escapes. */
+function asciiText(norm: string): string {
+  if (/[xz]/.test(norm)) return unknownSummary(norm);
+  const padded = norm.padStart(Math.ceil(norm.length / 8) * 8, '0');
+  let out = '';
+  for (let i = 0; i < padded.length; i += 8) {
+    const byte = Number.parseInt(padded.slice(i, i + 8), 2);
+    if (byte >= 0x20 && byte <= 0x7e) {
+      out += byte === 0x5c ? '\\\\' : String.fromCharCode(byte);
+    } else {
+      out += `\\x${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+    }
+  }
+  return out;
+}
+
 export function formatValue(bits: string, width: number, radix: Radix): string {
   if (bits === '' || bits == null) return '—';
   if (!/^[01xzXZ]+$/.test(bits)) return bits;
@@ -389,9 +411,16 @@ export function formatValue(bits: string, width: number, radix: Radix): string {
   const norm = normalizeBits(lower, Math.max(1, width));
   if (radix === 'bin') return norm;
   if (radix === 'dec') {
-    if (/[xz]/.test(norm)) return /^x+$/.test(norm) ? 'x' : /^z+$/.test(norm) ? 'z' : 'X';
+    if (/[xz]/.test(norm)) return unknownSummary(norm);
     return BigInt('0b' + norm).toString(10);
   }
+  if (radix === 'sdec') {
+    if (/[xz]/.test(norm)) return unknownSummary(norm);
+    let value = BigInt('0b' + norm);
+    if (value & (1n << BigInt(norm.length - 1))) value -= 1n << BigInt(norm.length);
+    return value.toString(10);
+  }
+  if (radix === 'ascii') return asciiText(norm);
   const groupSize = radix === 'hex' ? 4 : 3;
   const padded = norm.padStart(Math.ceil(norm.length / groupSize) * groupSize, '0');
   let out = '';
