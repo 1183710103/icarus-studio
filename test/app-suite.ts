@@ -55,6 +55,15 @@ import {
   findFreeTimelineTime, findSimSignalName, simTicksToNs, snapTimelineTime, stimulusValueAtTime,
   timelineNewEventValue, timelineSvgTimeFromClientX, timelineSvgXForTime,
 } from '../src/app/stimulus';
+import { filterQuickOpenFiles, fuzzyFilter, fuzzyMatch } from '../src/app/command-palette';
+import {
+  canGoBack, canGoForward, createNavHistory, currentNavLocation, goBackNav, goForwardNav,
+  recordNavLocation, updateCurrentNavLocation,
+} from '../src/app/nav-history';
+import {
+  generateModuleInstance, moduleAtPosition, moduleSignalNames, moduleSignatureFromIndex,
+} from '../src/app/module-instance';
+import { computeVerilogFoldingRanges } from '../src/app/verilog-folding';
 
 let passed = 0;
 const failures: string[] = [];
@@ -1273,6 +1282,250 @@ b0110`;
     assert.equal(valueAtTime(parser.data, parser.data.varByPath.get('tb.nib')!, 3), '0110');
     assert.equal(valueAtTime(parser.data, parser.data.varByPath.get('tb.clk')!, 3), '1');
     assert.equal(parser.data.maxTime, 5);
+  });
+
+  await test('command palette fuzzy matching: Chinese/English subsequence and ranking', () => {
+    const zh = fuzzyMatch('保存', '保存当前文件');
+    assert.ok(zh);
+    assert.deepEqual(zh!.positions, [0, 1]);
+    const en = fuzzyMatch('save', '保存当前文件 Save');
+    assert.ok(en);
+    assert.deepEqual(en!.positions, [7, 8, 9, 10]);
+    assert.equal(fuzzyMatch('xyz', '保存当前文件'), null);
+    assert.deepEqual(fuzzyMatch('   ', 'anything'), { score: 0, positions: [] });
+    assert.ok(fuzzyMatch('openproj', '打开项目 Open Project'));
+    const exact = fuzzyMatch('save', 'save')!.score;
+    const prefix = fuzzyMatch('save', 'save file')!.score;
+    const sub = fuzzyMatch('save', 'auto save file')!.score;
+    assert.ok(exact > prefix);
+    assert.ok(prefix > sub);
+    const commands = [
+      { id: 'save', title: '保存当前文件', keywords: ['save', 'write'] },
+      { id: 'search', title: '项目内搜索与替换', keywords: ['search', 'find'] },
+      { id: 'run', title: '运行仿真', keywords: ['run', 'simulate'] },
+    ];
+    const byEnglish = fuzzyFilter(commands, 'find', item => [item.title, ...item.keywords]);
+    assert.deepEqual(byEnglish.map(r => r.item.id), ['search']);
+    const byChinese = fuzzyFilter(commands, '仿真', item => [item.title, ...item.keywords]);
+    assert.deepEqual(byChinese.map(r => r.item.id), ['run']);
+    const empty = fuzzyFilter(commands, '', item => item.title);
+    assert.deepEqual(empty.map(r => r.item.id), ['save', 'search', 'run']);
+    const ranked = fuzzyFilter(commands, 'save', item => [item.title, ...item.keywords]);
+    assert.equal(ranked[0].item.id, 'save');
+  });
+
+  await test('quick open file ranking: recent first, path fuzzy filter and limits', () => {
+    const files = ['rtl/alu.v', 'rtl/top.v', 'tb/tb_top.v', 'tb/tb_alu.v'];
+    const recent = ['tb/tb_top.v', 'rtl/alu.v', 'missing/old.v'];
+    const empty = filterQuickOpenFiles(files, '', recent);
+    assert.deepEqual(empty.map(f => f.path), ['tb/tb_top.v', 'rtl/alu.v', 'rtl/top.v', 'tb/tb_alu.v']);
+    assert.equal(empty[0].recent, true);
+    assert.equal(empty[2].recent, false);
+    const limited = filterQuickOpenFiles(files, '', recent, 2);
+    assert.deepEqual(limited.map(f => f.path), ['tb/tb_top.v', 'rtl/alu.v']);
+    const query = filterQuickOpenFiles(files, 'tba', recent);
+    assert.deepEqual(query.map(f => f.path), ['tb/tb_alu.v']);
+    assert.equal(query[0].recent, false);
+    assert.deepEqual(query[0].positions, [0, 1, 6]);
+    const top = filterQuickOpenFiles(files, 'top', recent);
+    assert.equal(top[0].path, 'tb/tb_top.v');
+    assert.equal(top[0].recent, true);
+    assert.ok(top.some(f => f.path === 'rtl/top.v'));
+    const names = filterQuickOpenFiles(files, 'alu', recent);
+    assert.deepEqual(new Set(names.map(f => f.path)), new Set(['rtl/alu.v', 'tb/tb_alu.v']));
+    assert.equal(filterQuickOpenFiles(files, 'zzz', recent).length, 0);
+  });
+
+  await test('navigation history stack: positions, back/forward, truncation and limit', () => {
+    let history = createNavHistory(3);
+    assert.equal(history.index, -1);
+    assert.equal(canGoBack(history), false);
+    assert.equal(canGoForward(history), false);
+    assert.equal(goBackNav(history).location, null);
+    history = recordNavLocation(history, { file: 'a.v', line: 1 });
+    assert.deepEqual(currentNavLocation(history), { file: 'a.v', line: 1, column: 1 });
+    assert.equal(canGoBack(history), false);
+    history = recordNavLocation(history, { file: 'a.v', line: 1, column: 1 });
+    assert.equal(history.entries.length, 1);
+    history = recordNavLocation(history, { file: 'b.v', line: 12, column: 4 });
+    history = recordNavLocation(history, { file: 'c.v', line: 3, column: 2 });
+    assert.equal(history.entries.length, 3);
+    assert.equal(canGoBack(history), true);
+    const back1 = goBackNav(history);
+    assert.deepEqual(back1.location, { file: 'b.v', line: 12, column: 4 });
+    history = back1.history;
+    assert.equal(canGoForward(history), true);
+    assert.deepEqual(goBackNav(history).location, { file: 'a.v', line: 1, column: 1 });
+    const back2 = goBackNav(history);
+    history = back2.history;
+    assert.equal(canGoBack(history), false);
+    const forward1 = goForwardNav(history);
+    assert.deepEqual(forward1.location, { file: 'b.v', line: 12, column: 4 });
+    history = forward1.history;
+    // New navigation truncates forward entries.
+    history = recordNavLocation(history, { file: 'd.v', line: 9, column: 7 });
+    assert.deepEqual(history.entries.map(e => e.file), ['a.v', 'b.v', 'd.v']);
+    assert.deepEqual(history.entries[2], { file: 'd.v', line: 9, column: 7 });
+    assert.equal(canGoForward(history), false);
+    // Exceeding limit drops oldest entries; update changes current entry only.
+    history = recordNavLocation(history, { file: 'e.v', line: 2 });
+    assert.deepEqual(history.entries.map(e => e.file), ['b.v', 'd.v', 'e.v']);
+    assert.equal(history.index, 2);
+    const updated = updateCurrentNavLocation(history, { file: 'e.v', line: 5, column: 9 });
+    assert.deepEqual(currentNavLocation(updated), { file: 'e.v', line: 5, column: 9 });
+    assert.deepEqual(history.entries[2], { file: 'e.v', line: 2, column: 1 });
+    const backBefore = goBackNav(updated);
+    assert.deepEqual(backBefore.location, { file: 'd.v', line: 9, column: 7 });
+  });
+
+  await test('module instance assistant: index signature, auto match and Verilog generation', () => {
+    const source = `module fifo #(
+  parameter WIDTH = 8,
+  parameter DEPTH = 16
+) (
+  input wire clk,
+  input wire rst_n,
+  input wire [WIDTH-1:0] din,
+  output wire [WIDTH-1:0] dout
+);
+  localparam PTR_W = 4;
+  wire empty;
+endmodule
+module top (
+  input wire clk,
+  input wire rst_n
+);
+  wire [7:0] din;
+  wire [7:0] dout;
+  fifo #(.WIDTH(8)) u_fifo (.clk(clk), .rst_n(rst_n), .din(din), .dout(dout));
+endmodule
+`;
+    const index = buildProjectIndex([{ path: 'design.v', text: source }]);
+    const sig = moduleSignatureFromIndex(index, 'fifo');
+    assert.ok(sig);
+    assert.deepEqual(sig!.ports.map(p => [p.name, p.direction, p.rangeText ?? '']), [
+      ['clk', 'input', ''],
+      ['rst_n', 'input', ''],
+      ['din', 'input', '[WIDTH-1:0]'],
+      ['dout', 'output', '[WIDTH-1:0]'],
+    ]);
+    assert.deepEqual(sig!.parameters, [
+      { name: 'WIDTH', defaultValue: '8' },
+      { name: 'DEPTH', defaultValue: '16' },
+    ]);
+    assert.equal(moduleSignatureFromIndex(index, 'missing'), null);
+    assert.equal(moduleAtPosition(index, 'design.v', 1)?.name, 'fifo');
+    assert.equal(moduleAtPosition(index, 'design.v', 15)?.name, 'top');
+    assert.equal(moduleAtPosition(index, 'other.v', 1), undefined);
+    const topSignals = moduleSignalNames(index, 'top');
+    assert.ok(topSignals.includes('clk'));
+    assert.ok(topSignals.includes('din'));
+    assert.ok(!topSignals.includes('empty'));
+    const named = generateModuleInstance(sig!, { instanceName: 'u_fifo', style: 'named', indent: '  ' });
+    assert.equal(named, [
+      '  fifo u_fifo (',
+      '    .clk(),',
+      '    .rst_n(),',
+      '    .din(),',
+      '    .dout()',
+      '  );',
+    ].join('\n'));
+    const auto = generateModuleInstance(sig!, {
+      instanceName: 'u_fifo2', style: 'auto', availableSignals: topSignals, indent: '  ',
+    });
+    assert.match(auto, /\.clk\(clk\)/);
+    assert.match(auto, /\.rst_n\(rst_n\)/);
+    assert.match(auto, /\.din\(din\)/);
+    assert.match(auto, /\.dout\(dout\)/);
+    const withOverrides = generateModuleInstance(sig!, {
+      instanceName: 'u_fifo3', style: 'named', indent: '',
+      parameterOverrides: { WIDTH: '16', DEPTH: '  ', UNKNOWN: '1' },
+    });
+    assert.equal(withOverrides, [
+      'fifo #(',
+      '  .WIDTH(16)',
+      ') u_fifo3 (',
+      '  .clk(),',
+      '  .rst_n(),',
+      '  .din(),',
+      '  .dout()',
+      ');',
+    ].join('\n'));
+    const noPorts = generateModuleInstance({ name: 'leaf', ports: [], parameters: [] }, { instanceName: 'u_leaf' });
+    assert.equal(noPorts, 'leaf u_leaf (\n);');
+    const bare = generateModuleInstance({ name: 'leaf', ports: [], parameters: [] }, { instanceName: '' });
+    assert.match(bare, /^leaf u_leaf \(/);
+  });
+
+  await test('Verilog folding ranges: modules, blocks, tasks and comments/directives', () => {
+    const source = `\`timescale 1ns/1ps
+// module fake ( begin should be ignored
+\`define MACRO(x) begin \\
+  if (x) begin
+module alu #(parameter W = 8) (
+  input wire clk,
+  input wire [W-1:0] a,
+  output reg [W-1:0] y
+);
+  /* begin
+     case (a) */
+  always @(posedge clk) begin
+    case (a)
+      0: y <= 1;
+      default: begin
+        y <= a + 1;
+      end
+    endcase
+  end
+  function [W-1:0] inc;
+    input [W-1:0] x;
+    begin
+      inc = x + 1;
+    end
+  endfunction
+  task reset;
+    begin
+      y <= 0;
+    end
+  endtask
+  generate
+    if (W > 4) begin : wide
+      wire extra;
+    end
+  endgenerate
+endmodule
+module single;
+endmodule
+`;
+    const ranges = computeVerilogFoldingRanges(source);
+    const has = (start: number, end: number) => assert.ok(
+      ranges.some(r => r.start === start && r.end === end),
+      `missing folding range ${start}-${end}; got ${JSON.stringify(ranges)}`,
+    );
+    // module alu starts line 5 and ends line 36.
+    has(5, 36);
+    // always begin at line 12 closes at line 19.
+    has(12, 19);
+    // case at line 13 closes at line 18.
+    has(13, 18);
+    // default begin at line 15 closes at line 17.
+    has(15, 17);
+    // function line 20 closes line 25; inner begin line 22 closes line 24.
+    has(20, 25);
+    has(22, 24);
+    // task line 26 closes line 30; inner begin line 27 closes line 29.
+    has(26, 30);
+    has(27, 29);
+    // generate line 31 closes line 35.
+    has(31, 35);
+    // if begin line 32 closes line 34.
+    has(32, 34);
+    // Second module spans lines 37-38.
+    has(37, 38);
+    // Comment/directive lines never open blocks.
+    for (const line of [1, 2, 3, 4, 10, 11]) {
+      assert.equal(ranges.some(r => r.start === line), false, `line ${line}`);
+    }
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

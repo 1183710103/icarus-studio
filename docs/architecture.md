@@ -1,6 +1,6 @@
 # 架构与设计决策
 
-> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；新增命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠。项目名 `Icarus Studio` 为占位名。
 > 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
@@ -255,6 +255,26 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     信号组保存顺序/进制/定宽状态与行拖放重排、多时间标记与区间统计、参考 VCD 路径持久化与差异导航、
     大 VCD 视口/密集绘制优化；
   - lint 预设 UI（已完成）：项目设置中可调检查模式（完整/快速）、严格程度（默认/严格/全部）与额外参数，配置写入 `ivstudio.json`；
+  - IDE 效率增强（已完成）：
+    - 命令面板（`Ctrl+Shift+P` / `F1`）与快速打开（`Ctrl+P`）：模态浮层列表，中文/English 名称及关键字子序列
+      模糊匹配与匹配字符高亮、`↑`/`↓`/`Enter`/`Esc` 键盘导航；命令面板映射项目/编辑/导航/视图/面板/仿真/
+      激励/波形/网表现有按钮与函数并显示快捷键提示；快速打开按项目文件路径筛选、空查询时最近打开文件优先、
+      非空查询按匹配度排序并以最近打开作为并列决胜；最近打开文件按项目根目录保存在 `localStorage`。
+      纯匹配/过滤/排序函数位于 `src/app/command-palette.ts`；
+    - 导航历史：`src/app/nav-history.ts` 提供不可变历史栈（记录 `{file, line, column}`、当前项原地更新、
+      前进历史截断、历史上限裁剪）；所有 `openFile` 跳转（跳转到定义含同文件/跨文件、搜索/替换结果、
+      快速打开、文件树/标签页/模块树、断点/调用栈/诊断等）记录位置，`Alt+Left`/`Alt+Right`、
+      鼠标后退/前进侧键及顶栏「保存」旁紧凑 `←`/`→` 按钮后退/前进并恢复位置，按钮禁用态随历史更新；
+      顶栏仍沿用 1520/1400/1366/1280/1200 响应式断点，新增按钮使用 20–22px 紧凑图标宽度；
+    - 模块实例化助手：命令面板及编辑器右键菜单「插入模块实例…」打开对话框，使用现有 `verilog-index`
+      的模块端口顺序（`modulePortsInOrder`）与 `parameter` 默认值（`parameterValue`），展示当前模块与自动匹配
+      可用信号数；支持 `named`（`.port()` 留空占位）与 `auto`（同名信号自动连接，否则留空）两种连接方式、
+      参数覆盖输入与实时 Verilog-2005 预览；在当前光标处插入片段并推进光标、聚焦编辑器，编辑器模型变更
+      自动标记未保存与触发索引/自动保存；纯索引提取与生成函数位于 `src/app/module-instance.ts`；
+    - Verilog 代码折叠：`src/app/verilog-folding.ts` 复用容错 `lexVerilog` 词法分析并忽略编译指令行（含反斜杠
+      续行）计算 `module/endmodule`、`begin/end`、`case/casex/casez/endcase`、`function/endfunction`、
+      `task/endtask`、`generate/endgenerate`、`fork/join` 折叠范围，注释/字符串中的关键字不产生伪范围；
+      Monaco 注册 `registerFoldingRangeProvider` 并启用 `folding`/`foldingHighlight`；
   - 未完成：波形协议解码器/虚拟信号/书签、参考 VCD 解析 Worker 化、完全虚拟化信号列表 DOM、Windows 桌面 GUI
     人工交互验证（Windows 构建、打包与打包后工具链已由 CI 冒烟测试验证）；
   - 语言服务后续：宏展开替换（用于展开后语义/补全分析，当前已完成定义索引、条件编译筛选与导航）、
@@ -269,7 +289,9 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
   总耗时（本机约 1 秒，仅供观察，不设置易抖动的硬阈值，也不加入 `test:all` 的通过条件）。
 - **测试覆盖**：`test/app-suite.ts` 对 `VcdDeltaTracker`/`applyVcdDelta`/`handleVcdWorkerRequest` 做纯 Node
   单元测试，验证 1 字节起的任意分块流式增量与整文件解析完全等价（含同一时间戳覆盖、真实值/总线、carry），
-  协议 reset/代次切换/版本错误响应，以及 `VcdParser.adopt()` 从镜像快照续接解析。
+  协议 reset/代次切换/版本错误响应，以及 `VcdParser.adopt()` 从镜像快照续接解析；同时覆盖命令面板中文/English
+  模糊匹配与排序、快速打开最近/路径排序、导航历史栈前进/后退/截断/上限、模块实例索引提取与命名/自动/参数
+  生成、Verilog 折叠范围及注释/指令过滤等纯函数。
 - **打包**：`vcd-worker.js` 由 `scripts/build.mjs` 与 `renderer.js`/`index-worker.js` 一起输出到 `dist/`，
   `scripts/package.mjs` 递归复制整个 `dist/`，因此离线发行包自动包含该 Worker；CSP 已允许 `worker-src 'self'`，
   加载相对路径 `./vcd-worker.js` 与现有索引/布局 Worker 一致，不需要新增依赖或网络访问。

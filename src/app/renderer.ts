@@ -44,6 +44,18 @@ import {
   isValidIdentifier, modulePortsInOrder, occurrencesForTarget, type BuildIndexOptions,
   type IndexWorkerRequest, type IndexWorkerResponse, type ModuleInfo, type ProjectIndex, type SymbolInfo, type SymbolKind,
 } from './verilog-index';
+import {
+  filterQuickOpenFiles, fuzzyFilter, type PaletteCommand, type QuickOpenFile,
+} from './command-palette';
+import {
+  canGoBack, canGoForward, createNavHistory, goBackNav, goForwardNav, recordNavLocation,
+  updateCurrentNavLocation, type NavLocation,
+} from './nav-history';
+import {
+  generateModuleInstance, moduleAtPosition, moduleSignalNames, moduleSignatureFromIndex,
+  type InstanceConnectionStyle, type ModuleSignature,
+} from './module-instance';
+import { computeVerilogFoldingRanges } from './verilog-folding';
 
 Object.assign(globalThis, { MonacoEnvironment: { getWorker: () => new Worker('./editor-worker.js') } });
 
@@ -223,6 +235,16 @@ function setupMonaco(): void {
     },
   });
 
+  monaco.languages.registerFoldingRangeProvider('verilog2005', {
+    provideFoldingRanges(model) {
+      return computeVerilogFoldingRanges(model.getValue()).map(range => ({
+        start: range.start,
+        end: range.end,
+        kind: monaco.languages.FoldingRangeKind.Region,
+      }));
+    },
+  });
+
   monaco.editor.defineTheme('ivstudio-dark', {
     base: 'vs-dark',
     inherit: true,
@@ -305,6 +327,20 @@ let referenceComparison: ReferenceComparison | null = null;
 let referenceCompareAll = false;
 let searchMatches: SearchMatch[] = [];
 let recentProjects: string[] = [];
+let navHistory = createNavHistory(120);
+let recentOpenedFiles: string[] = [];
+let cmdMode: 'command' | 'quick' = 'command';
+let cmdItems: Array<{ id: string; title: string; detail: string; shortcut?: string; positions: number[]; run: () => void }> = [];
+let cmdSelected = 0;
+interface ModuleInstanceTarget {
+  file: string;
+  line: number;
+  column: number;
+  moduleName: string;
+  signature: ModuleSignature | null;
+  signals: string[];
+}
+let moduleInstanceTarget: ModuleInstanceTarget | null = null;
 
 const docs = new Map<string, OpenDoc>();
 let activePath: string | null = null;
@@ -1090,7 +1126,7 @@ function renderTabs(): void {
     close.setAttribute('aria-label', `关闭 ${doc.relPath}`);
     close.onclick = (event) => { event.stopPropagation(); void closeFile(doc.relPath); };
     tab.append(close);
-    tab.onclick = () => showDoc(doc.relPath);
+    tab.onclick = () => { void openFile(doc.relPath); };
     tabsEl.append(tab);
   }
   updateControls();
@@ -1489,6 +1525,80 @@ function toggleBreakpoint(file: string, line: number): void {
   persistBreakpoints();
 }
 
+function updateNavButtons(): void {
+  const back = document.getElementById('btn-nav-back') as HTMLButtonElement | null;
+  const forward = document.getElementById('btn-nav-forward') as HTMLButtonElement | null;
+  if (back) {
+    back.disabled = !canGoBack(navHistory);
+    back.title = `后退 (Alt+Left)${canGoBack(navHistory) ? '' : '：没有更早的位置'}`;
+  }
+  if (forward) {
+    forward.disabled = !canGoForward(navHistory);
+    forward.title = `前进 (Alt+Right)${canGoForward(navHistory) ? '' : '：没有更晚的位置'}`;
+  }
+}
+
+function captureNavLocation(): NavLocation | null {
+  if (!activePath || !editor) return null;
+  const position = editor.getPosition();
+  return {
+    file: activePath,
+    line: position?.lineNumber ?? 1,
+    column: position?.column ?? 1,
+  };
+}
+
+function recentFilesStorageKey(root: string): string {
+  return `ivstudio.recentFiles:${root}`;
+}
+
+function loadRecentOpenedFiles(root: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(recentFilesStorageKey(root)) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentOpenedFiles(): void {
+  if (!project) return;
+  try {
+    localStorage.setItem(recentFilesStorageKey(project.root), JSON.stringify(recentOpenedFiles.slice(0, 24)));
+  } catch { /* ignore storage errors */ }
+}
+
+function rememberRecentFile(relPath: string): void {
+  recentOpenedFiles = [relPath, ...recentOpenedFiles.filter(file => file !== relPath)].slice(0, 24);
+  persistRecentOpenedFiles();
+}
+
+async function navigateNavHistory(direction: -1 | 1): Promise<void> {
+  if (!project) return;
+  const current = captureNavLocation();
+  if (current) navHistory = updateCurrentNavLocation(navHistory, current);
+  const step = direction < 0 ? goBackNav(navHistory) : goForwardNav(navHistory);
+  if (!step.location) {
+    updateNavButtons();
+    return;
+  }
+  const target = step.location;
+  if (!project.verilogFiles.includes(target.file)) {
+    showToast(`历史记录中的文件已不在项目中：${target.file}`, 'error');
+    updateNavButtons();
+    return;
+  }
+  navHistory = step.history;
+  updateNavButtons();
+  if (viewMode === 'netlist') setView('code');
+  await openFile(target.file, {
+    line: target.line,
+    column: target.column ?? 1,
+    history: false,
+  });
+  updateNavButtons();
+}
+
 function showDoc(relPath: string): void {
   const doc = docs.get(relPath);
   if (!doc) return;
@@ -1536,13 +1646,17 @@ function createTrackedDoc(
   return created;
 }
 
-async function openFile(relPathInput: string, opts: { line?: number } = {}): Promise<void> {
-  if (!project) return;
+async function openFile(
+  relPathInput: string,
+  opts: { line?: number; column?: number; history?: boolean } = {},
+): Promise<boolean> {
+  if (!project) return false;
   const relPath = relPathInput.replace(/\\/g, '/');
   if (!project.verilogFiles.includes(relPath)) {
     showToast(`文件不在项目中：${relPath}`, 'error');
-    return;
+    return false;
   }
+  const fromLocation = captureNavLocation();
   let doc = docs.get(relPath);
   if (!doc) {
     let text: string;
@@ -1550,7 +1664,7 @@ async function openFile(relPathInput: string, opts: { line?: number } = {}): Pro
       text = await api.readFile(relPath);
     } catch (error) {
       showToast(`无法读取文件：${errorText(error)}`, 'error');
-      return;
+      return false;
     }
     doc = docs.get(relPath);
     if (!doc) doc = createTrackedDoc(relPath, text);
@@ -1560,10 +1674,23 @@ async function openFile(relPathInput: string, opts: { line?: number } = {}): Pro
   refreshExecDecoration();
   if (opts.line && opts.line > 0) {
     const line = clamp(opts.line, 1, doc.model.getLineCount());
-    editor.setPosition({ lineNumber: line, column: 1 });
+    const column = clamp(opts.column ?? 1, 1, doc.model.getLineMaxColumn(line));
+    editor.setPosition({ lineNumber: line, column });
     editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Smooth);
     if (currentStop && currentStop.file === relPath) refreshExecDecoration();
   }
+  rememberRecentFile(relPath);
+  if (opts.history !== false) {
+    if (fromLocation) navHistory = updateCurrentNavLocation(navHistory, fromLocation);
+    const position = editor.getPosition();
+    navHistory = recordNavLocation(navHistory, {
+      file: relPath,
+      line: position?.lineNumber ?? 1,
+      column: position?.column ?? 1,
+    });
+    updateNavButtons();
+  }
+  return true;
 }
 
 async function closeFile(relPath: string): Promise<void> {
@@ -1890,6 +2017,9 @@ function resetRuntimeUi(): void {
 function applyProject(next: ProjectData): void {
   project = next;
   projectModules = [...next.modules];
+  navHistory = createNavHistory(120);
+  recentOpenedFiles = loadRecentOpenedFiles(next.root);
+  updateNavButtons();
   synthBusy = false;
   synthDiagnostics = [];
   lintDiagnostics = [];
@@ -1934,6 +2064,11 @@ function applyProject(next: ProjectData): void {
   if (waveGroupsDialog?.open) waveGroupsDialog.close();
   const recoveryDialog = document.getElementById('recovery-dialog') as HTMLDialogElement | null;
   if (recoveryDialog?.open) recoveryDialog.close();
+  const cmdDialog = document.getElementById('cmd-dialog') as HTMLDialogElement | null;
+  if (cmdDialog?.open) cmdDialog.close();
+  const moduleInstDialog = document.getElementById('module-inst-dialog') as HTMLDialogElement | null;
+  if (moduleInstDialog?.open) moduleInstDialog.close();
+  moduleInstanceTarget = null;
   const searchResultsEl = document.getElementById('search-results');
   if (searchResultsEl) searchResultsEl.replaceChildren();
   const searchStatusEl = document.getElementById('search-status');
@@ -2502,6 +2637,7 @@ function updateControls(): void {
   const active = simState === 'running' || simState === 'stopped';
   $button('btn-settings').disabled = !hasProject;
   $button('btn-save').disabled = !activePath;
+  updateNavButtons();
   $button('btn-check').disabled = !hasProject || busy || active;
   $button('btn-search').disabled = !hasProject;
   $button('btn-synth').disabled = !hasProject || synthBusy || busy;
@@ -3586,6 +3722,663 @@ function openWaveAddDialog(): void {
 }
 
 /* ------------------------------------------------------------------ */
+/* Command palette / quick open                                        */
+/* ------------------------------------------------------------------ */
+
+function runEditorAction(id: string): void {
+  if (!editor?.getModel()) {
+    showToast('请先打开一个源文件', 'info');
+    return;
+  }
+  const action = editor.getAction(id);
+  if (!action) {
+    showToast('当前编辑器不支持该操作', 'info');
+    return;
+  }
+  void action.run();
+}
+
+function runNetlistUiButton(id: string): void {
+  if (!netlistController?.hasDesign()) {
+    showToast('请先综合生成网表', 'info');
+    return;
+  }
+  const button = document.getElementById(id) as HTMLButtonElement | null;
+  if (!button || button.disabled) {
+    showToast('当前网表命令不可用', 'info');
+    return;
+  }
+  button.click();
+}
+
+function workbenchCommands(): PaletteCommand[] {
+  const closeActive = () => {
+    if (!activePath) {
+      showToast('没有打开的文件标签', 'info');
+      return;
+    }
+    void closeFile(activePath);
+  };
+  return [
+    // 项目与工作台
+    {
+      id: 'open-project', title: '打开项目目录', category: '项目', shortcut: 'Ctrl+O',
+      keywords: ['open project', 'folder', 'workspace'], run: () => { void openProjectFlow(); },
+    },
+    {
+      id: 'new-project', title: '新建项目…', category: '项目', keywords: ['new project', 'template'],
+      run: openNewProjectDialog,
+    },
+    {
+      id: 'project-settings', title: '项目设置…', category: '项目', keywords: ['settings', 'config', 'preferences'],
+      run: openSettingsDialog,
+    },
+    {
+      id: 'new-verilog-file', title: '新建 Verilog 文件…', category: '项目', keywords: ['new file', 'create file'],
+      run: () => openNewFileDialog(),
+    },
+    {
+      id: 'refresh-project', title: '刷新项目与文件树', category: '项目', keywords: ['refresh', 'reload'],
+      run: () => { void refreshProject(); },
+    },
+    {
+      id: 'recovery', title: '恢复数据…', category: '项目', keywords: ['recovery', 'autosave', 'restore'],
+      run: openRecoveryDialog,
+    },
+    {
+      id: 'search-project', title: '项目内搜索与替换…', category: '项目', shortcut: 'Ctrl+Shift+F',
+      keywords: ['search', 'replace', 'find'], run: openSearchDialog,
+    },
+    {
+      id: 'save-file', title: '保存当前文件', category: '项目', shortcut: 'Ctrl+S',
+      keywords: ['save', 'write'], run: () => { void saveActive(); },
+    },
+    {
+      id: 'check-project', title: '编译检查', category: '项目', keywords: ['compile', 'check', 'lint', 'build'],
+      run: () => { void runCheck(true); },
+    },
+    {
+      id: 'close-tab', title: '关闭当前标签', category: '项目', keywords: ['close file', 'tab'],
+      run: closeActive,
+    },
+    {
+      id: 'quick-open', title: '快速打开文件…', category: '导航', shortcut: 'Ctrl+P',
+      keywords: ['quick open', 'go to file', 'file'], run: openQuickOpen,
+    },
+    {
+      id: 'command-palette', title: '命令面板', category: '导航', shortcut: 'Ctrl+Shift+P / F1',
+      keywords: ['command palette', 'commands'], run: openCommandPalette,
+    },
+    {
+      id: 'nav-back', title: '后退到上一个位置', category: '导航', shortcut: 'Alt+Left',
+      keywords: ['back', 'history', 'previous'], run: () => { void navigateNavHistory(-1); },
+    },
+    {
+      id: 'nav-forward', title: '前进到下一个位置', category: '导航', shortcut: 'Alt+Right',
+      keywords: ['forward', 'history', 'next'], run: () => { void navigateNavHistory(1); },
+    },
+    {
+      id: 'insert-module-instance', title: '插入模块实例…', category: '编辑',
+      keywords: ['module', 'instance', 'instantiate', 'insert module'], run: openModuleInstanceDialog,
+    },
+    {
+      id: 'goto-definition', title: '转到定义', category: '编辑', shortcut: 'F12',
+      keywords: ['go to definition', 'definition', 'symbol'], run: () => runEditorAction('editor.action.revealDefinition'),
+    },
+    {
+      id: 'fold-all', title: '折叠全部代码', category: '编辑', keywords: ['fold', 'collapse'],
+      run: () => runEditorAction('editor.foldAll'),
+    },
+    {
+      id: 'unfold-all', title: '展开全部代码', category: '编辑', keywords: ['unfold', 'expand'],
+      run: () => runEditorAction('editor.unfoldAll'),
+    },
+    {
+      id: 'view-code', title: '切换到代码视图', category: '视图', keywords: ['code', 'editor', 'source'],
+      run: () => setView('code'),
+    },
+    {
+      id: 'view-netlist', title: '切换到网表视图', category: '视图', keywords: ['netlist', 'schematic', 'synthesis'],
+      run: () => {
+        if (!netlistController?.hasDesign()) { showToast('请先综合生成网表', 'info'); return; }
+        setView('netlist');
+      },
+    },
+    {
+      id: 'locate-netlist', title: '在网表中定位当前源码', category: '视图',
+      keywords: ['netlist', 'locate', 'cross probe', 'source'], run: locateCurrentSourceInNetlist,
+    },
+    {
+      id: 'panel-wave', title: '显示波形面板', category: '面板', keywords: ['wave', 'waveform', 'panel'],
+      run: () => setActivePanel('wave'),
+    },
+    {
+      id: 'panel-stimulus', title: '显示激励面板', category: '面板', keywords: ['stimulus', 'testbench', 'panel'],
+      run: () => setActivePanel('stimulus'),
+    },
+    {
+      id: 'panel-console', title: '显示控制台', category: '面板', keywords: ['console', 'log', 'output', 'panel'],
+      run: () => setActivePanel('console'),
+    },
+    {
+      id: 'panel-problems', title: '显示问题面板', category: '面板', keywords: ['problems', 'diagnostics', 'errors', 'panel'],
+      run: () => setActivePanel('problems'),
+    },
+    // 仿真
+    {
+      id: 'sim-run', title: '运行仿真', category: '仿真', shortcut: 'F5', keywords: ['run', 'simulate', 'iverilog'],
+      run: () => { void runSim(); },
+    },
+    {
+      id: 'sim-pause', title: '暂停仿真', category: '仿真', shortcut: 'F6', keywords: ['pause', 'break', 'debug'],
+      run: () => { void pauseSim(); },
+    },
+    {
+      id: 'sim-continue', title: '继续仿真', category: '仿真', shortcut: 'F6', keywords: ['continue', 'resume', 'debug'],
+      run: () => { void continueSim(); },
+    },
+    {
+      id: 'sim-step-over', title: '步过', category: '仿真', shortcut: 'F10', keywords: ['step over', 'debug'],
+      run: () => { void stepSim('over'); },
+    },
+    {
+      id: 'sim-step-into', title: '步入', category: '仿真', shortcut: 'F11', keywords: ['step into', 'debug'],
+      run: () => { void stepSim('into'); },
+    },
+    {
+      id: 'sim-step-out', title: '跳出', category: '仿真', shortcut: 'Shift+F11', keywords: ['step out', 'debug'],
+      run: () => { void stepSim('out'); },
+    },
+    {
+      id: 'sim-step-cycle', title: '等待下一时钟沿', category: '仿真', shortcut: 'Shift+F10',
+      keywords: ['clock', 'cycle', 'edge', 'debug'], run: () => { void stepCycle(); },
+    },
+    {
+      id: 'sim-stop', title: '停止仿真', category: '仿真', shortcut: 'Shift+F5', keywords: ['stop', 'halt', 'kill'],
+      run: () => { void stopSim(); },
+    },
+    // 激励
+    {
+      id: 'stim-refresh', title: '激励：读取顶层端口', category: '激励', keywords: ['stimulus', 'ports', 'top'],
+      run: () => { setActivePanel('stimulus'); void loadStimulusPorts(); },
+    },
+    {
+      id: 'stim-params', title: '激励：顶层参数覆盖…', category: '激励', keywords: ['stimulus', 'parameter', 'override'],
+      run: () => { setActivePanel('stimulus'); openStimParamsDialog(); },
+    },
+    {
+      id: 'stim-checkpoints', title: '激励：输出检查点…', category: '激励', keywords: ['stimulus', 'checkpoint', 'expect', 'output'],
+      run: () => { setActivePanel('stimulus'); openStimCheckpointsDialog(); },
+    },
+    {
+      id: 'stim-assertions', title: '激励：断言…', category: '激励', keywords: ['stimulus', 'assertion', 'assert'],
+      run: () => { setActivePanel('stimulus'); openStimAssertionsDialog(); },
+    },
+    {
+      id: 'stim-preview', title: '激励：预览生成的 testbench', category: '激励',
+      keywords: ['stimulus', 'preview', 'testbench', 'tb'], run: () => { setActivePanel('stimulus'); openTbPreviewDialog(); },
+    },
+    {
+      id: 'stim-export', title: '激励：导出 testbench…', category: '激励',
+      keywords: ['stimulus', 'export', 'testbench', 'tb'], run: () => { setActivePanel('stimulus'); openStimulusExportDialog(); },
+    },
+    {
+      id: 'stim-run', title: '激励：生成并运行', category: '激励', keywords: ['stimulus', 'run', 'generate', 'testbench'],
+      run: () => { setActivePanel('stimulus'); void runStimulus(); },
+    },
+    {
+      id: 'stim-regression', title: '激励：批量回归', category: '激励', keywords: ['stimulus', 'regression', 'batch'],
+      run: () => { setActivePanel('stimulus'); void runRegressionSuite(); },
+    },
+    // 波形
+    {
+      id: 'wave-fit', title: '波形：适应视图', category: '波形', keywords: ['wave', 'waveform', 'fit', 'zoom'],
+      run: () => waveView.fitView(),
+    },
+    {
+      id: 'wave-zoom-in', title: '波形：放大', category: '波形', keywords: ['wave', 'waveform', 'zoom in'],
+      run: () => waveView.zoomIn(),
+    },
+    {
+      id: 'wave-zoom-out', title: '波形：缩小', category: '波形', keywords: ['wave', 'waveform', 'zoom out'],
+      run: () => waveView.zoomOut(),
+    },
+    {
+      id: 'wave-prev-transition', title: '波形：上一跳变', category: '波形', keywords: ['wave', 'transition', 'previous'],
+      run: () => { setActivePanel('wave'); waveView.jumpPrevTransition(); },
+    },
+    {
+      id: 'wave-next-transition', title: '波形：下一跳变', category: '波形', keywords: ['wave', 'transition', 'next'],
+      run: () => { setActivePanel('wave'); waveView.jumpNextTransition(); },
+    },
+    {
+      id: 'wave-full-width', title: '波形：切换定宽 HEX', category: '波形', keywords: ['wave', 'hex', 'full width', 'padding'],
+      run: () => waveView.toggleFullWidth(),
+    },
+    {
+      id: 'wave-clear-markers', title: '波形：清除时间标记', category: '波形', keywords: ['wave', 'marker', 'clear'],
+      run: () => waveView.clearAllMarkers(),
+    },
+    {
+      id: 'wave-add-signal', title: '波形：添加信号…', category: '波形', keywords: ['wave', 'add signal', 'signal'],
+      run: () => { setActivePanel('wave'); openWaveAddDialog(); },
+    },
+    {
+      id: 'wave-groups', title: '波形：信号组…', category: '波形', keywords: ['wave', 'groups', 'signals'],
+      run: openWaveGroupsDialog,
+    },
+    {
+      id: 'wave-reference', title: '波形：参考 VCD 对比…', category: '波形', keywords: ['wave', 'reference', 'compare', 'vcd'],
+      run: () => {
+        setActivePanel('wave');
+        if (referenceVcd) showReferenceComparison();
+        else void pickReferenceVcd();
+      },
+    },
+    {
+      id: 'wave-prev-mismatch', title: '波形：上一处参考差异', category: '波形', keywords: ['wave', 'mismatch', 'previous', 'diff'],
+      run: () => jumpReferenceMismatch(-1),
+    },
+    {
+      id: 'wave-next-mismatch', title: '波形：下一处参考差异', category: '波形', keywords: ['wave', 'mismatch', 'next', 'diff'],
+      run: () => jumpReferenceMismatch(1),
+    },
+    {
+      id: 'wave-export-csv', title: '波形：导出 CSV', category: '波形', keywords: ['wave', 'export', 'csv'],
+      run: () => { void exportWaveformCsv(); },
+    },
+    {
+      id: 'wave-export-png', title: '波形：导出 PNG', category: '波形', keywords: ['wave', 'export', 'png', 'image'],
+      run: () => { void exportWaveformPng(); },
+    },
+    // 网表
+    {
+      id: 'netlist-fit', title: '网表：适应视图', category: '网表', keywords: ['netlist', 'fit', 'zoom'],
+      run: () => runNetlistUiButton('netlist-fit'),
+    },
+    {
+      id: 'netlist-zoom-in', title: '网表：放大', category: '网表', keywords: ['netlist', 'zoom in'],
+      run: () => runNetlistUiButton('netlist-zoom-in'),
+    },
+    {
+      id: 'netlist-zoom-out', title: '网表：缩小', category: '网表', keywords: ['netlist', 'zoom out'],
+      run: () => runNetlistUiButton('netlist-zoom-out'),
+    },
+    {
+      id: 'netlist-critical', title: '网表：切换关键路径高亮', category: '网表',
+      keywords: ['netlist', 'critical path', 'timing'], run: () => runNetlistUiButton('netlist-critical'),
+    },
+    {
+      id: 'netlist-timing', title: '网表：时序与关键路径设置…', category: '网表',
+      keywords: ['netlist', 'timing', 'delay', 'clock'], run: () => runNetlistUiButton('netlist-timing'),
+    },
+    {
+      id: 'netlist-palette', title: '网表：配色…', category: '网表', keywords: ['netlist', 'palette', 'colors'],
+      run: () => runNetlistUiButton('netlist-palette'),
+    },
+    {
+      id: 'netlist-stimulus', title: '网表：载入激励到 QIS', category: '网表',
+      keywords: ['netlist', 'qis', 'stimulus', 'load'], run: () => runNetlistUiButton('netlist-stimulus'),
+    },
+  ];
+}
+
+function appendHighlighted(parent: HTMLElement, text: string, positions: number[]): void {
+  if (!positions.length) {
+    parent.append(document.createTextNode(text));
+    return;
+  }
+  const set = new Set(positions);
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = cursor;
+    const matched = set.has(cursor);
+    while (cursor < text.length && set.has(cursor) === matched) cursor += 1;
+    const chunk = text.slice(start, cursor);
+    if (matched) parent.append(el('mark', 'cmd-mark', chunk));
+    else parent.append(document.createTextNode(chunk));
+  }
+}
+
+function currentCmdQuery(): string {
+  return $input('cmd-input').value;
+}
+
+function refreshCmdItems(): void {
+  const query = currentCmdQuery();
+  if (cmdMode === 'command') {
+    const commands = workbenchCommands();
+    const filtered = fuzzyFilter(commands, query, item => [item.title, item.category, ...(item.keywords ?? [])]);
+    cmdItems = filtered.map(({ item, positions }) => ({
+      id: item.id,
+      title: item.title,
+      detail: item.category,
+      shortcut: item.shortcut,
+      positions,
+      run: item.run,
+    }));
+  } else {
+    const files = project?.verilogFiles ?? [];
+    const ranked = filterQuickOpenFiles(files, query, recentOpenedFiles);
+    cmdItems = ranked.map(file => ({
+      id: `file:${file.path}`,
+      title: file.path,
+      detail: file.recent ? '最近打开' : '',
+      positions: file.positions,
+      run: () => { openQuickFile(file); },
+    }));
+  }
+  cmdSelected = cmdItems.length ? clamp(cmdSelected, 0, cmdItems.length - 1) : 0;
+  renderCmdList();
+}
+
+function renderCmdList(): void {
+  const list = $('cmd-list');
+  list.replaceChildren();
+  const status = $('cmd-status');
+  if (!cmdItems.length) {
+    list.append(el('div', 'command-empty', cmdMode === 'command' ? '没有匹配的命令' : '没有匹配的项目文件'));
+    status.textContent = '0 项';
+    return;
+  }
+  status.textContent = cmdMode === 'command'
+    ? `${cmdItems.length} 个命令`
+    : `项目文件 ${project?.verilogFiles.length ?? 0} 个 · 按匹配与最近打开排序`;
+  cmdItems.forEach((item, index) => {
+    const row = el('button', 'command-row' + (index === cmdSelected ? ' selected' : '')) as HTMLButtonElement;
+    row.type = 'button';
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', String(index === cmdSelected));
+    row.title = item.title;
+    const main = el('span', 'command-row-title');
+    appendHighlighted(main, item.title, item.positions);
+    row.append(main);
+    if (item.detail) row.append(el('span', 'command-row-detail', item.detail));
+    if (item.shortcut) row.append(el('kbd', 'command-row-shortcut', item.shortcut));
+    row.onmouseenter = () => {
+      if (cmdSelected === index) return;
+      cmdSelected = index;
+      updateCmdSelection(false);
+    };
+    row.onclick = () => executeCmdItem(index);
+    list.append(row);
+  });
+}
+
+function updateCmdSelection(scroll = true): void {
+  const rows = [...$('cmd-list').querySelectorAll<HTMLButtonElement>('.command-row')];
+  rows.forEach((row, index) => {
+    const selected = index === cmdSelected;
+    row.classList.toggle('selected', selected);
+    row.setAttribute('aria-selected', String(selected));
+    if (selected && scroll) row.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function executeCmdItem(index: number): void {
+  const item = cmdItems[index];
+  if (!item) return;
+  const dialog = $dialog('cmd-dialog');
+  if (dialog.open) dialog.close();
+  try {
+    item.run();
+  } catch (error) {
+    showToast(`执行命令失败：${errorText(error)}`, 'error');
+  }
+}
+
+function openCmdOverlay(mode: 'command' | 'quick'): void {
+  cmdMode = mode;
+  const dialog = $dialog('cmd-dialog');
+  const input = $input('cmd-input');
+  $('cmd-title').textContent = mode === 'command' ? '命令面板' : '快速打开文件';
+  $('cmd-mode-hint').textContent = mode === 'command' ? 'Ctrl+Shift+P / F1' : 'Ctrl+P';
+  input.placeholder = mode === 'command'
+    ? '输入命令名称（中文/English）…'
+    : '输入文件名或路径筛选项目文件…';
+  input.value = '';
+  cmdSelected = 0;
+  if (!dialog.open) dialog.showModal();
+  refreshCmdItems();
+  input.focus();
+}
+
+function openCommandPalette(): void {
+  openCmdOverlay('command');
+}
+
+function openQuickOpen(): void {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  openCmdOverlay('quick');
+}
+
+function openQuickFile(file: QuickOpenFile): void {
+  if (!project || !project.verilogFiles.includes(file.path)) {
+    showToast(`文件不在项目中：${file.path}`, 'error');
+    return;
+  }
+  if (viewMode === 'netlist') setView('code');
+  void openFile(file.path);
+}
+
+function bindCommandPalette(): void {
+  const dialog = $dialog('cmd-dialog');
+  const input = $input('cmd-input');
+  $('cmd-close').onclick = () => dialog.close();
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) dialog.close();
+  });
+  input.addEventListener('input', () => {
+    cmdSelected = 0;
+    refreshCmdItems();
+  });
+  input.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (!cmdItems.length) return;
+      cmdSelected = (cmdSelected + 1) % cmdItems.length;
+      updateCmdSelection(true);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!cmdItems.length) return;
+      cmdSelected = (cmdSelected - 1 + cmdItems.length) % cmdItems.length;
+      updateCmdSelection(true);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (cmdItems.length) executeCmdItem(cmdSelected);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      dialog.close();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Module instantiation assistant                                      */
+/* ------------------------------------------------------------------ */
+
+function renderModuleInstanceParameters(): void {
+  const host = $('inst-params');
+  host.replaceChildren();
+  const params = moduleInstanceTarget?.signature?.parameters ?? [];
+  if (!params.length) {
+    host.append(el('div', 'dialog-note', '该模块没有可覆盖的 parameter。'));
+    return;
+  }
+  for (const param of params) {
+    const row = el('label', 'inst-param-row');
+    row.append(el('span', 'inst-param-name mono', param.name));
+    row.append(el('span', 'inst-param-default', `默认：${param.defaultValue ?? '（未索引到默认值）'}`));
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'text-input mono inst-param-input';
+    input.dataset.param = param.name;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.placeholder = param.defaultValue ? `覆盖值（默认 ${param.defaultValue}）` : '覆盖值';
+    input.addEventListener('input', updateModuleInstancePreview);
+    row.append(input);
+    host.append(row);
+  }
+}
+
+function collectInstanceParameterOverrides(): Record<string, string> {
+  const overrides: Record<string, string> = {};
+  document.querySelectorAll<HTMLInputElement>('#inst-params input[data-param]').forEach(input => {
+    const name = input.dataset.param ?? '';
+    const value = input.value.trim();
+    if (name && value) overrides[name] = value;
+  });
+  return overrides;
+}
+
+function moduleInstanceIndent(line: number): string {
+  const model = editor?.getModel();
+  if (!model) return '';
+  const safeLine = clamp(line, 1, model.getLineCount());
+  return /^\s*/.exec(model.getLineContent(safeLine))?.[0] ?? '';
+}
+
+function updateModuleInstancePreview(): void {
+  if (!moduleInstanceTarget) return;
+  const signature = moduleInstanceTarget.signature;
+  const preview = $('inst-preview');
+  const error = $('inst-error');
+  const submit = $button('module-inst-insert');
+  if (!signature) {
+    preview.textContent = '';
+    error.textContent = '未在项目索引中找到所选模块的端口/参数信息';
+    submit.disabled = true;
+    return;
+  }
+  const instanceName = $input('inst-name').value.trim();
+  let message = '';
+  if (!instanceName) message = '请输入实例名';
+  else if (!isValidIdentifier(instanceName)) message = '实例名必须是合法的 Verilog 标识符（字母/下划线开头，不能是关键字）';
+  error.textContent = message;
+  submit.disabled = Boolean(message);
+  const style: InstanceConnectionStyle = $select('inst-style').value === 'auto' ? 'auto' : 'named';
+  preview.textContent = generateModuleInstance(signature, {
+    instanceName: instanceName || `u_${signature.name}`,
+    style,
+    availableSignals: moduleInstanceTarget.signals,
+    parameterOverrides: collectInstanceParameterOverrides(),
+    indent: moduleInstanceIndent(moduleInstanceTarget.line),
+  });
+}
+
+function resetModuleInstanceForSelectedModule(): void {
+  if (!moduleInstanceTarget) return;
+  const moduleName = $select('inst-module').value;
+  moduleInstanceTarget.signature = moduleSignatureFromIndex(verilogIndex, moduleName);
+  $input('inst-name').value = moduleName ? `u_${moduleName}` : '';
+  renderModuleInstanceParameters();
+  updateModuleInstancePreview();
+}
+
+function openModuleInstanceDialog(): void {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  if (!activePath || !editor?.getModel()) {
+    showToast('请先在编辑器中打开一个源文件', 'error');
+    return;
+  }
+  rebuildIndexNow();
+  const position = editor.getPosition() ?? { lineNumber: 1, column: 1 };
+  const currentModule = moduleAtPosition(verilogIndex, activePath, position.lineNumber);
+  const currentName = currentModule?.name ?? '';
+  const candidates = [...new Set(project.modules)]
+    .filter(name => name !== currentName)
+    .sort((a, b) => a.localeCompare(b));
+  if (!candidates.length) {
+    showToast('项目中没有其他可实例化的模块', 'error');
+    return;
+  }
+  moduleInstanceTarget = {
+    file: activePath,
+    line: position.lineNumber,
+    column: position.column,
+    moduleName: currentName,
+    signature: null,
+    signals: currentName ? moduleSignalNames(verilogIndex, currentName) : [],
+  };
+  const select = $select('inst-module');
+  select.replaceChildren();
+  for (const name of candidates) {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = name;
+    select.append(option);
+  }
+  select.value = candidates[0];
+  $select('inst-style').value = 'named';
+  $input('inst-name').value = '';
+  $('inst-error').textContent = '';
+  $('inst-context').textContent = currentName
+    ? `当前模块：${currentName} · 自动匹配可用信号 ${moduleInstanceTarget.signals.length} 个；插入位置：第 ${position.lineNumber} 行`
+    : `未识别到当前模块；自动匹配将全部留空。插入位置：第 ${position.lineNumber} 行`;
+  resetModuleInstanceForSelectedModule();
+  const dialog = $dialog('module-inst-dialog');
+  if (!dialog.open) dialog.showModal();
+  select.focus();
+}
+
+function submitModuleInstanceDialog(event: Event): void {
+  event.preventDefault();
+  if (!moduleInstanceTarget || !activePath) return;
+  const target = moduleInstanceTarget;
+  if (target.file !== activePath) {
+    $('inst-error').textContent = '当前编辑文件已变化，请关闭对话框后重新打开';
+    return;
+  }
+  const model = editor.getModel();
+  const signature = target.signature;
+  if (!model || !signature) return;
+  const instanceName = $input('inst-name').value.trim();
+  if (!instanceName || !isValidIdentifier(instanceName)) {
+    updateModuleInstancePreview();
+    return;
+  }
+  const style: InstanceConnectionStyle = $select('inst-style').value === 'auto' ? 'auto' : 'named';
+  const line = clamp(target.line, 1, model.getLineCount());
+  const column = clamp(target.column, 1, model.getLineMaxColumn(line));
+  const snippet = generateModuleInstance(signature, {
+    instanceName,
+    style,
+    availableSignals: target.signals,
+    parameterOverrides: collectInstanceParameterOverrides(),
+    indent: moduleInstanceIndent(line),
+  }).replace(/\n/g, model.getEOL());
+  const range = new monaco.Range(line, column, line, column);
+  editor.executeEdits('ivstudio.insertModuleInstance', [{ range, text: snippet, forceMoveMarkers: true }]);
+  $dialog('module-inst-dialog').close();
+  moduleInstanceTarget = null;
+  setView('code');
+  const endLine = line + snippet.split(/\r?\n/).length - 1;
+  editor.revealLineInCenterIfOutsideViewport(endLine, monaco.editor.ScrollType.Smooth);
+  editor.focus();
+  showToast(`已插入模块 ${signature.name} 实例 ${instanceName}`, 'success');
+}
+
+function bindModuleInstanceDialog(): void {
+  const close = () => {
+    $dialog('module-inst-dialog').close();
+    moduleInstanceTarget = null;
+  };
+  $('module-inst-close').onclick = close;
+  $('module-inst-cancel').onclick = close;
+  $select('inst-module').addEventListener('change', resetModuleInstanceForSelectedModule);
+  $select('inst-style').addEventListener('change', updateModuleInstancePreview);
+  $input('inst-name').addEventListener('input', updateModuleInstancePreview);
+  $('module-inst-form').addEventListener('submit', submitModuleInstanceDialog);
+}
+
+/* ------------------------------------------------------------------ */
 /* DOM bindings                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -3757,6 +4550,8 @@ function bindToolbar(): void {
   $button('welcome-new').onclick = openNewProjectDialog;
   $button('btn-recovery').onclick = openRecoveryDialog;
   $button('btn-settings').onclick = openSettingsDialog;
+  $button('btn-nav-back').onclick = () => { void navigateNavHistory(-1); };
+  $button('btn-nav-forward').onclick = () => { void navigateNavHistory(1); };
   $button('btn-save').onclick = () => { void saveActive(); };
   $button('btn-check').onclick = () => { void runCheck(true); };
   $button('btn-search').onclick = openSearchDialog;
@@ -3856,6 +4651,9 @@ function bindEditor(): void {
     tabSize: 2,
     insertSpaces: true,
     wordWrap: 'off',
+    folding: true,
+    foldingHighlight: true,
+    showFoldingControls: 'mouseover',
   });
   bpDecorations = editor.createDecorationsCollection();
   execDecorations = editor.createDecorationsCollection();
@@ -3866,6 +4664,14 @@ function bindEditor(): void {
     contextMenuOrder: 1.5,
     precondition: 'editorTextFocus',
     run: () => { locateCurrentSourceInNetlist(); },
+  });
+  editor.addAction({
+    id: 'ivstudio.insertModuleInstance',
+    label: '插入模块实例…',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.4,
+    precondition: 'editorTextFocus',
+    run: () => { openModuleInstanceDialog(); },
   });
   editor.onDidChangeCursorPosition(() => updateCursorStatus());
   editor.onMouseDown(event => {
@@ -3879,6 +4685,55 @@ function bindEditor(): void {
 }
 
 function bindKeyboard(): void {
+  // Capture palette/quick-open navigation shortcuts before Monaco or dialogs see them.
+  window.addEventListener('keydown', event => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.('dialog[open]')) return;
+    const ctrl = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (event.key === 'F1' && !ctrl && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      openCommandPalette();
+      return;
+    }
+    if (ctrl && event.shiftKey && !event.altKey && key === 'p') {
+      event.preventDefault();
+      event.stopPropagation();
+      openCommandPalette();
+      return;
+    }
+    if (ctrl && !event.shiftKey && !event.altKey && key === 'p') {
+      event.preventDefault();
+      event.stopPropagation();
+      openQuickOpen();
+      return;
+    }
+    if (event.altKey && !ctrl && !event.shiftKey && event.key === 'ArrowLeft') {
+      if (canGoBack(navHistory)) {
+        event.preventDefault();
+        event.stopPropagation();
+        void navigateNavHistory(-1);
+      }
+      return;
+    }
+    if (event.altKey && !ctrl && !event.shiftKey && event.key === 'ArrowRight') {
+      if (canGoForward(navHistory)) {
+        event.preventDefault();
+        event.stopPropagation();
+        void navigateNavHistory(1);
+      }
+    }
+  }, true);
+  window.addEventListener('mouseup', event => {
+    if (event.button === 3) {
+      event.preventDefault();
+      void navigateNavHistory(-1);
+    } else if (event.button === 4) {
+      event.preventDefault();
+      void navigateNavHistory(1);
+    }
+  });
   window.addEventListener('keydown', event => {
     if (event.defaultPrevented) return;
     if (event.key === 'Escape') closeTreeMenu();
@@ -6389,14 +7244,14 @@ function registerLanguageProviders(): void {
       if (occ?.role === 'include') {
         const file = occ.targetKey?.startsWith('file:') ? occ.targetKey.slice(5) : undefined;
         if (!file || !project?.verilogFiles.includes(file)) return null;
-        if (activePath !== file) await openFile(file, { line: 1 });
+        await openFile(file, { line: 1, column: 1 });
         return { uri: locationUri(file), range: new monaco.Range(1, 1, 1, 1) };
       }
       if (!occ?.targetKey) return null;
       const def = definitionForTarget(verilogIndex, occ.targetKey);
       if (!def) return null;
       if (!project?.verilogFiles.includes(def.file)) return null;
-      if (activePath !== def.file) await openFile(def.file, { line: def.line });
+      await openFile(def.file, { line: def.line, column: def.column });
       return {
         uri: locationUri(def.file),
         range: new monaco.Range(def.line, def.column, def.line, def.endColumn),
@@ -6582,6 +7437,8 @@ async function init(): Promise<void> {
   resetStimulusState();
   bindToolbar();
   bindDialogs();
+  bindCommandPalette();
+  bindModuleInstanceDialog();
   bindSidebarTree();
   bindKeyboard();
   bindResizers();
