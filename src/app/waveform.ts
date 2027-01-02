@@ -7,11 +7,15 @@ import {
   type Radix, type VcdChange, type VcdData, type VcdVar,
 } from './vcd';
 import { signalValuesEqual } from './waveform-compare';
+import {
+  computeRangeStats, countChangesInRange, reorderByInsertion, type WaveGroupEntry,
+} from './waveform-analysis';
 
 export interface WaveSignal {
   var: VcdVar;
   radix: Radix;
   color: string;
+  fullWidth: boolean;
 }
 
 export interface WaveformOptions {
@@ -22,6 +26,10 @@ export interface WaveformOptions {
   onExportCsv?: () => void;
   /** Called when the user asks to compare against a reference VCD file. */
   onCompareReference?: () => void;
+  /** Called when the user asks to jump to the previous reference mismatch episode. */
+  onPreviousMismatch?: () => void;
+  /** Called when the user asks to jump to the next reference mismatch episode. */
+  onNextMismatch?: () => void;
   /** Called when a VCD file is dropped onto the waveform area. */
   onReferenceVcdFile?: (file: File) => void;
   /** Called when the user opens the saved signal groups manager. */
@@ -100,6 +108,7 @@ export class WaveformView {
   private readonly options: WaveformOptions;
   private parser = new VcdParser();
   private signals: WaveSignal[] = [];
+  private rowEls: HTMLElement[] = [];
   private canvas!: HTMLCanvasElement;
   private canvasWrap!: HTMLDivElement;
   private listEl!: HTMLDivElement;
@@ -107,17 +116,26 @@ export class WaveformView {
   private tooltipEl!: HTMLDivElement;
   private cursorLabel!: HTMLSpanElement;
   private deltaLabel!: HTMLSpanElement;
+  private markerLabel!: HTMLSpanElement;
   private bodyEl!: HTMLDivElement;
+  private statsEl!: HTMLDivElement;
+  private statsTitle!: HTMLSpanElement;
+  private statsDetail!: HTMLDivElement;
+  private statsClearBtn!: HTMLButtonElement;
 
   private viewStart = 0;
   private viewEnd = 10;
   private cursor: number | null = null;
   private rangeAnchor: number | null = null;
+  private markers: number[] = [];
   private selected: WaveSignal | null = null;
   private prevBtn!: HTMLButtonElement;
   private nextBtn!: HTMLButtonElement;
   private copyBtn!: HTMLButtonElement;
   private widthBtn!: HTMLButtonElement;
+  private clearMarkersBtn!: HTMLButtonElement;
+  private prevMismatchBtn!: HTMLButtonElement;
+  private nextMismatchBtn!: HTMLButtonElement;
   private rowMenu?: HTMLDivElement;
   private reference: { data: VcdData; name: string } | null = null;
   private referenceChangeCache = new Map<string, { scale: number; changes: VcdChange[] }>();
@@ -127,6 +145,9 @@ export class WaveformView {
   private dragShift = false;
   private follow = true;
   private autoAdded = false;
+  private rowDragIndex: number | null = null;
+  private rowDropTargetIndex: number | null = null;
+  private rowDropAfter = false;
 
   private hoverTime: number | null = null;
   private hoverRow = -1;
@@ -143,10 +164,11 @@ export class WaveformView {
     this.build();
     new ResizeObserver(() => {
       this.fitListWidth();
+      this.updateValues();
       this.paint();
     }).observe(this.canvasWrap);
     this.host.addEventListener('dragover', event => {
-      if (!event.dataTransfer) return;
+      if (this.rowDragIndex !== null || !event.dataTransfer) return;
       const types = [...event.dataTransfer.types];
       if (!types.includes('Files') && !types.includes('text/plain')) return;
       event.preventDefault();
@@ -159,6 +181,11 @@ export class WaveformView {
       }
     });
     this.host.addEventListener('drop', event => {
+      if (this.rowDragIndex !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       event.preventDefault();
       this.host.classList.remove('drag-over');
       const files = event.dataTransfer?.files;
@@ -205,9 +232,10 @@ export class WaveformView {
     this.widthBtn.setAttribute('aria-pressed', 'false');
     this.widthBtn.onclick = () => {
       this.fullWidth = !this.fullWidth;
-      this.widthBtn.classList.toggle('active', this.fullWidth);
-      this.widthBtn.setAttribute('aria-pressed', String(this.fullWidth));
+      for (const sig of this.signals) sig.fullWidth = this.fullWidth;
+      this.syncFullWidthButton();
       this.updateValues();
+      this.updateStats();
       this.paint();
     };
     const refBtn = button('参考 VCD', 'wave-btn', toolbar);
@@ -224,9 +252,21 @@ export class WaveformView {
       this.updateValues();
       this.paint();
     };
+    this.prevMismatchBtn = button('上一差异', 'wave-btn', toolbar);
+    this.prevMismatchBtn.title = '跳到参考 VCD 上一个差异区间起点';
+    this.prevMismatchBtn.disabled = true;
+    this.prevMismatchBtn.onclick = () => this.options.onPreviousMismatch?.();
+    this.nextMismatchBtn = button('下一差异', 'wave-btn', toolbar);
+    this.nextMismatchBtn.title = '跳到参考 VCD 下一个差异区间起点';
+    this.nextMismatchBtn.disabled = true;
+    this.nextMismatchBtn.onclick = () => this.options.onNextMismatch?.();
     const groupsBtn = button('信号组', 'wave-btn', toolbar);
     groupsBtn.title = '保存、载入或排序当前波形信号组';
     groupsBtn.onclick = () => this.options.onManageSignalGroups?.();
+    this.clearMarkersBtn = button('清除标记', 'wave-btn', toolbar);
+    this.clearMarkersBtn.title = '清除全部时间标记（双击波形添加标记）';
+    this.clearMarkersBtn.disabled = true;
+    this.clearMarkersBtn.onclick = () => this.clearMarkers();
     const csvBtn = button('导出 CSV', 'wave-btn', toolbar);
     csvBtn.title = '导出所有已添加信号的变化时刻与值';
     csvBtn.onclick = () => this.options.onExportCsv?.();
@@ -244,6 +284,10 @@ export class WaveformView {
     this.deltaLabel = document.createElement('span');
     this.deltaLabel.className = 'wave-delta-label';
     toolbar.append(this.deltaLabel);
+    this.markerLabel = document.createElement('span');
+    this.markerLabel.className = 'wave-marker-label';
+    this.markerLabel.textContent = '标记：—';
+    toolbar.append(this.markerLabel);
 
     this.bodyEl = div('wave-body', this.host);
     this.listEl = div('wave-list', this.bodyEl);
@@ -256,6 +300,24 @@ export class WaveformView {
     this.emptyEl.textContent = '运行仿真后在此显示波形';
     this.paintEmptyVisibility();
 
+    this.statsEl = div('wave-stats', this.host);
+    this.statsEl.style.display = 'none';
+    const statsRow = div('wave-stats-row', this.statsEl);
+    this.statsTitle = document.createElement('span');
+    this.statsTitle.className = 'wave-stats-title';
+    statsRow.append(this.statsTitle);
+    const statsSpacer = div('spacer', statsRow);
+    void statsSpacer;
+    this.statsClearBtn = button('清除标记', 'wave-btn', statsRow);
+    this.statsClearBtn.title = '清除全部时间标记';
+    this.statsClearBtn.onclick = () => this.clearMarkers();
+    this.statsDetail = div('wave-stats-detail', this.statsEl);
+
+    this.bodyEl.addEventListener('scroll', () => {
+      this.updateValues();
+      this.schedulePaint();
+    });
+
     this.canvas.addEventListener('pointerdown', event => this.onPointerDown(event));
     this.canvas.addEventListener('pointermove', event => this.onPointerMove(event));
     this.canvas.addEventListener('pointerup', event => this.onPointerUp(event));
@@ -266,7 +328,15 @@ export class WaveformView {
       this.tooltipEl.style.display = 'none';
       this.schedulePaint();
     });
+    this.canvas.addEventListener('dblclick', event => this.onCanvasDoubleClick(event));
+    this.canvas.addEventListener('contextmenu', event => this.onCanvasContextMenu(event));
     this.canvas.addEventListener('wheel', event => this.onWheel(event), { passive: false });
+  }
+
+  private syncFullWidthButton(): void {
+    if (!this.widthBtn) return;
+    this.widthBtn.classList.toggle('active', this.fullWidth);
+    this.widthBtn.setAttribute('aria-pressed', String(this.fullWidth));
   }
 
   private get data(): VcdData {
@@ -281,7 +351,10 @@ export class WaveformView {
     this.viewEnd = 10;
     this.cursor = null;
     this.rangeAnchor = null;
+    this.markers = [];
     this.selected = null;
+    this.rowDragIndex = null;
+    this.rowDropTargetIndex = null;
     this.follow = true;
     this.autoAdded = false;
     this.hoverTime = null;
@@ -292,6 +365,8 @@ export class WaveformView {
     this.cursorLabel.textContent = '光标：—';
     this.deltaLabel.textContent = '';
     this.updateNavButtons();
+    this.syncMarkerUi();
+    this.updateStats();
     this.paint();
   }
 
@@ -354,23 +429,38 @@ export class WaveformView {
     return this.data;
   }
 
-  /** Replace the displayed signal list with paths from a saved signal group. */
-  setSignalsByPaths(paths: string[]): { added: number; missing: number } {
+  /** Snapshot current signal order and per-signal display metadata for saving. */
+  signalGroupEntries(): WaveGroupEntry[] {
+    return this.signals.map(sig => ({
+      path: sig.var.path,
+      radix: sig.radix,
+      fullWidth: sig.fullWidth,
+    }));
+  }
+
+  /** Replace the displayed signal list with saved group entries (order + radix). */
+  restoreSignals(entries: WaveGroupEntry[]): { added: number; missing: number } {
     this.signals = [];
     this.selected = null;
     let added = 0;
     let missing = 0;
-    for (const path of paths) {
-      const v = this.data.varByPath.get(path);
+    for (const entry of entries) {
+      const v = this.data.varByPath.get(entry.path);
       if (!v) { missing += 1; continue; }
-      if (this.addSignalInternal(v)) added += 1;
+      if (this.addSignalInternal(v, entry.radix, entry.fullWidth)) added += 1;
     }
     this.renderList();
     this.updateValues();
     this.updateEmptyText();
     this.updateNavButtons();
+    this.updateStats();
     this.paint();
     return { added, missing };
+  }
+
+  /** Backward-compatible path-only restore. */
+  setSignalsByPaths(paths: string[]): { added: number; missing: number } {
+    return this.restoreSignals(paths.map(path => ({ path })));
   }
 
   /** Sort the displayed signals by hierarchical name. */
@@ -378,7 +468,26 @@ export class WaveformView {
     this.signals.sort((a, b) => a.var.displayPath.localeCompare(b.var.displayPath));
     this.renderList();
     this.updateValues();
+    this.updateStats();
     this.paint();
+  }
+
+  /** Enable/disable reference mismatch navigation buttons. */
+  setMismatchNavigation(total: number): void {
+    const enabled = total > 0;
+    if (this.prevMismatchBtn) {
+      this.prevMismatchBtn.disabled = !enabled;
+      this.prevMismatchBtn.title = enabled ? `跳到参考 VCD 上一个差异区间起点（共 ${total} 处）` : '跳到参考 VCD 上一个差异区间起点';
+    }
+    if (this.nextMismatchBtn) {
+      this.nextMismatchBtn.disabled = !enabled;
+      this.nextMismatchBtn.title = enabled ? `跳到参考 VCD 下一个差异区间起点（共 ${total} 处）` : '跳到参考 VCD 下一个差异区间起点';
+    }
+  }
+
+  /** Current cursor time in picoseconds (for reference mismatch navigation). */
+  getCursorTimePs(): number | null {
+    return this.cursor === null ? null : this.cursor * this.data.timescalePs;
   }
 
   /** Enable/disable reference waveform overlay; pass null to clear it. */
@@ -477,11 +586,12 @@ export class WaveformView {
     return true;
   }
 
-  private addSignalInternal(v: VcdVar): boolean {
+  private addSignalInternal(v: VcdVar, radixInput?: Radix, fullWidthInput?: boolean): boolean {
     if (this.signals.some(s => s.var === v)) return false;
     const color = COLORS[this.signals.length % COLORS.length];
-    const radix: Radix = v.width > 1 ? 'hex' : 'bin';
-    this.signals.push({ var: v, radix, color });
+    const radix: Radix = radixInput ?? (v.width > 1 ? 'hex' : 'bin');
+    const fullWidth = fullWidthInput ?? this.fullWidth;
+    this.signals.push({ var: v, radix, color, fullWidth });
     if (!this.selected) this.selected = this.signals[this.signals.length - 1];
     this.updateNavButtons();
     return true;
@@ -494,8 +604,7 @@ export class WaveformView {
   }
 
   private updateRadixAndNames(): void {
-    const rows = this.listEl.querySelectorAll<HTMLElement>('.wave-row');
-    rows.forEach((row, index) => {
+    this.rowEls.forEach((row, index) => {
       const sig = this.signals[index];
       if (!sig) return;
       const radixBtn = row.querySelector<HTMLButtonElement>('.wave-radix');
@@ -510,7 +619,7 @@ export class WaveformView {
 
   private fitListWidth(): void {
     if (this.host.clientWidth <= 0) return;
-    const rows = [...this.listEl.querySelectorAll<HTMLElement>('.wave-row')];
+    const rows = this.rowEls;
     if (!rows.length) {
       this.listEl.style.width = '';
       return;
@@ -543,13 +652,17 @@ export class WaveformView {
   private renderList(): void {
     this.closeRowMenu();
     this.listEl.innerHTML = '';
+    this.rowEls = [];
     const header = div('wave-list-header', this.listEl);
     header.style.height = `${HEADER_HEIGHT}px`;
-    header.textContent = '信号 / 值';
-    for (const sig of this.signals) {
+    header.textContent = '信号 / 值（拖动可排序）';
+    for (let index = 0; index < this.signals.length; index += 1) {
+      const sig = this.signals[index];
       const row = div('wave-row' + (this.selected === sig ? ' selected' : ''), this.listEl);
       row.style.height = `${ROW_HEIGHT}px`;
       row.dataset.path = sig.var.displayPath;
+      row.draggable = true;
+      row.title = '拖动调整信号顺序；双击切换二进制/十六进制';
       row.onclick = () => this.selectSignal(sig);
       const swatch = document.createElement('span');
       swatch.className = 'wave-swatch';
@@ -569,6 +682,7 @@ export class WaveformView {
         sig.radix = next;
         radixBtn.textContent = RADIX_LABELS[next];
         this.updateValues();
+        this.updateStats();
         this.paint();
       };
       const value = document.createElement('span');
@@ -585,6 +699,7 @@ export class WaveformView {
         this.renderList();
         this.updateValues();
         this.updateEmptyText();
+        this.updateStats();
         this.paint();
       };
       row.append(swatch, name, radixBtn, value, remove);
@@ -593,6 +708,7 @@ export class WaveformView {
         sig.radix = sig.radix === 'bin' ? 'hex' : 'bin';
         radixBtn.textContent = RADIX_LABELS[sig.radix];
         this.updateValues();
+        this.updateStats();
         this.paint();
       });
       row.addEventListener('contextmenu', (event) => {
@@ -600,9 +716,63 @@ export class WaveformView {
         this.selectSignal(sig);
         this.showRowMenu(event.clientX, event.clientY, sig);
       });
+      row.addEventListener('dragstart', (event) => {
+        if (!event.dataTransfer) return;
+        this.closeRowMenu();
+        this.rowDragIndex = index;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('application/x-ivstudio-wave-row', String(index));
+        row.classList.add('dragging');
+      });
+      row.addEventListener('dragend', () => {
+        this.rowDragIndex = null;
+        this.rowDropTargetIndex = null;
+        this.rowDropAfter = false;
+        this.clearRowDragClasses();
+      });
+      row.addEventListener('dragover', (event) => {
+        if (this.rowDragIndex === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        const rect = row.getBoundingClientRect();
+        const after = event.clientY > rect.top + rect.height / 2;
+        this.rowDropTargetIndex = index;
+        this.rowDropAfter = after;
+        this.clearRowDragClasses();
+        row.classList.add(after ? 'drop-after' : 'drop-before');
+      });
+      row.addEventListener('drop', (event) => {
+        if (this.rowDragIndex === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const from = this.rowDragIndex;
+        const target = this.rowDropTargetIndex ?? index;
+        const insertion = target + (this.rowDropAfter ? 1 : 0);
+        this.rowDragIndex = null;
+        this.rowDropTargetIndex = null;
+        this.rowDropAfter = false;
+        this.clearRowDragClasses();
+        this.reorderSignals(from, insertion);
+      });
+      this.rowEls.push(row);
     }
     this.fitListWidth();
     this.updateNavButtons();
+    this.updateStats();
+  }
+
+  private clearRowDragClasses(): void {
+    for (const row of this.rowEls) row.classList.remove('dragging', 'drop-before', 'drop-after');
+  }
+
+  private reorderSignals(from: number, insertion: number): void {
+    const result = reorderByInsertion(this.signals, from, insertion);
+    if (result.index < 0) return;
+    this.signals = result.items;
+    this.renderList();
+    this.updateValues();
+    this.paint();
   }
 
   private closeRowMenu(): void {
@@ -633,7 +803,7 @@ export class WaveformView {
 
   private valueText(sig: WaveSignal, bits: string): string {
     const text = formatValue(bits, sig.var.width, sig.radix);
-    if (!this.fullWidth || sig.radix !== 'hex') return text;
+    if (!sig.fullWidth || sig.radix !== 'hex') return text;
     const digits = Math.max(1, Math.ceil(sig.var.width / 4));
     if (/^[0-9A-F]+$/.test(text)) return text.padStart(digits, '0');
     return text;
@@ -737,10 +907,11 @@ export class WaveformView {
 
   private selectSignal(sig: WaveSignal): void {
     this.selected = sig;
-    this.listEl.querySelectorAll<HTMLElement>('.wave-row').forEach(row => {
-      row.classList.toggle('selected', row.dataset.path === sig.var.displayPath);
+    this.rowEls.forEach((row, index) => {
+      row.classList.toggle('selected', this.signals[index] === sig);
     });
     this.updateNavButtons();
+    this.updateStats();
   }
 
   private updateNavButtons(): void {
@@ -817,16 +988,49 @@ export class WaveformView {
       this.deltaLabel.textContent = '';
       this.deltaLabel.title = '';
     }
+    this.syncMarkerUi();
+    this.updateStats();
+  }
+
+  private syncMarkerUi(): void {
+    if (!this.markerLabel) return;
+    if (!this.markers.length) {
+      this.markerLabel.textContent = '标记：—（双击波形添加）';
+      this.markerLabel.title = '在波形区双击可添加时间标记；右键波形可清除或使用标记区间统计';
+    } else {
+      const labels = this.markers.map((time, index) => {
+        const value = this.data.headerDone ? formatTicks(time, this.data.timescalePs) : `${time} tick`;
+        return `M${index + 1}@${value}`;
+      });
+      this.markerLabel.textContent = `标记：${labels.join(' ')}`;
+      this.markerLabel.title = labels.join('  ');
+    }
+    if (this.clearMarkersBtn) this.clearMarkersBtn.disabled = this.markers.length === 0;
+    if (this.statsClearBtn) this.statsClearBtn.disabled = this.markers.length === 0;
+  }
+
+  /** Visible row range for windowed list value updates and canvas drawing. */
+  private visibleRowRange(): { first: number; last: number } {
+    const total = this.signals.length;
+    if (!total) return { first: 0, last: -1 };
+    const viewport = this.bodyEl?.clientHeight ?? 0;
+    if (viewport <= 0) return { first: 0, last: total - 1 };
+    const scrollTop = this.bodyEl.scrollTop;
+    const first = Math.max(0, Math.floor((scrollTop - HEADER_HEIGHT) / ROW_HEIGHT) - 1);
+    const last = Math.min(total - 1, Math.ceil((scrollTop + viewport - HEADER_HEIGHT) / ROW_HEIGHT) + 1);
+    if (last < first) return { first: 0, last: Math.min(total - 1, 24) };
+    return { first, last };
   }
 
   private updateValues(): void {
-    const rows = this.listEl.querySelectorAll<HTMLElement>('.wave-row');
     const time = this.cursor ?? this.viewStart;
-    rows.forEach((row, index) => {
+    const { first, last } = this.visibleRowRange();
+    for (let index = first; index <= last; index += 1) {
+      const row = this.rowEls[index];
       const sig = this.signals[index];
-      if (!sig) return;
+      if (!row || !sig) continue;
       const valueEl = row.querySelector<HTMLElement>('.wave-value');
-      if (!valueEl) return;
+      if (!valueEl) continue;
       const bits = valueAtTime(this.data, sig.var, time);
       const fullText = this.valueText(sig, bits);
       let text = fullText;
@@ -843,7 +1047,7 @@ export class WaveformView {
         valueEl.classList.remove('ref-diff');
         valueEl.title = fullText;
       }
-    });
+    }
   }
 
   private get plotWidth(): number {
@@ -992,6 +1196,156 @@ export class WaveformView {
     this.setCursor(ticks);
   }
 
+  private onCanvasDoubleClick(event: MouseEvent): void {
+    if (!this.signals.length) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    if (x < PAD_LEFT || x > PAD_LEFT + this.plotWidth) return;
+    event.preventDefault();
+    const time = Math.min(Math.max(this.timeAtX(x), 0), Math.max(this.data.maxTime, 0));
+    this.addMarker(time);
+  }
+
+  private onCanvasContextMenu(event: MouseEvent): void {
+    if (!this.signals.length) return;
+    event.preventDefault();
+    const rect = this.canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    if (x < PAD_LEFT || x > PAD_LEFT + this.plotWidth) return;
+    const time = Math.min(Math.max(this.timeAtX(x), 0), Math.max(this.data.maxTime, 0));
+    this.showTimeMenu(event.clientX, event.clientY, time);
+  }
+
+  private showTimeMenu(clientX: number, clientY: number, time: number): void {
+    this.closeRowMenu();
+    const menu = div('wave-context-menu');
+    const addItem = (label: string, action: () => void, disabled = false) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'wave-context-item';
+      item.textContent = label;
+      item.disabled = disabled;
+      item.onclick = (event) => {
+        event.stopPropagation();
+        this.closeRowMenu();
+        action();
+      };
+      menu.append(item);
+    };
+    addItem('在此添加时间标记', () => this.addMarker(time));
+    addItem('将光标移到此处', () => this.setCursor(time));
+    addItem('用最近两个标记统计区间', () => this.useLastTwoMarkers(), this.markers.length < 2);
+    addItem('清除全部时间标记', () => this.clearMarkers(), this.markers.length === 0);
+    document.body.append(menu);
+    this.rowMenu = menu;
+    const rect = menu.getBoundingClientRect();
+    const left = Math.max(4, Math.min(clientX, window.innerWidth - rect.width - 4));
+    const top = Math.max(4, Math.min(clientY, window.innerHeight - rect.height - 4));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    const close = () => {
+      this.closeRowMenu();
+      document.removeEventListener('pointerdown', close, true);
+    };
+    setTimeout(() => {
+      if (this.rowMenu === menu) document.addEventListener('pointerdown', close, true);
+    }, 0);
+  }
+
+  private addMarker(time: number): void {
+    const clamped = Math.min(Math.max(time, 0), Math.max(this.data.maxTime, 0));
+    const eps = Math.max(1e-9, Math.abs(this.data.maxTime) * 1e-9);
+    if (this.markers.some(marker => Math.abs(marker - clamped) <= eps)) return;
+    this.markers.push(clamped);
+    this.syncMarkerUi();
+    this.updateStats();
+    this.schedulePaint();
+    const label = this.data.headerDone ? formatTicks(clamped, this.data.timescalePs) : `${clamped} tick`;
+    this.options.notify?.(`已添加时间标记 M${this.markers.length} @ ${label}`, 'info');
+  }
+
+  private clearMarkers(): void {
+    if (!this.markers.length) return;
+    this.markers = [];
+    this.syncMarkerUi();
+    this.updateStats();
+    this.schedulePaint();
+  }
+
+  private useLastTwoMarkers(): void {
+    if (this.markers.length < 2) return;
+    const a = this.markers[this.markers.length - 2];
+    const b = this.markers[this.markers.length - 1];
+    if (Math.abs(a - b) <= 1e-12) return;
+    this.rangeAnchor = Math.min(a, b);
+    this.setCursor(Math.max(a, b));
+  }
+
+  private statsRange(): { start: number; end: number; source: 'cursor' | 'markers' } | null {
+    if (this.cursor !== null && this.rangeAnchor !== null && Math.abs(this.cursor - this.rangeAnchor) > 1e-12) {
+      return {
+        start: Math.min(this.cursor, this.rangeAnchor),
+        end: Math.max(this.cursor, this.rangeAnchor),
+        source: 'cursor',
+      };
+    }
+    if (this.markers.length >= 2) {
+      const a = this.markers[this.markers.length - 2];
+      const b = this.markers[this.markers.length - 1];
+      if (Math.abs(a - b) > 1e-12) {
+        return { start: Math.min(a, b), end: Math.max(a, b), source: 'markers' };
+      }
+    }
+    return null;
+  }
+
+  private updateStats(): void {
+    if (!this.statsEl) return;
+    const range = this.statsRange();
+    const sig = this.selected;
+    if (!range || !sig || !this.data.headerDone) {
+      this.statsEl.style.display = 'none';
+      return;
+    }
+    const stats = computeRangeStats(this.data, sig.var, range.start, range.end);
+    const real = this.data.realIds.has(sig.var.id);
+    const ts = this.data.timescalePs;
+    const sourceText = range.source === 'markers' ? '最近两标记' : 'Shift 光标区间';
+    this.statsEl.style.display = 'flex';
+    this.statsTitle.textContent =
+      `区间统计：${sig.var.displayPath}（${real ? '实数' : RADIX_LABELS[sig.radix]}）`
+      + ` · ${formatTicks(range.start, ts)} ~ ${formatTicks(range.end, ts)}`
+      + `（时长 ${formatTicks(stats.durationTicks, ts)}，${sourceText}）`;
+    const parts: string[] = [];
+    parts.push(`跳变 ${stats.transitions} 次`);
+    const valueLabel = (raw: string) => real ? raw : this.valueText(sig, raw);
+    if (stats.scalar) {
+      const pct = (ticks: number) => stats.durationTicks > 0
+        ? `${Math.round((ticks / stats.durationTicks) * 1000) / 10}%`
+        : '0%';
+      parts.push(`高电平 ${formatTicks(stats.highTicks, ts)}（${pct(stats.highTicks)}）`);
+      parts.push(`低电平 ${formatTicks(stats.lowTicks, ts)}（${pct(stats.lowTicks)}）`);
+      if (stats.unknownTicks > 0) parts.push(`未知 ${formatTicks(stats.unknownTicks, ts)}（${pct(stats.unknownTicks)}）`);
+      parts.push(`唯一值 ${stats.uniqueValues}`);
+    } else if (real) {
+      parts.push(`唯一值 ${stats.uniqueValues}`);
+      if (stats.numeric) {
+        parts.push(`最小 ${stats.realMin}，最大 ${stats.realMax}，平均 ${stats.realAverage ?? '—'}`);
+      }
+    } else {
+      parts.push(`唯一值 ${stats.uniqueValues}`);
+      if (stats.numeric && stats.minBits !== undefined && stats.maxBits !== undefined) {
+        parts.push(`最小 ${valueLabel(stats.minBits)}，最大 ${valueLabel(stats.maxBits)}`);
+        if (stats.averageDecimal !== undefined) parts.push(`平均 ${stats.averageDecimal}（十进制）`);
+      } else {
+        parts.push('含未知态，未计算数值最小/最大/平均');
+      }
+    }
+    parts.push(`起始 ${valueLabel(stats.startValue)}，结束 ${valueLabel(stats.endValue)}`);
+    this.statsDetail.textContent = parts.join(' · ');
+    if (this.statsClearBtn) this.statsClearBtn.disabled = this.markers.length === 0;
+  }
+
   private updateHover(x: number, y: number, clientX: number, clientY: number): void {
     if (!this.signals.length || y < HEADER_HEIGHT || x < PAD_LEFT || x > PAD_LEFT + this.plotWidth) {
       this.hoverTime = null;
@@ -1090,30 +1444,35 @@ export class WaveformView {
     ctx.lineTo(width, HEADER_HEIGHT - 0.5);
     ctx.stroke();
 
-    // Range measurement between the anchor and the cursor.
-    if (this.cursor !== null && this.rangeAnchor !== null) {
-      const xa = Math.max(plotLeft, Math.min(plotRight, this.xOf(this.rangeAnchor)));
-      const xc = Math.max(plotLeft, Math.min(plotRight, this.xOf(this.cursor)));
-      ctx.fillStyle = 'rgba(122, 162, 247, 0.09)';
-      ctx.fillRect(Math.min(xa, xc), 0, Math.abs(xc - xa), contentHeight);
-      ctx.strokeStyle = 'rgba(243, 185, 102, 0.8)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(Math.round(xa) + 0.5, 0);
-      ctx.lineTo(Math.round(xa) + 0.5, contentHeight);
-      ctx.stroke();
-      ctx.setLineDash([]);
+    // Range measurement between the anchor and the cursor, or the latest two markers.
+    const activeRange = this.statsRange();
+    if (activeRange) {
+      const xa = Math.max(plotLeft, Math.min(plotRight, this.xOf(activeRange.start)));
+      const xb = Math.max(plotLeft, Math.min(plotRight, this.xOf(activeRange.end)));
+      ctx.fillStyle = activeRange.source === 'markers' ? 'rgba(243, 185, 102, 0.07)' : 'rgba(122, 162, 247, 0.09)';
+      ctx.fillRect(Math.min(xa, xb), 0, Math.abs(xb - xa), contentHeight);
+      if (activeRange.source === 'cursor' && this.rangeAnchor !== null) {
+        const anchorX = Math.max(plotLeft, Math.min(plotRight, this.xOf(this.rangeAnchor)));
+        ctx.strokeStyle = 'rgba(243, 185, 102, 0.8)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(anchorX) + 0.5, 0);
+        ctx.lineTo(Math.round(anchorX) + 0.5, contentHeight);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
+    const visible = this.visibleRowRange();
     if (this.reference && this.showReference) {
-      for (let i = 0; i < this.signals.length; i += 1) this.drawReferenceMismatchBands(ctx, i);
+      for (let i = visible.first; i <= visible.last; i += 1) this.drawReferenceMismatchBands(ctx, i);
     }
 
     // Waveforms.
-    for (let i = 0; i < this.signals.length; i += 1) this.drawSignal(ctx, i, width);
+    for (let i = visible.first; i <= visible.last; i += 1) this.drawSignal(ctx, i, width);
     if (this.reference && this.showReference) {
-      for (let i = 0; i < this.signals.length; i += 1) this.drawReferenceOverlay(ctx, i);
+      for (let i = visible.first; i <= visible.last; i += 1) this.drawReferenceOverlay(ctx, i);
     }
     if (this.hoverTime !== null && this.hoverRow >= 0) {
       ctx.fillStyle = 'rgba(122, 162, 247, 0.07)';
@@ -1127,6 +1486,36 @@ export class WaveformView {
       ctx.lineTo(Math.round(hx) + 0.5, contentHeight);
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+
+    // User time markers.
+    if (this.markers.length) {
+      ctx.save();
+      ctx.lineWidth = 1;
+      ctx.font = '10px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      for (let i = 0; i < this.markers.length; i += 1) {
+        const marker = this.markers[i];
+        if (marker < this.viewStart || marker > this.viewEnd) continue;
+        const mx = this.xOf(marker);
+        if (mx < plotLeft - 0.5 || mx > plotRight + 0.5) continue;
+        ctx.strokeStyle = 'rgba(243, 185, 102, 0.62)';
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(mx) + 0.5, HEADER_HEIGHT);
+        ctx.lineTo(Math.round(mx) + 0.5, contentHeight);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const label = `M${i + 1}`;
+        const labelWidth = Math.max(18, ctx.measureText(label).width + 8);
+        const labelX = Math.min(width - labelWidth - 2, Math.max(2, mx - labelWidth / 2));
+        ctx.fillStyle = 'rgba(243, 185, 102, 0.92)';
+        ctx.fillRect(labelX, 2, labelWidth, 14);
+        ctx.fillStyle = '#101823';
+        ctx.fillText(label, labelX + labelWidth / 2, 9.5);
+      }
+      ctx.restore();
     }
 
     // Cursor.
@@ -1166,14 +1555,14 @@ export class WaveformView {
     ctx.stroke();
 
     const changes = this.data.changes.get(v.id) ?? [];
-    const segs = segmentsFor(changes, this.viewStart, this.viewEnd, v.width);
-    const dense = segs.length > 1500;
+    const dense = countChangesInRange(changes, this.viewStart, this.viewEnd) > 1500;
 
     if (v.width <= 1 && !this.data.realIds.has(v.id)) {
       if (dense) {
         this.drawDenseScalar(ctx, sig, plotLeft, plotRight, y1, y2, mid);
         return;
       }
+      const segs = segmentsFor(changes, this.viewStart, this.viewEnd, v.width);
       let prevY: number | null = null;
       let prevX = -Infinity;
       for (const seg of segs) {
@@ -1228,6 +1617,7 @@ export class WaveformView {
       ctx.stroke();
       return;
     }
+    const segs = segmentsFor(changes, this.viewStart, this.viewEnd, v.width);
     const inset = 3;
     for (const seg of segs) {
       const x0 = Math.max(plotLeft, this.xOf(seg.t0));
@@ -1289,6 +1679,23 @@ export class WaveformView {
     const plotLeft = PAD_LEFT;
     const plotRight = PAD_LEFT + this.plotWidth;
     ctx.fillStyle = 'rgba(255, 92, 108, 0.12)';
+    const curChanges = this.data.changes.get(sig.var.id) ?? [];
+    const refChanges = this.referenceChangesFor(refVar);
+    const density = countChangesInRange(curChanges, this.viewStart, this.viewEnd)
+      + countChangesInRange(refChanges, this.viewStart, this.viewEnd);
+    if (density > 2500) {
+      // Very dense signals: sample mismatch at pixel resolution instead of
+      // materializing thousands of change intervals on every paint.
+      const real = this.data.realIds.has(sig.var.id);
+      const width = Math.max(1, Math.round(plotRight - plotLeft));
+      for (let px = 0; px < width; px += 1) {
+        const t = this.timeAtX(plotLeft + px + 0.5);
+        const cur = valueAtTime(this.data, sig.var, t);
+        const ref = this.referenceValueAt(refVar, t);
+        if (!signalValuesEqual(cur, ref, real)) ctx.fillRect(plotLeft + px, top, 1, ROW_HEIGHT);
+      }
+      return;
+    }
     for (const seg of this.referenceMismatchIntervals(sig, refVar)) {
       const x0 = Math.max(plotLeft, this.xOf(seg.t0));
       const x1 = Math.min(plotRight, this.xOf(seg.t1));
@@ -1308,8 +1715,10 @@ export class WaveformView {
     const mid = (y1 + y2) / 2;
     const plotLeft = PAD_LEFT;
     const plotRight = PAD_LEFT + this.plotWidth;
-    const segs = segmentsFor(this.referenceChangesFor(refVar), this.viewStart, this.viewEnd, refVar.width);
-    if (!segs.length || segs.length > 1500) return;
+    const refChanges = this.referenceChangesFor(refVar);
+    if (countChangesInRange(refChanges, this.viewStart, this.viewEnd) > 1500) return;
+    const segs = segmentsFor(refChanges, this.viewStart, this.viewEnd, refVar.width);
+    if (!segs.length) return;
     ctx.save();
     ctx.strokeStyle = 'rgba(255, 143, 179, 0.95)';
     ctx.lineWidth = 1.15;

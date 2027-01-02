@@ -39,6 +39,7 @@ const api: IpcApi = {
   runStimulusRegression: () => ipcRenderer.invoke('stimulus:regression'),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
   openReferenceVcd: () => ipcRenderer.invoke('dialog:openReferenceVcd'),
+  readReferenceVcd: (filePath) => ipcRenderer.invoke('reference:readVcd', filePath),
   onSimEvent: (callback: (event: SimEvent) => void) => {
     const listener = (_event: unknown, event: SimEvent) => callback(event);
     ipcRenderer.on('sim:event', listener);

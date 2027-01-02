@@ -111,6 +111,16 @@ async function reloadCurrentProject(): Promise<ProjectData> {
   return currentProject;
 }
 
+const MAX_REFERENCE_VCD_BYTES = 200 * 1024 * 1024;
+
+async function readReferenceVcdFile(filePath: string): Promise<ReferenceVcdFile> {
+  const stat = await fs.promises.stat(filePath).catch(() => null);
+  if (!stat || !stat.isFile()) throw new Error(`参考 VCD 文件不存在：${filePath}`);
+  if (stat.size > MAX_REFERENCE_VCD_BYTES) throw new Error('参考 VCD 文件超过 200 MB，无法加载');
+  const text = await fs.promises.readFile(filePath, 'utf8');
+  return { path: path.resolve(filePath), name: path.basename(filePath), text };
+}
+
 function registerIpc(): void {
   const handle = (channel: string, fn: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => any) => {
     ipcMain.handle(channel, (event, ...args) => {
@@ -337,13 +347,12 @@ function registerIpc(): void {
     };
     const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
     if (result.canceled || !result.filePaths.length) return null;
-    const filePath = result.filePaths[0];
-    const stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) throw new Error('所选路径不是文件');
-    const maxBytes = 200 * 1024 * 1024;
-    if (stat.size > maxBytes) throw new Error('参考 VCD 文件超过 200 MB，无法加载');
-    const text = await fs.promises.readFile(filePath, 'utf8');
-    return { path: filePath, name: path.basename(filePath), text };
+    return readReferenceVcdFile(result.filePaths[0]);
+  });
+
+  handle('reference:readVcd', async (event, filePath: string): Promise<ReferenceVcdFile> => {
+    if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('参考 VCD 路径为空');
+    return readReferenceVcdFile(filePath.trim());
   });
 
   handle('stimulus:ports', async (event, req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]> => {

@@ -570,7 +570,7 @@
         <button type="button" class="icon-btn" id="wave-groups-close" title="关闭">×</button>
       </div>
       <div class="dialog-body">
-        <div class="dialog-note">把当前波形列表保存为命名信号组（按项目保存在本机）；载入时只保留当前 VCD 中存在的信号。</div>
+        <div class="dialog-note">把当前波形列表保存为命名信号组（按项目保存在本机），同时保存信号顺序、每个信号的进制与定宽 HEX 状态；载入时按原顺序恢复，只保留当前 VCD 中存在的信号。也可在波形列表拖动信号行调整顺序。</div>
         <div class="search-row">
           <input id="wave-group-name" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="信号组名称，如 控制信号">
           <button type="button" class="btn primary" id="wave-group-save">保存当前组</button>
@@ -597,6 +597,15 @@
       <div class="dialog-body">
         <div id="wave-ref-summary" class="ref-summary"></div>
         <div id="wave-ref-range" class="dialog-note"></div>
+        <div class="ref-nav">
+          <label class="ref-all-toggle" title="不限于已添加信号，自动对比当前 VCD 与参考 VCD 中所有同名信号">
+            <input type="checkbox" id="wave-ref-all"> 对比全部同名信号
+          </label>
+          <span id="wave-ref-nav-status" class="dialog-note"></span>
+          <span class="dialog-spacer"></span>
+          <button type="button" class="btn small" id="wave-ref-prev">上一处差异</button>
+          <button type="button" class="btn small" id="wave-ref-next">下一处差异</button>
+        </div>
         <div class="ref-table-wrap">
           <table class="ref-table">
             <thead>
@@ -612,7 +621,7 @@
             <tbody id="wave-ref-rows"></tbody>
           </table>
         </div>
-        <div class="dialog-note">按信号层次名匹配，对比区间为两份 VCD 时间范围的交集（自动换算不同时间精度）。点击「差异」行可将波形光标跳到首次差异时间。加载后会以粉色虚线叠加参考波形、浅红底标出差异区间，可用工具栏「叠加参考」开关；也可直接把参考 VCD 文件拖到波形区。</div>
+        <div class="dialog-note">按信号层次名匹配，对比区间为两份 VCD 时间范围的交集（自动换算不同时间精度）。默认只对比已添加信号；勾选「对比全部同名信号」可同时对比当前 VCD 中所有参考 VCD 也存在的信号。点击「差异」行可将波形光标跳到首次差异时间；「上一处差异 / 下一处差异」按差异区间起点逐个跳转（也可用工具栏按钮）。加载后会以粉色虚线叠加参考波形、浅红底标出差异区间，可用工具栏「叠加参考」开关；也可直接把参考 VCD 文件拖到波形区。通过文件对话框选择的参考 VCD 路径会按项目保存，下次打开项目自动恢复。</div>
       </div>
       <div class="dialog-footer">
         <button type="button" class="btn" id="wave-ref-copy">复制报告</button>

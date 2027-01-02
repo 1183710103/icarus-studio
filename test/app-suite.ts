@@ -19,8 +19,11 @@ import { conditionSignals, evaluateBreakpointCondition, formatBreakpointLog } fr
 import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
 import { buildProjectIndex } from '../src/app/verilog-index';
 import {
-  compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText,
+  compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
 } from '../src/app/waveform-compare';
+import {
+  computeRangeStats, countChangesInRange, normalizeWaveGroupEntries, normalizeWaveGroups, reorderByInsertion,
+} from '../src/app/waveform-analysis';
 import { replaceText, searchFiles, searchText } from '../src/app/search';
 
 let passed = 0;
@@ -322,6 +325,7 @@ async function main(): Promise<void> {
       const updated = await saveProjectConfig(dir, {
         ...project.config, standard: '2001', top: 'alu',
         includes: ['rtl'], defines: ['SIM=1'], plusargs: ['+HEX=1'], files: ['rtl/alu.v'], autoVcd: false, vcdDepth: 2,
+        referenceVcd: ' /tmp/golden-waves.vcd ',
         timing: { clockPeriodNs: 10, endNs: 250, delaysNs: { '$_XOR_': 0.5 } },
         debug: {
           breakpoints: [
@@ -348,6 +352,7 @@ async function main(): Promise<void> {
       assert.equal(raw.autoVcd, false);
       const reloaded = await loadProject(dir);
       assert.equal(reloaded.config.top, 'alu');
+      assert.equal(reloaded.config.referenceVcd, '/tmp/golden-waves.vcd');
       assert.deepEqual(compileFileList(reloaded.config, reloaded.verilogFiles), ['rtl/alu.v']);
 
       await createProjectFile(dir, 'rtl/new.v', 'module new; endmodule\n');
@@ -358,9 +363,123 @@ async function main(): Promise<void> {
       assert.ok(after.verilogFiles.includes('rtl/new.v'));
       assert.ok(after.modules.includes('new'));
       assert.equal(defaultConfig('x').standard, '2005');
+      assert.equal(defaultConfig('x').referenceVcd, '');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  await test('waveform signal groups: legacy paths and metadata entries preserve order/radix', () => {
+    assert.deepEqual(normalizeWaveGroupEntries(['tb.clk', ' tb.d ', '', 'tb.clk', 42]), [
+      { path: 'tb.clk' },
+      { path: 'tb.d' },
+    ]);
+    assert.deepEqual(normalizeWaveGroupEntries([
+      { path: 'tb.d', radix: 'dec', fullWidth: true },
+      { path: 'tb.clk', radix: 'invalid', fullWidth: false },
+      { path: 'tb.d', radix: 'bin' },
+      null,
+    ]), [
+      { path: 'tb.d', radix: 'dec', fullWidth: true },
+      { path: 'tb.clk', fullWidth: false },
+    ]);
+    const groups = normalizeWaveGroups({
+      legacy: ['tb.clk', 'tb.d'],
+      modern: [{ path: 'tb.d', radix: 'oct' }, { path: 'tb.clk' }],
+      empty: [],
+      bad: 'x',
+    });
+    assert.deepEqual(groups, {
+      legacy: [{ path: 'tb.clk' }, { path: 'tb.d' }],
+      modern: [{ path: 'tb.d', radix: 'oct' }, { path: 'tb.clk' }],
+    });
+    assert.deepEqual(normalizeWaveGroups(null), {});
+    assert.deepEqual(normalizeWaveGroups('bad'), {});
+  });
+
+  await test('waveform row reorder uses pre-removal insertion points', () => {
+    assert.deepEqual(reorderByInsertion(['a', 'b', 'c', 'd'], 0, 3), { items: ['b', 'c', 'a', 'd'], index: 2 });
+    assert.deepEqual(reorderByInsertion(['a', 'b', 'c', 'd'], 3, 1), { items: ['a', 'd', 'b', 'c'], index: 1 });
+    assert.deepEqual(reorderByInsertion(['a', 'b', 'c', 'd'], 1, 3), { items: ['a', 'c', 'b', 'd'], index: 2 });
+    assert.deepEqual(reorderByInsertion(['a', 'b', 'c', 'd'], 2, 2), { items: ['a', 'b', 'c', 'd'], index: 2 });
+    assert.deepEqual(reorderByInsertion(['a'], 5, 0), { items: ['a'], index: -1 });
+  });
+
+  await test('waveform range statistics: 1-bit high/low and binary bus min/max/average', () => {
+    const statsVcd = `$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var reg 8 " bus [7:0] $end
+$var wire 4 # unk [3:0] $end
+$var real 64 $ re $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b0 "
+bx #
+r0 $
+#5
+1!
+b00001010 "
+b0000 #
+r2 $
+#10
+b00010100 "
+b0001 #
+#15
+0!
+b00001010 "
+#20
+b00000010 "
+`;
+    const data = parseVcdText(statsVcd);
+    const clk = data.varByPath.get('tb.clk')!;
+    const bus = data.varByPath.get('tb.bus')!;
+    const unk = data.varByPath.get('tb.unk')!;
+    const re = data.varByPath.get('tb.re')!;
+    assert.equal(countChangesInRange(data.changes.get(clk.id)!, 0, 20), 2);
+    assert.equal(countChangesInRange(data.changes.get(clk.id)!, 5, 15), 0);
+    assert.equal(countChangesInRange(data.changes.get(clk.id)!, 0, 16), 2);
+
+    const clkStats = computeRangeStats(data, clk, 0, 20);
+    assert.equal(clkStats.durationTicks, 20);
+    assert.equal(clkStats.durationPs, 20_000);
+    assert.equal(clkStats.transitions, 2);
+    assert.equal(clkStats.highTicks, 10);
+    assert.equal(clkStats.lowTicks, 10);
+    assert.equal(clkStats.unknownTicks, 0);
+    assert.equal(clkStats.uniqueValues, 2);
+    assert.equal(clkStats.startValue, '0');
+    assert.equal(clkStats.endValue, '0');
+    assert.equal(clkStats.scalar, true);
+
+    const clkMid = computeRangeStats(data, clk, 5, 15);
+    assert.equal(clkMid.startValue, '1');
+    assert.equal(clkMid.endValue, '0');
+    assert.equal(clkMid.transitions, 1);
+    assert.equal(clkMid.highTicks, 10);
+    assert.equal(clkMid.lowTicks, 0);
+
+    const busStats = computeRangeStats(data, bus, 0, 20);
+    assert.equal(busStats.scalar, false);
+    assert.equal(busStats.transitions, 4);
+    assert.equal(busStats.uniqueValues, 4);
+    assert.equal(busStats.numeric, true);
+    assert.equal(busStats.minBits, '00000000');
+    assert.equal(busStats.maxBits, '00010100');
+    assert.equal(busStats.averageDecimal, '10');
+
+    const unkStats = computeRangeStats(data, unk, 0, 20);
+    assert.equal(unkStats.numeric, false);
+    assert.equal(unkStats.transitions, 2);
+    assert.equal(unkStats.uniqueValues, 3);
+
+    const realStats = computeRangeStats(data, re, 0, 10);
+    assert.equal(realStats.numeric, true);
+    assert.equal(realStats.realMin, '0');
+    assert.equal(realStats.realMax, '2');
+    assert.equal(realStats.realAverage, '1');
   });
 
   await test('reference VCD comparison matches paths, normalizes timescales, reports diffs/missing/width', () => {
@@ -453,6 +572,28 @@ b11111111 "
     assert.equal(byPath.get('tb.bus')!.status, 'width');
     assert.match(byPath.get('tb.bus')!.message ?? '', /位宽不同/);
     assert.equal(byPath.get('tb.onlycur')!.status, 'missing');
+    assert.deepEqual(count.mismatchEpisodes, [{
+      startTimePs: 10_000,
+      endTimePs: 20_000,
+      referenceValue: '00001011',
+      currentValue: '00001010',
+    }]);
+    assert.equal(result.mismatchEpisodes.length, 1);
+    assert.equal(result.mismatchEpisodes[0].path, 'tb.count');
+    assert.equal(result.mismatchEpisodes[0].displayPath, 'tb.count[7:0]');
+    assert.equal(result.mismatchEpisodes[0].startTimePs, 10_000);
+    assert.equal(result.mismatchEpisodes[0].endTimePs, 20_000);
+    assert.equal(result.mismatchEpisodes[0].referenceValue, '00001011');
+
+    const addedClk = [current.varByPath.get('tb.clk')!];
+    assert.deepEqual(selectComparisonVars(current, reference, addedClk, false).map(v => v.path), ['tb.clk']);
+    assert.deepEqual(selectComparisonVars(current, reference, addedClk, true).map(v => v.path), [
+      'tb.clk', 'tb.count', 'tb.valid', 'tb.bus', 'tb.ratio',
+    ]);
+    const addedOnly = current.varByPath.get('tb.onlycur')!;
+    assert.deepEqual(selectComparisonVars(current, reference, [addedOnly], true).map(v => v.path), [
+      'tb.onlycur', 'tb.clk', 'tb.count', 'tb.valid', 'tb.bus', 'tb.ratio',
+    ]);
 
     const report = comparisonReportText(result);
     assert.match(report, /参考 VCD 对比报告/);

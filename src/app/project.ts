@@ -49,6 +49,7 @@ export function defaultConfig(name = ''): ProjectConfig {
     lint: { mode: 'full', preset: 'strict', extra: '' },
     timing: { clockPeriodNs: 1, endNs: 100, delaysNs: {} },
     debug: { breakpoints: [], watches: [] },
+    referenceVcd: '',
   };
 }
 
@@ -140,6 +141,7 @@ function normalizeConfig(raw: unknown, fallbackName: string): ProjectConfig {
     lint: normalizeLint(input.lint),
     timing: normalizeTiming(input.timing),
     debug: normalizeDebug(input.debug),
+    referenceVcd: typeof input.referenceVcd === 'string' ? input.referenceVcd.trim() : '',
   };
 }
 

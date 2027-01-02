@@ -14,9 +14,10 @@ import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
 import { replaceText, searchFiles, searchText, type SearchMatch, type SearchOptions } from './search';
 import { formatTimePs, formatValue, type VcdData } from './vcd';
 import {
-  compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText,
+  compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
   type ReferenceComparison,
 } from './waveform-compare';
+import { normalizeWaveGroups, type WaveGroupEntry } from './waveform-analysis';
 import { NetlistController } from './netlist';
 import {
   SYNTH_TEMPLATES, buildSynthesisScript, pickSynthesisTop, synthTemplate,
@@ -286,8 +287,9 @@ let editor!: monaco.editor.IStandaloneCodeEditor;
 let bpDecorations!: monaco.editor.IEditorDecorationsCollection;
 let execDecorations!: monaco.editor.IEditorDecorationsCollection;
 let waveView!: WaveformView;
-let referenceVcd: { data: VcdData; name: string } | null = null;
+let referenceVcd: { data: VcdData; name: string; path?: string } | null = null;
 let referenceComparison: ReferenceComparison | null = null;
+let referenceCompareAll = false;
 let searchMatches: SearchMatch[] = [];
 let recentProjects: string[] = [];
 
@@ -1421,6 +1423,7 @@ function applyProject(next: ProjectData): void {
   referenceVcd = null;
   referenceComparison = null;
   waveView?.setReferenceData(null);
+  waveView?.setMismatchNavigation(0);
   searchMatches = [];
   regressionResult = null;
   const regressionDialog = document.getElementById('regression-dialog') as HTMLDialogElement | null;
@@ -1437,6 +1440,8 @@ function applyProject(next: ProjectData): void {
   collapsedDirs.clear();
   $('welcome').hidden = false;
   resetRuntimeUi();
+  const restoreRefPath = next.config.referenceVcd;
+  if (restoreRefPath) void restoreReferenceVcd(next.root, restoreRefPath);
   renderProblems();
   renderTabs();
   renderProject();
@@ -1555,6 +1560,7 @@ async function saveSettingsDialog(event: Event): Promise<void> {
       extra: $input('set-lint-extra').value.trim(),
     },
     debug: project.config.debug,
+    referenceVcd: project.config.referenceVcd ?? '',
   };
   try {
     const updated = await api.saveConfig(config);
@@ -1772,6 +1778,8 @@ function resetRunUi(): void {
   currentStop = null;
   refreshExecDecoration();
   waveView.reset();
+  referenceComparison = null;
+  waveView.setMismatchNavigation(0);
   simTreeRoots = [];
   varByName.clear();
   treeLoaded = false;
@@ -2460,6 +2468,9 @@ function renderReferenceDialog(result: ReferenceComparison): void {
     `参考文件：${result.fileName} · 对比区间 ${formatTimePs(result.startTimePs)} ~ ${formatTimePs(result.endTimePs)}`
     + ` · 当前结束 ${formatTimePs(result.currentEndTimePs)}，参考结束 ${formatTimePs(result.referenceEndTimePs)}`
     + (result.rangeLimited ? '（结束时间不同，仅比较重叠区间）' : '');
+  const allToggle = $input('wave-ref-all') as HTMLInputElement;
+  allToggle.checked = referenceCompareAll;
+  renderReferenceNavStatus(result);
 
   const tbody = $('wave-ref-rows');
   tbody.replaceChildren();
@@ -2483,8 +2494,9 @@ function renderReferenceDialog(result: ReferenceComparison): void {
     if (item.status === 'mismatch' && item.firstMismatchTimePs !== undefined) {
       const mismatchTime = item.firstMismatchTimePs;
       tr.classList.add('clickable');
-      tr.title = '点击将波形光标跳到首次差异时间';
+      tr.title = '点击将波形光标跳到首次差异时间（必要时自动添加该信号）';
       tr.onclick = () => {
+        if (!waveView.addedVars().some(v => v.path === item.path)) waveView.addSignalByPath(item.path);
         waveView.setCursorByTimePs(mismatchTime);
         $dialog('wave-ref-dialog').close();
         showToast(`波形光标已跳到首次差异时间 ${formatTimePs(mismatchTime)}：${item.displayPath}`, 'info');
@@ -2495,26 +2507,116 @@ function renderReferenceDialog(result: ReferenceComparison): void {
   }
 }
 
-function showReferenceComparison(): void {
-  if (!referenceVcd) return;
-  const vars = waveView.addedVars();
-  if (!vars.length) {
-    showToast('请先向波形区添加至少一个信号，再与参考 VCD 对比', 'error');
-    return;
-  }
-  referenceComparison = compareWaveforms(waveView.getVcdData(), referenceVcd.data, vars, referenceVcd.name);
-  renderReferenceDialog(referenceComparison);
-  const dialog = $dialog('wave-ref-dialog');
-  if (!dialog.open) dialog.showModal();
+function renderReferenceNavStatus(result: ReferenceComparison | null): void {
+  const status = $('wave-ref-nav-status');
+  const prev = $button('wave-ref-prev');
+  const next = $button('wave-ref-next');
+  const count = result?.mismatchEpisodes.length ?? 0;
+  prev.disabled = count === 0;
+  next.disabled = count === 0;
+  status.textContent = result
+    ? (count ? `共 ${count} 个差异区间起点，可按时间顺序跳转` : '没有差异区间可跳转')
+    : '';
 }
 
-function applyReferenceVcdText(name: string, text: string): void {
+function jumpReferenceMismatch(direction: -1 | 1): void {
+  if (!referenceVcd || !referenceComparison) {
+    showToast('请先加载参考 VCD 并完成对比', 'info');
+    return;
+  }
+  const episodes = referenceComparison.mismatchEpisodes;
+  if (!episodes.length) {
+    showToast('参考对比没有差异区间可跳转', 'info');
+    return;
+  }
+  const cursorPs = waveView.getCursorTimePs();
+  const eps = 1e-6;
+  let target = episodes[0];
+  if (direction > 0) {
+    if (cursorPs !== null) {
+      target = episodes.find(item => item.startTimePs > cursorPs + eps) ?? episodes[0];
+    }
+  } else if (cursorPs === null) {
+    target = episodes[episodes.length - 1];
+  } else {
+    target = [...episodes].reverse().find(item => item.startTimePs < cursorPs - eps) ?? episodes[episodes.length - 1];
+  }
+  if (!waveView.addedVars().some(v => v.path === target.path)) waveView.addSignalByPath(target.path);
+  waveView.setCursorByTimePs(target.startTimePs);
+  const index = episodes.indexOf(target) + 1;
+  const status = $('wave-ref-nav-status');
+  status.textContent = `差异 ${index} / ${episodes.length}：${target.displayPath} @ ${formatTimePs(target.startTimePs)}`;
+  showToast(`差异 ${index}/${episodes.length}：${target.displayPath} @ ${formatTimePs(target.startTimePs)}`, 'info');
+}
+
+async function persistReferenceVcdPath(filePath: string | null): Promise<void> {
+  if (!project) return;
+  const nextPath = filePath ?? '';
+  if ((project.config.referenceVcd ?? '') === nextPath) return;
+  const root = project.root;
+  try {
+    const updated = await api.saveConfig({ ...project.config, referenceVcd: nextPath });
+    if (project && project.root === root) project = updated;
+  } catch (error) {
+    showToast(`保存参考 VCD 路径失败：${errorText(error)}`, 'error');
+  }
+}
+
+function showReferenceComparison(options: { openDialog?: boolean; silent?: boolean } = {}): void {
+  if (!referenceVcd) return;
+  const data = waveView.getVcdData();
+  const vars = selectComparisonVars(data, referenceVcd.data, waveView.addedVars(), referenceCompareAll);
+  if (!data.vars.length || !vars.length) {
+    referenceComparison = null;
+    waveView.setMismatchNavigation(0);
+    renderReferenceNavStatus(null);
+    if (!options.silent) {
+      showToast(referenceCompareAll
+        ? '当前波形与参考 VCD 中没有可对比的同名信号'
+        : '请先向波形区添加至少一个信号，再与参考 VCD 对比', 'error');
+    }
+    return;
+  }
+  referenceComparison = compareWaveforms(data, referenceVcd.data, vars, referenceVcd.name);
+  renderReferenceDialog(referenceComparison);
+  waveView.setMismatchNavigation(referenceComparison.mismatchEpisodes.length);
+  const dialog = $dialog('wave-ref-dialog');
+  if (options.openDialog !== false && !dialog.open) dialog.showModal();
+}
+
+function applyReferenceVcdText(
+  name: string,
+  text: string,
+  filePath?: string,
+  options: { persist?: boolean; openDialog?: boolean; notify?: boolean } = {},
+): void {
   const data = parseVcdText(text);
   if (!data.headerDone || !data.vars.length) throw new Error('文件中没有有效的 VCD 信号定义');
-  referenceVcd = { data, name };
+  referenceVcd = { data, name, ...(filePath ? { path: filePath } : {}) };
   waveView.setReferenceData(data, name);
-  showReferenceComparison();
-  showToast(`已加载参考 VCD：${name}`, 'success');
+  if (options.persist !== false) void persistReferenceVcdPath(filePath ?? null);
+  if (waveView.hasData()) {
+    showReferenceComparison({ openDialog: options.openDialog !== false });
+  } else {
+    referenceComparison = null;
+    waveView.setMismatchNavigation(0);
+    renderReferenceNavStatus(null);
+  }
+  if (options.notify !== false) showToast(`已加载参考 VCD：${name}`, 'success');
+}
+
+async function restoreReferenceVcd(root: string, filePath: string): Promise<void> {
+  try {
+    const file = await api.readReferenceVcd(filePath);
+    if (!project || project.root !== root) return;
+    applyReferenceVcdText(file.name, file.text, file.path || filePath, {
+      persist: false, openDialog: false, notify: false,
+    });
+    showToast(`已按项目记录恢复参考 VCD：${file.name}`, 'success');
+  } catch (error) {
+    if (!project || project.root !== root) return;
+    showToast(`无法恢复参考 VCD（${filePath}）：${errorText(error)}`, 'error');
+  }
 }
 
 async function pickReferenceVcd(): Promise<void> {
@@ -2531,7 +2633,7 @@ async function pickReferenceVcd(): Promise<void> {
   }
   if (!file) return;
   try {
-    applyReferenceVcdText(file.name, file.text);
+    applyReferenceVcdText(file.name, file.text, file.path);
   } catch (error) {
     showToast(`解析参考 VCD 失败：${errorText(error)}`, 'error');
   }
@@ -2544,7 +2646,13 @@ async function loadReferenceVcdFile(file: File): Promise<void> {
   }
   try {
     const text = await file.text();
-    applyReferenceVcdText(file.name, text);
+    const rawPath = (file as File & { path?: string }).path;
+    const filePath = typeof rawPath === 'string' && (rawPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawPath))
+      ? rawPath : undefined;
+    applyReferenceVcdText(file.name, text, filePath, { persist: true, notify: !!filePath });
+    if (!filePath) {
+      showToast(`已加载参考 VCD：${file.name}（拖放文件未提供路径，未记录到项目）`, 'info');
+    }
   } catch (error) {
     showToast(`解析参考 VCD 失败：${errorText(error)}`, 'error');
   }
@@ -2554,23 +2662,16 @@ function waveGroupsKey(): string {
   return `ivstudio.wavegroups.${project?.root ?? ''}`;
 }
 
-function readWaveGroups(): Record<string, string[]> {
+function readWaveGroups(): Record<string, WaveGroupEntry[]> {
   try {
     const parsed = JSON.parse(localStorage.getItem(waveGroupsKey()) ?? '{}') as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, string[]> = {};
-    for (const [name, paths] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!name.trim() || !Array.isArray(paths)) continue;
-      const clean = paths.filter((item): item is string => typeof item === 'string' && !!item);
-      if (clean.length) out[name] = clean;
-    }
-    return out;
+    return normalizeWaveGroups(parsed);
   } catch {
     return {};
   }
 }
 
-function writeWaveGroups(groups: Record<string, string[]>): void {
+function writeWaveGroups(groups: Record<string, WaveGroupEntry[]>): void {
   try { localStorage.setItem(waveGroupsKey(), JSON.stringify(groups)); } catch { /* ignore quota */ }
 }
 
@@ -2584,23 +2685,24 @@ function renderWaveGroupList(): void {
   const list = $('wave-group-list');
   list.replaceChildren();
   const groups = readWaveGroups();
-  const entries = Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
-  if (!entries.length) {
+  const sortedEntries = Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
+  if (!sortedEntries.length) {
     list.append(el('div', 'search-empty', '尚未保存信号组'));
     return;
   }
-  for (const [name, paths] of entries) {
+  for (const [name, entries] of sortedEntries) {
     const row = el('div', 'wave-group-row');
     const label = el('span', 'wave-group-name', name);
     label.title = name;
-    const meta = el('span', 'wave-group-meta', `${paths.length} 个信号`);
+    const meta = el('span', 'wave-group-meta', `${entries.length} 个信号`);
+    meta.title = '保存了信号顺序、进制与定宽 HEX 状态';
     const load = el('button', 'btn small', '载入') as HTMLButtonElement;
     load.type = 'button';
     load.onclick = () => {
-      const result = waveView.setSignalsByPaths(paths);
+      const result = waveView.restoreSignals(entries);
       $dialog('wave-groups-dialog').close();
       if (result.added > 0) {
-        showToast(`已载入信号组「${name}」：${result.added} 个信号` +
+        showToast(`已载入信号组「${name}」：${result.added} 个信号（恢复顺序与进制）` +
           (result.missing ? `，${result.missing} 个在本次波形中未找到` : ''), result.missing ? 'info' : 'success');
       } else {
         showToast(`信号组「${name}」中的信号在当前波形中未找到`, 'error');
@@ -2625,15 +2727,15 @@ function saveWaveGroup(): void {
   const input = $input('wave-group-name');
   const name = input.value.trim();
   if (!name) { setWaveGroupStatus('请输入信号组名称'); return; }
-  const paths = waveView.addedVars().map(v => v.path);
-  if (!paths.length) { setWaveGroupStatus('当前波形区没有已添加的信号，无法保存信号组'); return; }
+  const entries = waveView.signalGroupEntries();
+  if (!entries.length) { setWaveGroupStatus('当前波形区没有已添加的信号，无法保存信号组'); return; }
   const groups = readWaveGroups();
-  groups[name] = paths;
+  groups[name] = entries;
   writeWaveGroups(groups);
   input.value = '';
   setWaveGroupStatus('', false);
   renderWaveGroupList();
-  showToast(`已保存信号组「${name}」（${paths.length} 个信号）`, 'success');
+  showToast(`已保存信号组「${name}」（${entries.length} 个信号，含顺序与进制）`, 'success');
 }
 
 function openWaveGroupsDialog(): void {
@@ -2717,6 +2819,12 @@ function bindDialogs(): void {
     void copyToClipboard(comparisonReportText(referenceComparison)).then(ok => {
       showToast(ok ? '已复制参考 VCD 对比报告' : '复制失败：无法访问剪贴板', ok ? 'success' : 'error');
     });
+  });
+  $('wave-ref-prev').addEventListener('click', () => jumpReferenceMismatch(-1));
+  $('wave-ref-next').addEventListener('click', () => jumpReferenceMismatch(1));
+  $input('wave-ref-all').addEventListener('change', () => {
+    referenceCompareAll = ($input('wave-ref-all') as HTMLInputElement).checked;
+    if (referenceVcd && waveView.hasData()) showReferenceComparison();
   });
 
   $('bp-close').addEventListener('click', () => $dialog('bp-dialog').close());
@@ -4475,6 +4583,8 @@ async function init(): Promise<void> {
       if (referenceVcd) showReferenceComparison();
       else void pickReferenceVcd();
     },
+    onPreviousMismatch: () => jumpReferenceMismatch(-1),
+    onNextMismatch: () => jumpReferenceMismatch(1),
     onReferenceVcdFile: file => { void loadReferenceVcdFile(file); },
     onManageSignalGroups: openWaveGroupsDialog,
     notify: (message, kind) => showToast(message, kind ?? 'success'),

@@ -16,6 +16,21 @@ const EPS_PS = 1e-6;
 
 export type SignalCompareStatus = 'match' | 'mismatch' | 'missing' | 'width';
 
+export interface MismatchEpisode {
+  /** Time where this mismatch episode starts. */
+  startTimePs: number;
+  /** Time where the values match again (or the comparison end time). */
+  endTimePs: number;
+  referenceValue: string;
+  currentValue: string;
+}
+
+export interface ReferenceMismatchEpisode extends MismatchEpisode {
+  path: string;
+  displayPath: string;
+  real: boolean;
+}
+
 export interface SignalComparison {
   path: string;
   displayPath: string;
@@ -31,6 +46,7 @@ export interface SignalComparison {
   lastMismatchTimePs?: number;
   referenceValue?: string;
   currentValue?: string;
+  mismatchEpisodes?: MismatchEpisode[];
   message?: string;
 }
 
@@ -42,6 +58,8 @@ export interface ReferenceComparison {
   missingSignals: number;
   widthMismatchSignals: number;
   totalMismatchEpisodes: number;
+  /** All mismatch episode starts across signals, sorted by time then path. */
+  mismatchEpisodes: ReferenceMismatchEpisode[];
   startTimePs: number;
   endTimePs: number;
   currentEndTimePs: number;
@@ -114,6 +132,35 @@ export function formatCompareValue(value: string | undefined, width: number, rea
  * Compare the supplied current waveform variables with a reference VCD.
  * Signals only in the current list are reported as missing in the reference.
  */
+/**
+ * Choose which current variables to compare. By default only added waveform
+ * signals are compared; with compareAll enabled, all current variables that
+ * also exist in the reference VCD are included (added signals stay included
+ * first so missing/width diagnostics are preserved).
+ */
+export function selectComparisonVars(
+  current: VcdData,
+  reference: VcdData,
+  addedVars: VcdVar[],
+  compareAll: boolean,
+): VcdVar[] {
+  if (!compareAll) return [...addedVars];
+  const out: VcdVar[] = [];
+  const seen = new Set<string>();
+  for (const v of addedVars) {
+    if (seen.has(v.path)) continue;
+    seen.add(v.path);
+    out.push(v);
+  }
+  for (const v of current.vars) {
+    if (seen.has(v.path)) continue;
+    if (!reference.varByPath.has(v.path)) continue;
+    seen.add(v.path);
+    out.push(v);
+  }
+  return out;
+}
+
 export function compareWaveforms(
   current: VcdData,
   reference: VcdData,
@@ -168,6 +215,8 @@ export function compareWaveforms(
     let lastTime: number | undefined;
     let firstReference: string | undefined;
     let firstCurrent: string | undefined;
+    let activeEpisode: MismatchEpisode | null = null;
+    const episodes: MismatchEpisode[] = [];
     for (const t of times) {
       const curValue = valueAtPs(current, curVar, t);
       const refValue = valueAtPs(reference, refVar, t);
@@ -181,10 +230,20 @@ export function compareWaveforms(
             firstCurrent = curValue;
           }
           mismatchActive = true;
+          activeEpisode = {
+            startTimePs: t,
+            endTimePs: t,
+            referenceValue: refValue,
+            currentValue: curValue,
+          };
+          episodes.push(activeEpisode);
         }
+        if (activeEpisode) activeEpisode.endTimePs = t;
         lastTime = t;
       } else {
+        if (mismatchActive && activeEpisode) activeEpisode.endTimePs = t;
         mismatchActive = false;
+        activeEpisode = null;
       }
     }
     signals.push({
@@ -196,6 +255,7 @@ export function compareWaveforms(
       ...(lastTime !== undefined ? { lastMismatchTimePs: lastTime } : {}),
       ...(firstReference !== undefined ? { referenceValue: firstReference } : {}),
       ...(firstCurrent !== undefined ? { currentValue: firstCurrent } : {}),
+      ...(episodes.length ? { mismatchEpisodes: episodes } : {}),
     });
   }
 
@@ -204,6 +264,20 @@ export function compareWaveforms(
   const missingSignals = signals.filter(s => s.status === 'missing').length;
   const widthMismatchSignals = signals.filter(s => s.status === 'width').length;
   const totalMismatchEpisodes = signals.reduce((sum, s) => sum + s.mismatchCount, 0);
+  const mismatchEpisodes: ReferenceMismatchEpisode[] = [];
+  for (const signal of signals) {
+    for (const episode of signal.mismatchEpisodes ?? []) {
+      mismatchEpisodes.push({
+        path: signal.path,
+        displayPath: signal.displayPath,
+        real: signal.real,
+        ...episode,
+      });
+    }
+  }
+  mismatchEpisodes.sort((a, b) => a.startTimePs - b.startTimePs
+    || a.path.localeCompare(b.path)
+    || a.endTimePs - b.endTimePs);
   return {
     fileName,
     signals,
@@ -212,6 +286,7 @@ export function compareWaveforms(
     missingSignals,
     widthMismatchSignals,
     totalMismatchEpisodes,
+    mismatchEpisodes,
     startTimePs: 0,
     endTimePs,
     currentEndTimePs,

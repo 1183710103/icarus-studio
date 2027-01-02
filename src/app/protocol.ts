@@ -54,6 +54,8 @@ export interface ProjectConfig {
   lint: LintSettings;
   timing: TimingSettings;
   debug: DebugSettings;
+  /** Absolute path of the last selected reference/golden VCD, or empty. */
+  referenceVcd: string;
 }
 
 export interface FileNode {
@@ -315,6 +317,7 @@ export interface IpcApi {
   runStimulusRegression(): Promise<RegressionResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;
+  readReferenceVcd(filePath: string): Promise<ReferenceVcdFile>;
   onSimEvent(callback: (event: SimEvent) => void): () => void;
 }
 
