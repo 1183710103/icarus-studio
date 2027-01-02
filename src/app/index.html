@@ -453,7 +453,7 @@
         <button type="button" class="icon-btn" id="checkpoint-close" title="关闭">×</button>
       </div>
       <div class="dialog-body">
-        <div class="dialog-note">在每个检查点时间比较指定输出端口的期望值（HEX/BIN，支持 x/z/? 忽略位）；结束时间期望值仍在输出端口详情中设置。修改后点击「保存检查点」写入 .ivstim，生成 TB 时会按时间顺序与输入事件合并，并在结束时间统一结束仿真。</div>
+        <div class="dialog-note">在每个检查点时间比较指定输出端口的期望值（每个输出端口可选择二进制 / 十六进制 / 八进制 / 十进制输入，支持 x/z/? 忽略位；带 0x/0b/0o/0d 前缀始终优先）；结束时间期望值仍在输出端口详情中设置。修改后点击「保存检查点」写入 .ivstim，生成 TB 时会按时间顺序与输入事件合并，并在结束时间统一结束仿真。</div>
         <div id="checkpoint-list" class="checkpoint-list"></div>
         <button type="button" class="btn small" id="checkpoint-add">＋ 添加检查点</button>
         <div class="dialog-error" id="checkpoint-error"></div>
@@ -472,7 +472,7 @@
         <button type="button" class="icon-btn" id="assertion-close" title="关闭" aria-label="关闭">×</button>
       </div>
       <div class="dialog-body">
-        <div class="dialog-note">在指定仿真时刻对任意顶层输入或输出信号做轻量断言（== 或 !=，期望值复用 HEX/BIN 与 x/z/? 通配规则）。生成的 testbench 会在该时刻用 $strobe 输出 @@STIMASSERT PASS|FAIL；失败或缺失结果会影响运行状态与批量回归。输入断言可检查生成的激励，输出断言可检查任意时刻的响应。</div>
+        <div class="dialog-note">在指定仿真时刻对任意顶层输入或输出信号做轻量断言（== 或 !=，期望值可选择二进制 / 十六进制 / 八进制 / 十进制输入并支持 x/z/? 通配规则）。生成的 testbench 会在该时刻用 $strobe 输出 @@STIMASSERT PASS|FAIL；失败或缺失结果会影响运行状态与批量回归。输入断言可检查生成的激励，输出断言可检查任意时刻的响应。</div>
         <div id="assertion-list" class="checkpoint-list assertion-list"></div>
         <button type="button" class="btn small" id="assertion-add">＋ 添加断言</button>
         <div class="dialog-error" id="assertion-error"></div>

@@ -1645,7 +1645,9 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .checkpoint-head .stim-remove:hover { color: #ffb3bd; background: rgba(255, 107, 122, 0.15); }
 .checkpoint-ports { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 8px; }
 .checkpoint-port { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.checkpoint-port-name { color: var(--muted); font-family: var(--font-mono); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
+.checkpoint-port-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.checkpoint-port-name { color: var(--muted); font-family: var(--font-mono); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.checkpoint-port-head select { height: 21px; font-size: 10.5px; width: 74px; flex: none; padding: 0 4px; }
 .checkpoint-port input { height: 24px; font-size: 11.5px; min-width: 0; width: 100%; }
 
 /* ---------- stimulus assertion dialog ---------- */
@@ -1656,6 +1658,9 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .assertion-row .checkpoint-head { margin-bottom: 0; flex-wrap: wrap; }
 .assertion-row .checkpoint-time select { height: 24px; font-size: 11.5px; min-width: 92px; }
 .assertion-value { display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
+.assertion-value-head { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
+.assertion-value-head span { color: var(--muted); font-size: 11px; }
+.assertion-value-head select { height: 21px; font-size: 10.5px; width: 86px; padding: 0 4px; }
 .assertion-value input { width: 100%; height: 24px; font-size: 11.5px; }
 .assertion-result { font-family: var(--font-mono); font-size: 11px; line-height: 1.5; word-break: break-word; }
 .assertion-result.ok { color: #9adfcf; }

@@ -279,6 +279,12 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     `@@STIMCHK PASS|FAIL <time_ns> <port> <expected> <actual>`（postponed 区域采样，时序逻辑 NBA 已稳定），
     `@@STIMEXP` 与结束时间 `$finish` 保持不变且只执行一次；渲染进程中「检查点…」对话框可增删改检查点时间与各输出
     期望值，端口摘要/详情汇总全部检查点结果并在失败时显示时间，回归 runner 同样校验 `@@STIMCHK` 失败与缺失结果；
+  - 多进制输入/输出期望（已完成）：`StimulusRadix = 'bin'|'hex'|'oct'|'dec'`；输入时间线/序列信号在 `StimulusSignal`
+    保存可选 `radix`（默认 ≥16 位为 hex、其它为 bin），解析 `parseStimulusBits`/显示 `formatStimulusBits` 支持四种
+    进制且 `0x/0b/0o/0d` 前缀优先、十进制支持 x/z 全未知；输出期望在 `Stimulus.expectRadix` 按端口保存自动/四进制
+    选择，断言在 `StimulusAssertion.radix` 保存，`parseExpectedSpec`/`formatExpectedSpec` 支持对应进制与掩码通配，
+    校验/coerce/生成 TB/摘要/检查点与断言对话框统一使用；`expectedRadixForStimulus` 解析显式选择并在切换进制时
+    转换已有输入值；
   - 序列激励（已完成）：`StimulusSignal` 增加 `{kind:'sequence'; step: number; values: string[]}`，校验步长
     ≥ 0.001 ns 且 ≤ 1e9、至少一个值、每个值为端口位宽的 `0/1/x/z` 二进制串；coerce 保留合法字符串值并回退空列表，
     生成 TB 在时间 0 输出第 1 个值并每步切换、循环输出，支持总线与 `x/z`；UI 增加「序列」类型、步长字段与值列表

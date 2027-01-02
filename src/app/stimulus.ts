@@ -8,12 +8,39 @@
 import type { PortInfo } from './protocol';
 
 export type RandomMode = 'uniform' | 'toggle';
+export type StimulusRadix = 'bin' | 'hex' | 'oct' | 'dec';
+export type StimulusRadixPreference = boolean | StimulusRadix;
+export type ExpectedRadix = 'auto' | StimulusRadix;
 
 export type StimulusSignal =
   | { kind: 'clock'; period: number; duty: number; phase: number; initial: '0' | '1' }
   | { kind: 'random'; seed: number; interval: number; mode?: RandomMode }
-  | { kind: 'timeline'; events: { time: number; value: string }[] }
-  | { kind: 'sequence'; step: number; values: string[] };
+  | { kind: 'timeline'; events: { time: number; value: string }[]; radix?: StimulusRadix }
+  | { kind: 'sequence'; step: number; values: string[]; radix?: StimulusRadix };
+
+export function isStimulusRadix(value: unknown): value is StimulusRadix {
+  return value === 'bin' || value === 'hex' || value === 'oct' || value === 'dec';
+}
+
+/** Default editing radix for an input signal: hex for buses >= 16 bits, otherwise binary. */
+export function defaultStimulusRadix(width: number): StimulusRadix {
+  return width >= 16 ? 'hex' : 'bin';
+}
+
+/** Radix actually used to edit a timeline/sequence signal. */
+export function stimulusSignalRadix(signal: StimulusSignal, width: number): StimulusRadix {
+  if ((signal.kind === 'timeline' || signal.kind === 'sequence') && signal.radix) return signal.radix;
+  return defaultStimulusRadix(width);
+}
+
+/** Radix used for expected/checkpoint/assertion values of a top-level signal. */
+export function expectedRadixForStimulus(stimulus: Stimulus, name: string, width: number): ExpectedRadix {
+  const explicit = stimulus.expectRadix?.[name];
+  if (explicit) return explicit;
+  const signal = stimulus.signals[name];
+  if (signal && (signal.kind === 'timeline' || signal.kind === 'sequence') && signal.radix) return signal.radix;
+  return 'auto';
+}
 
 export interface StimulusCheckpoint {
   time: number;
@@ -25,6 +52,8 @@ export interface StimulusAssertion {
   signal: string;
   op: '==' | '!=';
   value: string;
+  /** Optional editing radix for this assertion value. */
+  radix?: StimulusRadix;
 }
 
 export interface Stimulus {
@@ -33,8 +62,10 @@ export interface Stimulus {
   stopTime: number;
   /** Keyed by input port name. Output/inout ports are not driven. */
   signals: Record<string, StimulusSignal>;
-  /** Optional expected values keyed by output port name (hex or binary text). */
+  /** Optional expected values keyed by output port name. */
   expect?: Record<string, string>;
+  /** Optional editing radix for expected values keyed by port name. */
+  expectRadix?: Record<string, StimulusRadix>;
   /** Optional time-stamped expected output checkpoints. */
   checks?: StimulusCheckpoint[];
   /** Optional time-stamped assertions on top-level input/output signals. */
@@ -172,7 +203,11 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
             value: typeof ev.value === 'string' ? ev.value.toLowerCase() : '0',
           };
         });
-      out.signals[port.name] = { kind: 'timeline', events: events.length ? events : [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
+      out.signals[port.name] = {
+        kind: 'timeline',
+        events: events.length ? events : [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }],
+        ...(isStimulusRadix(s.radix) ? { radix: s.radix } : {}),
+      };
     } else if (s.kind === 'sequence') {
       const values = Array.isArray(s.values)
         ? s.values
@@ -184,6 +219,7 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
         kind: 'sequence',
         step: typeof s.step === 'number' && Number.isFinite(s.step) ? s.step : 10,
         values: values.length ? values : ['0'.repeat(Math.max(1, port.width))],
+        ...(isStimulusRadix(s.radix) ? { radix: s.radix } : {}),
       };
     } else {
       out.signals[port.name] = fallback;
@@ -195,6 +231,15 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
     const raw = rawExpect[port.name];
     if (typeof raw === 'string' && raw.trim()) out.expect![port.name] = raw.trim();
   }
+  const rawExpectRadix = (input.expectRadix && typeof input.expectRadix === 'object' && !Array.isArray(input.expectRadix))
+    ? input.expectRadix as Record<string, unknown> : {};
+  const expectRadix: Record<string, StimulusRadix> = {};
+  for (const port of ports) {
+    if (port.direction === 'output' && isStimulusRadix(rawExpectRadix[port.name])) {
+      expectRadix[port.name] = rawExpectRadix[port.name] as StimulusRadix;
+    }
+  }
+  if (Object.keys(expectRadix).length) out.expectRadix = expectRadix;
   const rawChecks = Array.isArray(input.checks) ? input.checks : [];
   if (rawChecks.length) {
     const checks: StimulusCheckpoint[] = [];
@@ -227,7 +272,13 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
       if (!port) continue;
       if (a.op !== '==' && a.op !== '!=') continue;
       if (typeof a.value !== 'string' || !a.value.trim()) continue;
-      assertions.push({ time: a.time, signal: signalName, op: a.op, value: a.value.trim() });
+      assertions.push({
+        time: a.time,
+        signal: signalName,
+        op: a.op,
+        value: a.value.trim(),
+        ...(isStimulusRadix(a.radix) ? { radix: a.radix } : {}),
+      });
     }
     if (assertions.length) out.assertions = assertions;
   }
@@ -278,29 +329,46 @@ export function parseExpectedBits(rawInput: string, width: number): string {
   return bits;
 }
 
-/**
- * Parse a stimulus bus value into a width-bit binary string (0/1/x/z).
- * Hex is the default for long buses; 0x/0b prefixes always override.
+/** Parse a stimulus bus value into a width-bit binary string (0/1/x/z).
+ * Accepts explicit 0x/0b/0o/0d prefixes; unprefixed input follows the selected radix
+ * (boolean true = hex for legacy callers, false = binary).
  */
-export function parseStimulusBits(rawInput: string, width: number, preferHex = false): string {
+export function parseStimulusBits(rawInput: string, width: number, prefer: StimulusRadixPreference = false): string {
   if (!Number.isInteger(width) || width <= 0) throw new Error(`位宽无效：${width}`);
   let raw = rawInput.trim().replace(/[\s_:]+/g, '');
   if (!raw) throw new Error('值不能为空');
-  let mode: 'bin' | 'hex';
-  if (/^0x/i.test(raw)) { mode = 'hex'; raw = raw.slice(2); }
-  else if (/^0b/i.test(raw)) { mode = 'bin'; raw = raw.slice(2); }
-  else mode = preferHex ? 'hex' : 'bin';
+  let radix: StimulusRadix = typeof prefer === 'string' ? prefer : prefer ? 'hex' : 'bin';
+  if (/^0x/i.test(raw)) { radix = 'hex'; raw = raw.slice(2); }
+  else if (/^0b/i.test(raw)) { radix = 'bin'; raw = raw.slice(2); }
+  else if (/^0o/i.test(raw)) { radix = 'oct'; raw = raw.slice(2); }
+  else if (/^0d/i.test(raw)) { radix = 'dec'; raw = raw.slice(2); }
   if (!raw) throw new Error('值不能为空');
   let bits = '';
-  if (mode === 'bin') {
+  if (radix === 'bin') {
     if (!/^[01xz]+$/i.test(raw)) throw new Error('二进制值只能包含 0/1/x/z');
     bits = raw.toLowerCase();
-  } else {
+  } else if (radix === 'hex') {
     if (!/^[0-9a-fxz]+$/i.test(raw)) throw new Error('十六进制值只能包含 0-9/a-f/x/z');
     for (const ch of raw.toLowerCase()) {
       if (ch === 'x') bits += 'xxxx';
       else if (ch === 'z') bits += 'zzzz';
       else bits += Number.parseInt(ch, 16).toString(2).padStart(4, '0');
+    }
+  } else if (radix === 'oct') {
+    if (!/^[0-7xz]+$/i.test(raw)) throw new Error('八进制值只能包含 0-7/x/z');
+    for (const ch of raw.toLowerCase()) {
+      if (ch === 'x') bits += 'xxx';
+      else if (ch === 'z') bits += 'zzz';
+      else bits += Number.parseInt(ch, 8).toString(2).padStart(3, '0');
+    }
+  } else {
+    if (raw.length > 1024) throw new Error('十进制值过长');
+    if (/^[xz]$/i.test(raw)) bits = raw.toLowerCase().repeat(width);
+    else {
+      if (!/^[0-9]+$/.test(raw)) throw new Error('十进制值只能包含 0-9（x/z 可表示全未知）');
+      const value = BigInt(raw);
+      if (value >= (1n << BigInt(width))) throw new Error(`值超出端口位宽 ${width}`);
+      bits = value.toString(2).padStart(width, '0');
     }
   }
   if (bits.length < width) return '0'.repeat(width - bits.length) + bits;
@@ -312,21 +380,74 @@ export function parseStimulusBits(rawInput: string, width: number, preferHex = f
   return bits;
 }
 
-/** Format a stimulus bus value for display/editing (hex for long buses). */
-export function formatStimulusBits(bits: string, width: number, preferHex = false): string {
-  if (!preferHex) return bits.toLowerCase();
-  let padded = bits.toLowerCase();
-  const rem = padded.length % 4;
-  if (rem) padded = '0'.repeat(4 - rem) + padded;
-  let hex = '';
-  for (let i = 0; i < padded.length; i += 4) {
-    const chunk = padded.slice(i, i + 4);
-    if (/^[01]{4}$/.test(chunk)) hex += Number.parseInt(chunk, 2).toString(16).toUpperCase();
-    else if (/^x{4}$/.test(chunk)) hex += 'X';
-    else if (/^z{4}$/.test(chunk)) hex += 'Z';
-    else return `0b${bits.toLowerCase()}`;
+/** Format a stimulus bus value for display/editing in the selected radix. */
+export function formatStimulusBits(bits: string, width: number, prefer: StimulusRadixPreference = false): string {
+  const radix: StimulusRadix = typeof prefer === 'string' ? prefer : prefer ? 'hex' : 'bin';
+  if (radix === 'bin') return bits.toLowerCase();
+  if (radix === 'dec') {
+    if (/^[01]+$/.test(bits)) return BigInt(`0b${bits}`).toString(10);
+    if (/^x+$/i.test(bits)) return 'x';
+    if (/^z+$/i.test(bits)) return 'z';
+    return bits.toLowerCase();
   }
-  return `0x${hex.padStart(Math.ceil(width / 4), '0')}`;
+  const groupSize = radix === 'hex' ? 4 : 3;
+  let padded = bits.toLowerCase();
+  const rem = padded.length % groupSize;
+  if (rem) padded = '0'.repeat(groupSize - rem) + padded;
+  let out = '';
+  for (let i = 0; i < padded.length; i += groupSize) {
+    const chunk = padded.slice(i, i + groupSize);
+    if (/^[01]+$/.test(chunk)) {
+      out += Number.parseInt(chunk, 2).toString(radix === 'hex' ? 16 : 8).toUpperCase();
+    } else if (/^x+$/.test(chunk)) {
+      out += 'X';
+    } else if (/^z+$/.test(chunk)) {
+      out += 'Z';
+    } else {
+      return `0b${bits.toLowerCase()}`;
+    }
+  }
+  if (radix === 'hex') return `0x${out.padStart(Math.ceil(width / 4), '0')}`;
+  return `0o${out.padStart(Math.ceil(width / 3), '0')}`;
+}
+
+/** Infer an editing radix from an existing expected value string. */
+export function inferExpectedRadix(rawInput: string | undefined, width: number): StimulusRadix {
+  const raw = (rawInput ?? '').trim().replace(/[\s_:]+/g, '');
+  if (!raw) return defaultStimulusRadix(width);
+  if (/^0x/i.test(raw)) return 'hex';
+  if (/^0b/i.test(raw)) return 'bin';
+  if (/^0o/i.test(raw)) return 'oct';
+  if (/^0d/i.test(raw)) return 'dec';
+  if (/^[01xz?]+$/i.test(raw) && raw.length === width) return 'bin';
+  return 'hex';
+}
+
+/** Format a parsed expected value/mask in the chosen radix when possible. */
+export function formatExpectedSpec(spec: ParsedExpected, width: number, radix: StimulusRadix): string {
+  const allCompare = /^1+$/.test(spec.mask);
+  if (allCompare) return formatStimulusBits(spec.bits, width, radix);
+  if (radix === 'bin') {
+    let out = '';
+    for (let i = 0; i < width; i += 1) out += spec.mask[i] === '1' ? spec.bits[i] : '?';
+    return `0b${out}`;
+  }
+  const groupSize = radix === 'hex' ? 4 : radix === 'oct' ? 3 : 0;
+  if (groupSize) {
+    const pad = (groupSize - (width % groupSize)) % groupSize;
+    const bits = '0'.repeat(pad) + spec.bits;
+    const mask = '1'.repeat(pad) + spec.mask;
+    let out = '';
+    for (let i = 0; i < bits.length; i += groupSize) {
+      const b = bits.slice(i, i + groupSize);
+      const m = mask.slice(i, i + groupSize);
+      if (/^1+$/.test(m)) out += Number.parseInt(b, 2).toString(radix === 'hex' ? 16 : 8).toUpperCase();
+      else if (/^0+$/.test(m)) out += 'X';
+      else return formatExpectedSpec(spec, width, 'bin');
+    }
+    return radix === 'hex' ? `0x${out}` : `0o${out}`;
+  }
+  return formatExpectedSpec(spec, width, 'bin');
 }
 
 /* ------------------------------------------------------------------ */
@@ -657,13 +778,16 @@ export interface ParsedExpected {
  * the whole hex nibble. Unprefixed values are hex unless they are 0/1/x/z/?
  * whose length equals the port width (then binary).
  */
-export function parseExpectedSpec(rawInput: string, width: number): ParsedExpected {
+export function parseExpectedSpec(rawInput: string, width: number, radixPreference: ExpectedRadix = 'auto'): ParsedExpected {
   if (!Number.isInteger(width) || width <= 0) throw new Error(`位宽无效：${width}`);
   let raw = rawInput.trim().replace(/[\s_:]+/g, '');
   if (!raw) throw new Error('期望值为空');
-  let mode: 'hex' | 'bin';
+  let mode: StimulusRadix;
   if (/^0x/i.test(raw)) { mode = 'hex'; raw = raw.slice(2); }
   else if (/^0b/i.test(raw)) { mode = 'bin'; raw = raw.slice(2); }
+  else if (/^0o/i.test(raw)) { mode = 'oct'; raw = raw.slice(2); }
+  else if (/^0d/i.test(raw)) { mode = 'dec'; raw = raw.slice(2); }
+  else if (radixPreference !== 'auto') mode = radixPreference;
   else mode = (/^[01xz?]+$/i.test(raw) && raw.length === width) ? 'bin' : 'hex';
   if (!raw) throw new Error('期望值为空');
   let bits = '';
@@ -674,11 +798,27 @@ export function parseExpectedSpec(rawInput: string, width: number): ParsedExpect
       if (ch === 'x' || ch === 'z' || ch === '?') { bits += '0'; mask += '0'; }
       else { bits += ch; mask += '1'; }
     }
-  } else {
+  } else if (mode === 'hex') {
     if (!/^[0-9a-fxz?]+$/i.test(raw)) throw new Error('十六进制期望值只能包含 0-9/a-f/x/z/?');
     for (const ch of raw.toLowerCase()) {
       if (ch === 'x' || ch === 'z' || ch === '?') { bits += '0000'; mask += '0000'; }
       else { bits += hexToExpectedBits(ch); mask += '1111'; }
+    }
+  } else if (mode === 'oct') {
+    if (!/^[0-7xz?]+$/i.test(raw)) throw new Error('八进制期望值只能包含 0-7/x/z/?');
+    for (const ch of raw.toLowerCase()) {
+      if (ch === 'x' || ch === 'z' || ch === '?') { bits += '000'; mask += '000'; }
+      else { bits += Number.parseInt(ch, 8).toString(2).padStart(3, '0'); mask += '111'; }
+    }
+  } else {
+    if (raw.length > 1024) throw new Error('十进制期望值过长');
+    if (/^[xz?]+$/i.test(raw)) { bits = '0'.repeat(width); mask = '0'.repeat(width); }
+    else {
+      if (!/^[0-9]+$/.test(raw)) throw new Error('十进制期望值只能包含 0-9（x/z/? 可表示全部忽略）');
+      const value = BigInt(raw);
+      if (value >= (1n << BigInt(width))) throw new Error(`期望值超出端口位宽 ${width}`);
+      bits = value.toString(2).padStart(width, '0');
+      mask = '1'.repeat(width);
     }
   }
   if (bits.length < width) {
@@ -689,7 +829,6 @@ export function parseExpectedSpec(rawInput: string, width: number): ParsedExpect
     const extraBits = bits.slice(0, bits.length - width);
     const extraMask = mask.slice(0, bits.length - width);
     if (/^0+$/.test(extraBits)) return { bits: bits.slice(bits.length - width), mask: mask.slice(mask.length - width) };
-    // Allow leading wildcard nibbles to be dropped when they only ignore bits.
     if (/^0+$/.test(extraMask)) return { bits: bits.slice(bits.length - width), mask: mask.slice(mask.length - width) };
     throw new Error(`期望值超出端口位宽 ${width}`);
   }
@@ -791,7 +930,7 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
     const raw = expect[port.name];
     if (typeof raw !== 'string' || !raw.trim()) continue;
     try {
-      parseExpectedSpec(raw, port.width);
+      parseExpectedSpec(raw, port.width, expectedRadixForStimulus(stimulus, port.name, port.width));
     } catch (error) {
       errors.push(`输出端口「${port.name}」期望值无效：${(error as Error).message}`);
     }
@@ -836,7 +975,7 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
           continue;
         }
         try {
-          parseExpectedSpec(raw, outputPort.width);
+          parseExpectedSpec(raw, outputPort.width, expectedRadixForStimulus(stimulus, outputPort.name, outputPort.width));
         } catch (error) {
           errors.push(`检查点 ${formatNs(checkTime)} ns 的输出端口「${portName}」期望值无效：${(error as Error).message}`);
         }
@@ -885,7 +1024,7 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
         return;
       }
       try {
-        parseExpectedSpec(assertion.value, signalPort.width);
+        parseExpectedSpec(assertion.value, signalPort.width, assertion.radix ?? expectedRadixForStimulus(stimulus, signalPort.name, signalPort.width));
       } catch (error) {
         errors.push(`断言 ${formatNs(assertTime)} ns 的信号「${assertion.signal}」期望值无效：${(error as Error).message}`);
       }
@@ -1184,7 +1323,7 @@ export function renderStimulusTimelineSvg(
       const w = Math.max(1, x2 - x1 - 2);
       parts.push(`<rect x="${coord(x1 + 1)}" y="${waveTop + 8}" width="${coord(w)}" height="${waveH - 16}" rx="2" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`);
       if (w >= 16) {
-        let label = formatStimulusBits(seg.value, port.width, port.width >= 16);
+        let label = formatStimulusBits(seg.value, port.width, stimulusSignalRadix(signal, port.width));
         const maxChars = Math.max(1, Math.floor((w - 4) / 5.6));
         if (label.length > maxChars) label = label.slice(0, Math.max(1, maxChars - 1)) + '…';
         parts.push(`<text x="${coord((x1 + x2) / 2)}" y="${waveTop + waveH / 2 + 3}" fill="${labelColor}" font-size="9" text-anchor="middle" font-family="monospace">${xmlEscape(label)}</text>`);
@@ -1418,7 +1557,7 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
       checkpointEntries.push({
         time,
         port,
-        spec: parseExpectedSpec(raw, port.width),
+        spec: parseExpectedSpec(raw, port.width, expectedRadixForStimulus(stimulus, port.name, port.width)),
         msgWire: `__stim_chk_msg_${checkpointEntries.length}`,
       });
     }
@@ -1450,7 +1589,7 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
       time: roundTime(assertion.time),
       port,
       op: assertion.op,
-      spec: parseExpectedSpec(assertion.value, port.width),
+      spec: parseExpectedSpec(assertion.value, port.width, assertion.radix ?? expectedRadixForStimulus(stimulus, port.name, port.width)),
       msgWire: `__stim_assert_msg_${assertionEntries.length}`,
     });
   }
@@ -1620,7 +1759,7 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
   const expect = stimulus.expect ?? {};
   const checkedOutputs = ports
     .filter(port => port.direction === 'output' && typeof expect[port.name] === 'string' && expect[port.name].trim() !== '')
-    .map(port => ({ port, spec: parseExpectedSpec(expect[port.name], port.width) }));
+    .map(port => ({ port, spec: parseExpectedSpec(expect[port.name], port.width, expectedRadixForStimulus(stimulus, port.name, port.width)) }));
   if (checkedOutputs.length) {
     if (remaining > 0) lines.push(`    #${formatNs(remaining)};`);
     for (const { port, spec } of checkedOutputs) {

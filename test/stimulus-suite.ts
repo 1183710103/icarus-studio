@@ -11,8 +11,10 @@ import path from 'node:path';
 import {
   coerceStimulus, defaultRandomSignal, defaultSequenceSignal, defaultStimulus, defaultTbModuleName,
   findFreeTimelineTime, findSimSignalName, formatNs, generateTestbench,
-  formatStimulusBits, isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits,
+  expectedRadixForStimulus, formatExpectedSpec, formatStimulusBits, inferExpectedRadix,
+  isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits,
   parseStimulusMarker, renderStimulusTimelineSvg, resetPolarity, sanitizeParameterOverrides,
+  stimulusSignalRadix,
   simTicksToNs, snapTimelineTime, stimulusValueAtTime, timelineDragTargetTime, timelineNewEventValue,
   timelineSvgTimeFromClientX, timelineSvgXForTime, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
@@ -226,6 +228,67 @@ async function main(): Promise<void> {
     assert.equal(formatStimulusBits('00001111', 8, true), '0x0F');
     assert.equal(formatStimulusBits('1'.repeat(128), 128, true), '0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF');
     assert.equal(formatStimulusBits('00001111', 8, false), '00001111');
+
+    // Input stimulus radices: bin / hex / oct / dec with explicit prefixes always winning.
+    assert.equal(parseStimulusBits('377', 8, 'oct'), '11111111');
+    assert.equal(parseStimulusBits('0o377', 8, 'bin'), '11111111');
+    assert.equal(parseStimulusBits('255', 8, 'dec'), '11111111');
+    assert.equal(parseStimulusBits('0d15', 8, 'hex'), '00001111');
+    assert.equal(parseStimulusBits('0x10', 8, 'dec'), '00010000');
+    assert.equal(parseStimulusBits('8', 8, 'dec'), '00001000');
+    assert.equal(parseStimulusBits('x', 8, 'dec'), 'xxxxxxxx');
+    assert.equal(parseStimulusBits('z', 4, 'dec'), 'zzzz');
+    assert.throws(() => parseStimulusBits('8', 8, 'oct'), /八进制/);
+    assert.throws(() => parseStimulusBits('256', 8, 'dec'), /超出端口位宽/);
+    assert.throws(() => parseStimulusBits('ab', 8, 'dec'), /十进制/);
+    assert.equal(formatStimulusBits('11111111', 8, 'hex'), '0xFF');
+    assert.equal(formatStimulusBits('11111111', 8, 'oct'), '0o377');
+    assert.equal(formatStimulusBits('11111111', 8, 'dec'), '255');
+    assert.equal(formatStimulusBits('11111111', 8, 'bin'), '11111111');
+    assert.equal(formatStimulusBits('xxxx1111', 8, 'hex'), '0xXF');
+    assert.equal(formatStimulusBits('11110000', 8, 'oct'), '0o360');
+
+    // Expected/assertion radices.
+    assert.deepEqual(parseExpectedSpec('255', 8, 'dec'), { bits: '11111111', mask: '11111111' });
+    assert.deepEqual(parseExpectedSpec('377', 9, 'oct'), { bits: '011111111', mask: '111111111' });
+    assert.deepEqual(parseExpectedSpec('0o10', 8, 'dec'), { bits: '00001000', mask: '11111111' });
+    assert.deepEqual(parseExpectedSpec('??', 8, 'dec'), { bits: '00000000', mask: '00000000' });
+    assert.equal(formatExpectedSpec(parseExpectedSpec('0f', 8, 'hex'), 8, 'bin'), '00001111');
+    assert.equal(formatExpectedSpec(parseExpectedSpec('0f', 8, 'hex'), 8, 'dec'), '15');
+    assert.equal(inferExpectedRadix('0o17', 8), 'oct');
+    assert.equal(inferExpectedRadix('0d9', 8), 'dec');
+    assert.equal(inferExpectedRadix('0101', 4), 'bin');
+    assert.equal(stimulusSignalRadix({ kind: 'sequence', step: 10, values: ['00001111'] }, 8), 'bin');
+    assert.equal(stimulusSignalRadix({ kind: 'sequence', step: 10, values: ['00001111'], radix: 'dec' }, 8), 'dec');
+
+    const radixStim = coerceStimulus({
+      expect: { sum: '255' },
+      expectRadix: { sum: 'dec', clk: 'hex' },
+      signals: {
+        a: { kind: 'sequence', step: 5, values: ['00001111'], radix: 'dec' },
+        clk: { kind: 'timeline', events: [{ time: 0, value: '0' }], radix: 'oct' },
+      },
+      assertions: [{ time: 5, signal: 'a', op: '==', value: '15', radix: 'dec' }],
+    }, 'adder', PORTS);
+    assert.equal(expectedRadixForStimulus(radixStim, 'sum', 8), 'dec');
+    assert.equal(radixStim.expectRadix?.clk, undefined);
+    assert.equal(radixStim.signals.a.kind === 'sequence' ? radixStim.signals.a.radix : undefined, 'dec');
+    assert.equal(radixStim.signals.clk.kind === 'timeline' ? radixStim.signals.clk.radix : undefined, 'oct');
+    assert.equal(radixStim.assertions?.[0]?.radix, 'dec');
+    assert.deepEqual(validateStimulus(radixStim, PORTS), []);
+    const decBad = defaultStimulus('adder', PORTS);
+    decBad.expect = { sum: '255' };
+    assert.ok(validateStimulus(decBad, PORTS).some(e => e.includes('期望值无效')));
+    const decGood = defaultStimulus('adder', PORTS);
+    decGood.expect = { sum: '255' };
+    decGood.expectRadix = { sum: 'dec' };
+    assert.deepEqual(validateStimulus(decGood, PORTS), []);
+    const decAssertion = defaultStimulus('adder', PORTS);
+    decAssertion.assertions = [{ time: 5, signal: 'a', op: '==', value: '10', radix: 'dec' }];
+    assert.deepEqual(validateStimulus(decAssertion, PORTS), []);
+    const decAssertionBad = defaultStimulus('adder', PORTS);
+    decAssertionBad.assertions = [{ time: 5, signal: 'a', op: '==', value: '255' }];
+    assert.ok(validateStimulus(decAssertionBad, PORTS).some(e => e.includes('断言') && e.includes('期望值无效')));
 
     const base = defaultStimulus('adder', PORTS);
     assert.deepEqual(base.expect, {});

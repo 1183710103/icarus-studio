@@ -35,12 +35,14 @@ import {
 } from './synthesis';
 import {
   coerceStimulus, compareOutputBits, defaultRandomSignal, defaultSequenceSignal, defaultStimulus,
-  findFreeTimelineTime, findSimSignalName, formatBitsDisplay, formatNs, formatStimulusBits,
-  generateTestbench, parseExpectedSpec, parseStimulusBits, parseStimulusMarker,
-  renderStimulusTimelineSvg, roundTime, sanitizeParameterOverrides, simTicksToNs, snapTimelineTime,
+  expectedRadixForStimulus, findFreeTimelineTime, findSimSignalName, formatBitsDisplay,
+  formatExpectedSpec, formatNs, formatStimulusBits, generateTestbench, parseExpectedSpec,
+  parseStimulusBits, parseStimulusMarker, renderStimulusTimelineSvg, roundTime,
+  sanitizeParameterOverrides, simTicksToNs, snapTimelineTime, stimulusSignalRadix,
   stimulusValueAtTime, timelineDragTargetTime, timelineNewEventValue, timelineSvgTimeFromClientX,
   TIMELINE_DRAG_COARSE_SNAP_NS, TIMELINE_DRAG_SNAP_NS, uniqueTbModuleName, validateStimulus,
-  type Stimulus, type StimulusAssertion, type StimulusCheckpoint,
+  type ExpectedRadix, type Stimulus, type StimulusAssertion, type StimulusCheckpoint,
+  type StimulusRadix,
 } from './stimulus';
 import {
   autosaveEntries, createAutosaveStore, normalizeAutosaveStore, remapAutosaveStore,
@@ -464,6 +466,7 @@ interface StimAssertionResult {
 const stimCheckResults = new Map<string, StimCheckResult>();
 const stimAssertionResults = new Map<string, StimAssertionResult>();
 let stimCheckpointDraft: StimulusCheckpoint[] = [];
+let stimCheckpointRadixDraft: Record<string, StimulusRadix> = {};
 let stimAssertionDraft: StimulusAssertion[] = [];
 let regressionResult: RegressionResult | null = null;
 let regressionBusy = false;
@@ -6615,6 +6618,7 @@ function resetStimulusState(): void {
   stimCheckResults.clear();
   stimAssertionResults.clear();
   stimCheckpointDraft = [];
+  stimCheckpointRadixDraft = {};
   stimAssertionDraft = [];
   stimTimelineDrag = null;
   stimCheckRunning = false;
@@ -6781,7 +6785,9 @@ function stimSummaryForPort(port: PortInfo): string {
     if (!raw && !checkpointCount) return `断言 ${assertionCount} 个`;
     if (!raw) return `检查点 ${checkpointCount} 个`;
     try {
-      const spec = parseExpectedSpec(raw, port.width);
+      const spec = parseExpectedSpec(raw, port.width, expectedRadixForStimulus(stimModel!, port.name, port.width));
+      const chosen = stimModel?.expectRadix?.[port.name];
+      if (chosen) return `期望 ${formatExpectedSpec(spec, port.width, chosen)}`;
       return `期望 ${formatBitsDisplay(spec.bits)}`;
     } catch {
       return '期望值无效';
@@ -6795,7 +6801,7 @@ function stimSummaryForPort(port: PortInfo): string {
   if (signal.kind === 'sequence') return `序列 ${signal.values.length}值/${formatNs(signal.step)}ns`;
   if (signal.events.length <= 1) {
     const value = signal.events[0]?.value ?? '';
-    return `常量 ${value ? formatStimulusBits(value, port.width, port.width >= 16) : '—'}`;
+    return `常量 ${value ? formatStimulusBits(value, port.width, stimulusSignalRadix(signal, port.width)) : '—'}`;
   }
   return `时间线 ${signal.events.length} 个事件`;
 }
@@ -7161,6 +7167,41 @@ async function depositStimulusToPausedSim(): Promise<void> {
   }
 }
 
+type RadixChoice = 'auto' | StimulusRadix;
+const STIM_RADIX_LABELS: Record<StimulusRadix, string> = {
+  bin: '二进制', hex: '十六进制', oct: '八进制', dec: '十进制',
+};
+
+function stimRadixLabel(radix: RadixChoice): string {
+  return radix === 'auto' ? '自动解析' : STIM_RADIX_LABELS[radix];
+}
+
+function stimRadixPlaceholder(radix: RadixChoice): string {
+  if (radix === 'bin') return '例如 0101…（0/1/x/z）';
+  if (radix === 'hex') return '例如 0x69c4…（可省 0x）';
+  if (radix === 'oct') return '例如 0o1234…（可省 0o）';
+  if (radix === 'dec') return '例如 1234（或 0d1234）';
+  return '例如 0x69c4… / 0b1010… / 1234';
+}
+
+function createStimRadixSelect(
+  choices: RadixChoice[],
+  value: RadixChoice,
+  onChange: (next: RadixChoice) => void,
+): HTMLSelectElement {
+  const select = document.createElement('select');
+  select.className = 'select stim-radix-select';
+  for (const choice of choices) {
+    const opt = document.createElement('option');
+    opt.value = choice;
+    opt.textContent = stimRadixLabel(choice);
+    select.append(opt);
+  }
+  select.value = value;
+  select.onchange = () => onChange(select.value as RadixChoice);
+  return select;
+}
+
 function renderStimEditor(): void {
   const container = $('stim-editor');
   container.innerHTML = '';
@@ -7190,14 +7231,15 @@ function renderStimEditor(): void {
     validation.hidden = true;
     container.append(validation);
     const row = el('div', 'stim-form-row');
+    const effectiveRadix: RadixChoice = stimModel.expectRadix?.[port.name] ?? 'auto';
     const field = el('label', 'stim-field');
-    field.append(el('span', '', '结束时间期望值（HEX 或 BIN，可空）'));
+    field.append(el('span', '', '结束时间期望值（可空）'));
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'text-input mono stim-expect-input';
     input.spellcheck = false;
     input.autocomplete = 'off';
-    input.placeholder = '例如 0x69c4… 或 0b1010…（x/?: 忽略位）';
+    input.placeholder = stimRadixPlaceholder(effectiveRadix);
     input.value = stimModel.expect?.[port.name] ?? '';
     input.addEventListener('input', () => {
       if (!stimModel) return;
@@ -7210,8 +7252,39 @@ function renderStimEditor(): void {
     });
     field.append(input);
     row.append(field);
+    const radixField = el('label', 'stim-field');
+    radixField.append(el('span', '', '输出进制'));
+    const radixSelect = createStimRadixSelect(['auto', 'bin', 'hex', 'oct', 'dec'], effectiveRadix, next => {
+      if (!stimModel) return;
+      const model = stimModel;
+      const rawBefore = model.expect?.[port.name]?.trim() ?? '';
+      const oldRadix = expectedRadixForStimulus(model, port.name, port.width) as ExpectedRadix;
+      if (next === 'auto') {
+        if (model.expectRadix) {
+          delete model.expectRadix[port.name];
+          if (!Object.keys(model.expectRadix).length) delete model.expectRadix;
+        }
+      } else {
+        if (!model.expectRadix) model.expectRadix = {};
+        model.expectRadix[port.name] = next;
+        if (rawBefore) {
+          try {
+            const spec = parseExpectedSpec(rawBefore, port.width, oldRadix);
+            const formatted = formatExpectedSpec(spec, port.width, next);
+            if (!model.expect) model.expect = {};
+            model.expect[port.name] = formatted;
+          } catch { /* keep raw so the user can fix it */ }
+        }
+      }
+      stimCheckResults.delete(port.name);
+      markStimChanged();
+      renderStimEditor();
+    });
+    radixSelect.id = 'stim-output-radix';
+    radixField.append(radixSelect);
+    row.append(radixField);
     container.append(row);
-    container.append(el('div', 'stim-hint', '不带前缀默认按十六进制解析；纯 0/1 且长度等于位宽时按二进制解析；也可显式使用 0x / 0b 前缀。二进制中的 x/z/? 或十六进制中的 x/? 表示忽略对应位；左侧摘要、下方结果与批量回归会汇总结束时间和全部检查点的比较结果。'));
+    container.append(el('div', 'stim-hint', `当前按「${stimRadixLabel(stimModel.expectRadix?.[port.name] ?? 'auto')}」解析输入；0x / 0b / 0o / 0d 前缀始终优先于所选进制。二进制 x/z/?、十六进制或八进制 x/? 表示忽略对应位，十进制可输入 x 表示全部忽略；切换进制会转换已填写的值。左侧摘要、下方结果与批量回归会汇总结束时间和全部检查点的比较结果。`));
     const check = stimCheckResults.get(port.name);
     if (check) {
       const box = el('div', `stim-check-result ${check.ok ? 'ok' : 'fail'}`);
@@ -7270,20 +7343,43 @@ function renderStimEditor(): void {
   typeSelect.value = signal.kind;
   typeSelect.onchange = () => {
     if (!stimModel) return;
+    const previous = stimModel.signals[port.name];
+    const priorRadix = previous && (previous.kind === 'timeline' || previous.kind === 'sequence') ? previous.radix : undefined;
     if (typeSelect.value === 'clock') {
       stimModel.signals[port.name] = { kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' };
     } else if (typeSelect.value === 'random') {
       stimModel.signals[port.name] = defaultRandomSignal();
     } else if (typeSelect.value === 'sequence') {
-      stimModel.signals[port.name] = defaultSequenceSignal(port.width);
+      const next = defaultSequenceSignal(port.width);
+      if (priorRadix) next.radix = priorRadix;
+      stimModel.signals[port.name] = next;
     } else {
-      stimModel.signals[port.name] = { kind: 'timeline', events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
+      stimModel.signals[port.name] = {
+        kind: 'timeline',
+        events: [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }],
+        ...(priorRadix ? { radix: priorRadix } : {}),
+      };
     }
     renderStimEditor();
     markStimChanged();
   };
   typeField.append(typeSelect);
   typeRow.append(typeField);
+  if (signal.kind === 'timeline' || signal.kind === 'sequence') {
+    const radixField = el('label', 'stim-field');
+    radixField.append(el('span', '', '数值进制'));
+    const radixSelect = createStimRadixSelect(['bin', 'hex', 'oct', 'dec'], stimulusSignalRadix(signal, port.width), next => {
+      if (!stimModel || next === 'auto') return;
+      const s = stimModel.signals[port.name];
+      if (!s || (s.kind !== 'timeline' && s.kind !== 'sequence')) return;
+      s.radix = next;
+      renderStimEditor();
+      markStimChanged();
+    });
+    radixSelect.id = 'stim-input-radix';
+    radixField.append(radixSelect);
+    typeRow.append(radixField);
+  }
   container.append(typeRow);
 
   const validation = el('div', 'stim-validation');
@@ -7391,7 +7487,7 @@ function renderStimEditor(): void {
     container.append(row);
     container.append(el('div', 'stim-hint', '随机信号由生成的 testbench 用 Verilog-2005 $random(seed) 按固定种子与更新间隔产生确定性伪随机值（可复现）：均匀随机每步产生新值，随机翻转每步按随机掩码翻转当前值；仿真在结束时间停止。'));
   } else if (signal.kind === 'sequence') {
-    const useHex = port.width >= 16;
+    const radix = stimulusSignalRadix(signal, port.width);
     const row = el('div', 'stim-form-row');
     row.append(stimNumberField('步长 (ns)', signal.step, 0.001, 0.001, value => {
       if (!stimModel) return;
@@ -7414,11 +7510,11 @@ function renderStimEditor(): void {
       markStimChanged();
     };
     toolbar.append(addValueBtn);
-    toolbar.append(el('span', 'stim-hint', `按步长 ${formatNs(signal.step)} ns 循环输出以下值；支持 x/z，${useHex ? '长位宽使用十六进制输入（0b 前缀按二进制）' : `值长度 ${port.width}，字符 0/1/x/z（也支持 0x 十六进制）`}`));
+    toolbar.append(el('span', 'stim-hint', `按步长 ${formatNs(signal.step)} ns 循环输出以下值；当前按${stimRadixLabel(radix)}输入（${port.width} 位），0x/0b/0o/0d 前缀始终优先，支持 x/z`));
     container.append(toolbar);
     const table = el('div', 'stim-events');
     const header = el('div', 'stim-events-header');
-    header.append(el('span', 'c-time', '序号'), el('span', 'c-value', useHex ? '值（十六进制）' : '值（二进制）'), el('span', 'c-act', ''));
+    header.append(el('span', 'c-time', '序号'), el('span', 'c-value', `值（${stimRadixLabel(radix)}）`), el('span', 'c-act', ''));
     table.append(header);
     signal.values.forEach((value, index) => {
       const valueRow = el('div', 'stim-event-row');
@@ -7429,14 +7525,14 @@ function renderStimEditor(): void {
       valueInput.className = 'text-input mono c-value';
       valueInput.spellcheck = false;
       valueInput.autocomplete = 'off';
-      valueInput.value = formatStimulusBits(value, port.width, useHex);
-      valueInput.placeholder = useHex ? '0x...' : '0101...';
+      valueInput.value = formatStimulusBits(value, port.width, radix);
+      valueInput.placeholder = stimRadixPlaceholder(radix);
       valueInput.addEventListener('input', () => {
         if (!stimModel) return;
         const s = stimModel.signals[port.name];
         if (s?.kind !== 'sequence') return;
         try {
-          s.values[index] = parseStimulusBits(valueInput.value, port.width, useHex);
+          s.values[index] = parseStimulusBits(valueInput.value, port.width, radix);
           clearStimEditorError();
           markStimChanged();
         } catch (error) {
@@ -7485,15 +7581,13 @@ function renderStimEditor(): void {
       markStimChanged();
     };
     toolbar.append(sortBtn);
-    const useHex = port.width >= 16;
-    toolbar.append(el('span', 'stim-hint', useHex
-      ? `必须包含时间 0 的初始事件；长位宽值使用十六进制输入（${port.width} 位，可省略 0x；0b 前缀按二进制）`
-      : `必须包含时间 0 的初始事件；值长度 ${port.width}，字符 0/1/x/z（也支持 0x 十六进制）`));
+    const radix = stimulusSignalRadix(signal, port.width);
+    toolbar.append(el('span', 'stim-hint', `必须包含时间 0 的初始事件；当前按${stimRadixLabel(radix)}输入（${port.width} 位），0x/0b/0o/0d 前缀始终优先，支持 x/z`));
     container.append(toolbar);
 
     const table = el('div', 'stim-events');
     const header = el('div', 'stim-events-header');
-    header.append(el('span', 'c-time', '时间 (ns)'), el('span', 'c-value', useHex ? '值（十六进制）' : '值（二进制）'), el('span', 'c-act', ''));
+    header.append(el('span', 'c-time', '时间 (ns)'), el('span', 'c-value', `值（${stimRadixLabel(radix)}）`), el('span', 'c-act', ''));
     table.append(header);
     signal.events.forEach((event, index) => {
       const row = el('div', 'stim-event-row');
@@ -7521,8 +7615,8 @@ function renderStimEditor(): void {
       valueInput.className = 'text-input mono c-value';
       valueInput.spellcheck = false;
       valueInput.autocomplete = 'off';
-      valueInput.value = formatStimulusBits(event.value, port.width, useHex);
-      valueInput.placeholder = useHex ? '0x...' : '0101...';
+      valueInput.value = formatStimulusBits(event.value, port.width, radix);
+      valueInput.placeholder = stimRadixPlaceholder(radix);
       valueInput.addEventListener('input', () => {
         if (!stimModel) return;
         const s = stimModel.signals[port.name];
@@ -7530,7 +7624,7 @@ function renderStimEditor(): void {
         const target = s.events[index];
         if (!target) return;
         try {
-          target.value = parseStimulusBits(valueInput.value, port.width, useHex);
+          target.value = parseStimulusBits(valueInput.value, port.width, radix);
           clearStimEditorError();
           markStimChanged();
         } catch (error) {
@@ -7702,7 +7796,7 @@ function handleStimCheckLine(line: string): void {
   if (marker.kind === 'exp') {
     const raw = stimModel?.expect?.[marker.port]?.trim() ?? '';
     let spec: { bits: string; mask: string } | null = null;
-    try { spec = parseExpectedSpec(raw, port.width); } catch { spec = null; }
+    try { spec = parseExpectedSpec(raw, port.width, expectedRadixForStimulus(stimModel!, port.name, port.width)); } catch { spec = null; }
     const actualRaw = marker.actual ?? '';
     if (marker.status === 'PASS') {
       if (spec) {
@@ -7746,7 +7840,7 @@ function handleStimCheckLine(line: string): void {
   const checkpoint = (stimModel?.checks ?? []).find(check => roundTime(check.time) === time);
   const raw = checkpoint?.expect?.[marker.port]?.trim() ?? '';
   let spec: { bits: string; mask: string } | null = null;
-  try { if (raw) spec = parseExpectedSpec(raw, port.width); } catch { spec = null; }
+  try { if (raw) spec = parseExpectedSpec(raw, port.width, stimModel ? expectedRadixForStimulus(stimModel, port.name, port.width) : 'auto'); } catch { spec = null; }
   const expectedBits = spec?.bits ?? marker.expected ?? '';
   const maskBits = spec?.mask ?? '1'.repeat(port.width);
   const actualRaw = marker.actual ?? '';
@@ -7792,7 +7886,7 @@ function finishStimulusChecks(): void {
         let expectedBits = '';
         let maskBits = '1'.repeat(port.width);
         try {
-          const spec = parseExpectedSpec(rawFinal, port.width);
+          const spec = parseExpectedSpec(rawFinal, port.width, expectedRadixForStimulus(stimModel, port.name, port.width));
           expectedBits = spec.bits;
           maskBits = spec.mask;
         } catch { /* validation handles */ }
@@ -7816,7 +7910,7 @@ function finishStimulusChecks(): void {
       let expectedBits = '';
       let maskBits = '1'.repeat(port.width);
       try {
-        const spec = parseExpectedSpec(rawCheck, port.width);
+        const spec = parseExpectedSpec(rawCheck, port.width, expectedRadixForStimulus(stimModel, port.name, port.width));
         expectedBits = spec.bits;
         maskBits = spec.mask;
       } catch { /* validation handles */ }
@@ -7839,7 +7933,7 @@ function finishStimulusChecks(): void {
     const port = stimPorts.find(p => p.name === assertion.signal);
     let expectedBits = '';
     if (port) {
-      try { expectedBits = parseExpectedSpec(assertion.value, port.width).bits; } catch { expectedBits = ''; }
+      try { expectedBits = parseExpectedSpec(assertion.value, port.width, assertion.radix ?? expectedRadixForStimulus(stimModel, port.name, port.width)).bits; } catch { expectedBits = ''; }
     }
     stimAssertionResults.set(key, {
       time,
@@ -8237,15 +8331,34 @@ function renderCheckpointDialogRows(): void {
     const portsBox = el('div', 'checkpoint-ports');
     if (!outputs.length) portsBox.append(el('span', 'panel-hint', '当前顶层没有输出端口'));
     for (const port of outputs) {
-      const cell = el('label', 'checkpoint-port');
+      const cell = el('div', 'checkpoint-port');
       const caption = port.width > 1 ? `${port.name} [${port.msb}:${port.lsb}]` : port.name;
-      cell.append(el('span', 'checkpoint-port-name', caption));
+      const portHead = el('div', 'checkpoint-port-head');
+      portHead.append(el('span', 'checkpoint-port-name', caption));
+      const currentRadix: RadixChoice = stimCheckpointRadixDraft[port.name] ?? 'auto';
+      const radixSelect = createStimRadixSelect(['auto', 'bin', 'hex', 'oct', 'dec'], currentRadix, next => {
+        if (!stimModel) return;
+        for (const check of stimCheckpointDraft) {
+          const raw = check.expect[port.name];
+          if (!raw) continue;
+          try {
+            const spec = parseExpectedSpec(raw, port.width, currentRadix);
+            if (next === 'auto') check.expect[port.name] = raw;
+            else check.expect[port.name] = formatExpectedSpec(spec, port.width, next);
+          } catch { /* keep raw */ }
+        }
+        if (next === 'auto') delete stimCheckpointRadixDraft[port.name];
+        else stimCheckpointRadixDraft[port.name] = next;
+        renderCheckpointDialogRows();
+      });
+      portHead.append(radixSelect);
+      cell.append(portHead);
       const input = document.createElement('input');
       input.type = 'text';
       input.className = 'text-input mono';
       input.spellcheck = false;
       input.autocomplete = 'off';
-      input.placeholder = '留空不检查';
+      input.placeholder = `留空不检查 · ${stimRadixLabel(currentRadix)}`;
       input.value = checkpoint.expect[port.name] ?? '';
       input.addEventListener('input', () => {
         const value = input.value.trim();
@@ -8270,6 +8383,7 @@ function openStimCheckpointsDialog(): void {
     time: checkpoint.time,
     expect: { ...checkpoint.expect },
   }));
+  stimCheckpointRadixDraft = { ...(stimModel.expectRadix ?? {}) };
   $('checkpoint-error').textContent = '';
   renderCheckpointDialogRows();
   $dialog('checkpoint-dialog').showModal();
@@ -8298,6 +8412,9 @@ function saveStimCheckpointsDialog(event: Event): void {
     expect: { ...checkpoint.expect },
   }));
   const candidate: Stimulus = { ...stimModel, checks };
+  const radixEntries = Object.entries(stimCheckpointRadixDraft);
+  if (radixEntries.length) candidate.expectRadix = { ...stimCheckpointRadixDraft };
+  else delete candidate.expectRadix;
   const errors = validateStimulus(candidate, stimPorts).filter(error => error.includes('检查点'));
   if (errors.length) {
     $('checkpoint-error').textContent = errors.join('；');
@@ -8305,6 +8422,8 @@ function saveStimCheckpointsDialog(event: Event): void {
   }
   if (checks.length) stimModel.checks = checks;
   else delete stimModel.checks;
+  if (radixEntries.length) stimModel.expectRadix = { ...stimCheckpointRadixDraft };
+  else delete stimModel.expectRadix;
   $dialog('checkpoint-dialog').close();
   markStimChanged();
   updateStimControls();
@@ -8375,14 +8494,35 @@ function renderAssertionDialogRows(): void {
     };
     head.append(remove);
     row.append(head);
-    const valueLabel = el('label', 'checkpoint-time assertion-value');
-    valueLabel.append(el('span', '', '期望值（HEX/BIN，可含 x/z/? 通配）'));
+    const valueLabel = el('div', 'assertion-value');
+    const valueHead = el('div', 'assertion-value-head');
+    valueHead.append(el('span', '', '期望值（可含 x/z/? 通配）'));
+    const currentRadix: RadixChoice = assertion.radix ?? 'auto';
+    const radixSelect = createStimRadixSelect(['auto', 'bin', 'hex', 'oct', 'dec'], currentRadix, next => {
+      const targetPort = ports.find(port => port.name === assertion.signal);
+      const oldRadix: ExpectedRadix = assertion.radix
+        ?? (stimModel && targetPort ? expectedRadixForStimulus(stimModel, assertion.signal, targetPort.width) : 'auto');
+      if (next === 'auto') {
+        delete assertion.radix;
+      } else {
+        if (targetPort && assertion.value.trim()) {
+          try {
+            const spec = parseExpectedSpec(assertion.value, targetPort.width, oldRadix);
+            assertion.value = formatExpectedSpec(spec, targetPort.width, next);
+          } catch { /* keep raw */ }
+        }
+        assertion.radix = next;
+      }
+      renderAssertionDialogRows();
+    });
+    valueHead.append(radixSelect);
+    valueLabel.append(valueHead);
     const valueInput = document.createElement('input');
     valueInput.type = 'text';
     valueInput.className = 'text-input mono';
     valueInput.spellcheck = false;
     valueInput.autocomplete = 'off';
-    valueInput.placeholder = '例如 0x1f、0b101? 或 10';
+    valueInput.placeholder = stimRadixPlaceholder(currentRadix);
     valueInput.value = assertion.value;
     valueInput.addEventListener('input', () => { assertion.value = valueInput.value; });
     valueLabel.append(valueInput);
@@ -8443,6 +8583,7 @@ function saveStimAssertionsDialog(event: Event): void {
     signal: assertion.signal,
     op: assertion.op,
     value: assertion.value.trim(),
+    ...(assertion.radix ? { radix: assertion.radix } : {}),
   }));
   const candidate: Stimulus = { ...stimModel, assertions };
   const errors = validateStimulus(candidate, stimPorts).filter(error => error.includes('断言'));
