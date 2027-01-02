@@ -52,6 +52,8 @@ import {
   LARGE_SCOPE_RENDER_LIMIT, QIS_MAX_BITS, QIS_MAX_PARTS, qisInteractivePolicy, shouldDeferScopeRender,
 } from '../src/app/netlist-scale';
 import type { PortInfo } from '../src/app/protocol';
+import { extractFsms, extractFsmsFromFiles } from '../src/app/fsm';
+import { renderFsmDiagram } from '../src/app/fsm-view';
 import {
   findFreeTimelineTime, findSimSignalName, simTicksToNs, snapTimelineTime, stimulusValueAtTime,
   timelineNewEventValue, timelineSvgTimeFromClientX, timelineSvgXForTime,
@@ -1606,6 +1608,244 @@ endmodule
     // Comment/directive lines never open blocks.
     for (const line of [1, 2, 3, 4, 10, 11]) {
       assert.equal(ranges.some(r => r.start === line), false, `line ${line}`);
+    }
+  });
+
+  await test('FSM extraction: parameterized states, two-process case, hex/bin encodings, outputs and self-loops', () => {
+    const source = `module traffic #(parameter W = 2) (
+  input clk,
+  input rst_n,
+  input go,
+  input [1:0] mode,
+  output reg [1:0] lamp
+);
+  localparam [1:0] IDLE = 2'd0,
+                   GREEN = 2'b01,
+                   YELLOW = 2'h2,
+                   RED = 2'd3;
+  reg [1:0] state, next_state;
+  reg [7:0] count;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) state <= IDLE;
+    else state <= next_state;
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n) count <= 8'd0;
+    else count <= count + 1;
+  end
+
+  always @(*) begin
+    next_state = state;
+    lamp = 2'b00;
+    case (state)
+      IDLE: begin
+        lamp = 2'b01;
+        if (go) next_state = GREEN;
+        else next_state = IDLE;
+      end
+      GREEN: begin
+        lamp = 2'b10;
+        case (mode)
+          2'b00: next_state = GREEN;
+          2'b01: next_state = YELLOW;
+          default: next_state = RED;
+        endcase
+      end
+      YELLOW: next_state = RED;
+      RED: next_state = IDLE;
+      default: next_state = IDLE;
+    endcase
+  end
+endmodule`;
+    const lineOf = (needle: string) => source.slice(0, source.indexOf(needle)).split('\n').length;
+    const result = extractFsms(source, 'traffic.v');
+    assert.equal(result.machines.length, 1);
+    const machine = result.machines[0];
+    assert.equal(machine.name, 'traffic.state');
+    assert.equal(machine.moduleName, 'traffic');
+    assert.equal(machine.file, 'traffic.v');
+    assert.equal(machine.stateRegister, 'state');
+    assert.equal(machine.stateWidth, 2);
+    assert.equal(machine.resetState, 'IDLE');
+    assert.equal(machine.line, lineOf('reg [1:0] state'));
+    assert.deepEqual(machine.states.map(s => s.name), ['IDLE', 'GREEN', 'YELLOW', 'RED']);
+    assert.deepEqual(machine.states.map(s => s.encoding), ["2'd0", "2'b01", "2'h2", "2'd3"]);
+    assert.deepEqual(machine.states.map(s => s.value), ['00', '01', '10', '11']);
+    assert.deepEqual(machine.states.map(s => s.reset), [true, false, false, false]);
+    assert.equal(machine.warnings.length, 0);
+
+    const idle = machine.states[0];
+    assert.deepEqual(idle.outputs, ["lamp = 2'b01"]);
+    const idleGo = idle.transitions.find(t => t.to === 'GREEN')!;
+    assert.equal(idleGo.condition, 'go');
+    assert.equal(idleGo.sourceLine, lineOf('if (go) next_state = GREEN'));
+    assert.deepEqual(idleGo.outputs, ["lamp = 2'b01"]);
+    const idleHold = idle.transitions.find(t => t.to === 'IDLE')!;
+    assert.equal(idleHold.condition, '!go');
+
+    const green = machine.states[1];
+    assert.ok(green.transitions.some(t => t.to === 'GREEN' && t.condition === "mode == 2'b00"));
+    assert.ok(green.transitions.some(t => t.to === 'YELLOW' && t.condition === "mode == 2'b01"));
+    assert.ok(green.transitions.some(t => t.to === 'RED' && t.condition === 'default'));
+    assert.deepEqual(green.outputs, ["lamp = 2'b10"]);
+    const yellow = machine.states[2];
+    assert.deepEqual(yellow.transitions.map(t => [t.to, t.condition]), [['RED', '']]);
+    const red = machine.states[3];
+    assert.deepEqual(red.transitions.map(t => [t.to, t.condition]), [['IDLE', '']]);
+  });
+
+  await test('FSM extraction: if/else style machine, reset branch and multiple FSMs per file/project', () => {
+    const source = `module lock #(parameter WIDTH = 2) (
+  input clk, reset, code_ok, ack,
+  input [1:0] tries
+);
+  localparam S_LOCKED = 2'b00;
+  localparam S_OPEN = 2'h1;
+  localparam S_ALARM = 2'd2;
+  reg [1:0] st;
+  always @(posedge clk or posedge reset) begin
+    if (reset) st <= S_LOCKED;
+    else if (st == S_LOCKED) begin
+      if (code_ok) st <= S_OPEN;
+      else if (tries == 2'd3) st <= S_ALARM;
+    end else if (st == S_OPEN) begin
+      st <= S_LOCKED;
+    end else if (st == S_ALARM) begin
+      if (ack) st <= S_LOCKED;
+    end
+  end
+endmodule
+module blink(input clk, input rst, output reg [1:0] light);
+  localparam [1:0] OFF = 2'b00, ON = 2'b01;
+  reg [1:0] cur;
+  always @(posedge clk) begin
+    if (rst) cur <= OFF;
+    else if (cur == OFF) cur <= ON;
+    else cur <= OFF;
+  end
+  always @(*) light = (cur == ON) ? 2'b11 : 2'b00;
+endmodule`;
+    const lineOf = (needle: string) => source.slice(0, source.indexOf(needle)).split('\n').length;
+    const result = extractFsms(source, 'locks.v');
+    assert.deepEqual(result.machines.map(m => m.name), ['lock.st', 'blink.cur']);
+    const lock = result.machines[0];
+    assert.equal(lock.stateWidth, 2);
+    assert.equal(lock.resetState, 'S_LOCKED');
+    assert.deepEqual(lock.states.map(s => s.name), ['S_LOCKED', 'S_OPEN', 'S_ALARM']);
+    assert.deepEqual(lock.states.map(s => s.encoding), ["2'b00", "2'h1", "2'd2"]);
+    const locked = lock.states[0];
+    const toOpen = locked.transitions.find(t => t.to === 'S_OPEN')!;
+    assert.equal(toOpen.condition, 'code_ok');
+    assert.equal(toOpen.sourceLine, lineOf('if (code_ok) st <= S_OPEN'));
+    const toAlarm = locked.transitions.find(t => t.to === 'S_ALARM')!;
+    assert.equal(toAlarm.condition, "!code_ok && tries == 2'd3");
+    assert.equal(lock.states[1].transitions.length, 1);
+    assert.equal(lock.states[1].transitions[0].to, 'S_LOCKED');
+    assert.equal(lock.states[1].transitions[0].condition, '');
+    assert.ok(lock.states[2].transitions.some(t => t.to === 'S_LOCKED' && t.condition === 'ack'));
+
+    const blink = result.machines[1];
+    assert.equal(blink.resetState, 'OFF');
+    assert.deepEqual(blink.states.map(s => s.name), ['OFF', 'ON']);
+    assert.deepEqual(blink.states[0].transitions.map(t => [t.to, t.condition]), [['ON', '']]);
+    assert.deepEqual(blink.states[1].transitions.map(t => [t.to, t.condition]), [['OFF', '']]);
+
+    const files = extractFsmsFromFiles([
+      { file: 'a.v', text: source.split('\nmodule blink')[0] },
+      { file: 'b.v', text: 'module blink' + source.split('\nmodule blink')[1] },
+    ]);
+    assert.deepEqual(files.machines.map(m => `${m.file}:${m.name}`), ['a.v:lock.st', 'b.v:blink.cur']);
+  });
+
+  await test('FSM extraction: wildcard casez, unknown state names and incomplete/malformed source tolerance', () => {
+    const casezSource = `module z(input clk, rst, input [1:0] sel);
+  localparam [1:0] A = 2'b00, B = 2'b01, C = 2'b10;
+  reg [1:0] state;
+  always @(posedge clk) begin
+    if (!rst) state <= A;
+    else casez (state)
+      2'b0?: state <= B;
+      C: state <= A;
+      default: state <= A;
+    endcase
+  end
+endmodule`;
+    const zr = extractFsms(casezSource, 'z.v');
+    assert.equal(zr.machines.length, 1);
+    const zm = zr.machines[0];
+    assert.deepEqual(zm.states.map(s => s.name), ['A', 'B', 'C']);
+    assert.ok(zm.states[0].transitions.some(t => t.to === 'B'), 'A matches 2\'b0?');
+    assert.ok(zm.states[1].transitions.some(t => t.to === 'B'), 'B matches 2\'b0?');
+    assert.ok(zm.states[2].transitions.some(t => t.to === 'A'), 'C explicit');
+
+    const unknownSource = `module u(input clk, rst); reg [1:0] state;
+  always @(posedge clk) begin
+    if (!rst) state <= S_IDLE;
+    else if (state == S_IDLE) state <= S_RUN;
+    else state <= S_IDLE;
+  end
+endmodule`;
+    const ur = extractFsms(unknownSource, 'u.v');
+    assert.equal(ur.machines.length, 1);
+    assert.deepEqual(ur.machines[0].states.map(s => s.name), ['S_IDLE', 'S_RUN']);
+    assert.ok(ur.machines[0].states.every(s => s.encoding === '?'));
+    assert.ok(ur.warnings.some(w => /未找到参数/.test(w)));
+
+    const broken = `\`timescale 1ns/1ps
+// comment with module fake endmodule
+module broken(input clk, rst);
+  localparam S0 = 2'b00;
+  reg [1:0] state;
+  always @(posedge clk) begin
+    if (!rst) state <= S0;
+    else begin
+      case (state)
+        2'b00: state <= 2'b01;
+        2'b01: state <= ???;
+        default: state <= state;
+`;
+    const br = extractFsms(broken, 'broken.v');
+    assert.equal(br.machines.length, 1);
+    assert.ok(br.machines[0].states.some(s => s.name === 'S0' && s.reset));
+    assert.ok(br.machines[0].states.some(s => s.name === '2\'b01'));
+    assert.ok(br.warnings.length > 0);
+    assert.deepEqual(extractFsms('', 'empty.v'), { machines: [], warnings: [] });
+    assert.doesNotThrow(() => extractFsms('module ; always @(posedge clk) if (', 'bad.v'));
+    assert.doesNotThrow(() => extractFsms('not verilog at all {{{ ))) endcase state <=', 'junk.v'));
+    assert.doesNotThrow(() => extractFsms('/* unterminated', 'comment.v'));
+  });
+
+  await test('FSM diagram rendering: auto layout, arrows, labels, reset marker and XML escaping', () => {
+    const source = `module d(input clk, rst, input [1:0] op);
+  localparam [1:0] S0 = 2'b00, S1 = 2'b01;
+  reg [1:0] state;
+  always @(posedge clk) begin
+    if (rst) state <= S0;
+    else case (state)
+      S0: if (op < 2'b10) state <= S1; else state <= S0;
+      S1: state <= S0;
+    endcase
+  end
+endmodule`;
+    const machine = extractFsms(source, 'd.v').machines[0];
+    const render = renderFsmDiagram(machine);
+    assert.equal(render.layout.nodes.length, 2);
+    assert.ok(render.layout.edges.length >= 3);
+    assert.ok(render.layout.edges.some(e => e.from === 'S0' && e.to === 'S1'));
+    assert.ok(render.layout.edges.some(e => e.selfLoop && e.from === 'S0'));
+    assert.ok(render.inner.includes('marker-end="url(#fsm-arrow)"'));
+    assert.ok(render.inner.includes('marker-end="url(#fsm-reset-arrow)"'));
+    assert.ok(render.inner.includes('fsm-node reset'));
+    assert.ok(render.inner.includes('>S0<'));
+    assert.ok(render.inner.includes('>S1<'));
+    assert.ok(render.inner.includes('复位'));
+    assert.ok(render.inner.includes('op &lt; 2&apos;b10') || render.inner.includes('op &lt; 2\'b10'));
+    assert.ok(render.width > 0 && render.height > 0);
+    for (const edge of render.layout.edges) {
+      assert.ok(Number.isFinite(edge.labelX) && Number.isFinite(edge.labelY));
+      assert.ok(edge.path.startsWith('M '));
     }
   });
 
