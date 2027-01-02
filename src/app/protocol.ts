@@ -282,6 +282,23 @@ export interface SignalResult {
   error?: string;
 }
 
+export interface CreateProjectRequest {
+  directory: string;
+  name?: string;
+  template?: string;
+  top?: string;
+  force?: boolean;
+}
+
+export interface CreateProjectResponse {
+  ok: boolean;
+  project?: ProjectData;
+  /** True when the target directory is non-empty and needs explicit confirmation. */
+  needsConfirm?: boolean;
+  error?: string;
+  existing?: string[];
+}
+
 /** API exposed on window.ivstudio by the preload script. */
 export interface IpcApi {
   appInfo(): Promise<AppInfo>;
@@ -290,12 +307,15 @@ export interface IpcApi {
   openProject(path: string): Promise<ProjectData>;
   lastProject(): Promise<ProjectData | null>;
   refreshProject(): Promise<ProjectData>;
+  selectProjectDirectory(): Promise<string | null>;
+  createProject(req: CreateProjectRequest): Promise<CreateProjectResponse>;
   readFile(relPath: string): Promise<string>;
   readFileOptional(relPath: string): Promise<string | null>;
   writeFile(relPath: string, text: string): Promise<void>;
   saveConfig(config: ProjectConfig): Promise<ProjectData>;
   createFile(relPath: string, text?: string): Promise<ProjectData>;
   renamePath(oldRelPath: string, newRelPath: string): Promise<ProjectData>;
+  movePath(relPath: string, targetDir: string): Promise<ProjectData>;
   deletePath(relPath: string): Promise<ProjectData>;
   check(buffers: BufferInput[]): Promise<CompileResult>;
   startSim(req: StartSimRequest): Promise<StartSimResult>;

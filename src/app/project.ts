@@ -308,75 +308,220 @@ export async function createProjectFile(root: string, relPath: string, text = ''
 }
 
 function normalizeProjectRel(relPath: string): string {
-  const normalized = toPosix(relPath).replace(/^\.\//, '').replace(/^\/+/, '');
+  const normalized = toPosix(relPath).replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
   if (!normalized) throw new Error('路径不能为空');
   return normalized;
 }
 
-export async function renameProjectFile(root: string, oldInput: string, newInput: string): Promise<void> {
+function missingPathError(relPath: string): Error {
+  return new Error(isVerilogFile(relPath) ? `文件不存在：${relPath}` : `路径不存在：${relPath}`);
+}
+
+/**
+ * Ensure the nearest existing ancestor (or the directory itself) resolves
+ * inside the real project root, so symlinked parents cannot escape.
+ */
+async function assertPathInsideRealRoot(root: string, targetAbs: string, label: string): Promise<void> {
+  const rootReal = await fs.realpath(root);
+  let probe = targetAbs;
+  for (;;) {
+    try {
+      const real = await fs.realpath(probe);
+      const rel = path.relative(rootReal, real);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`路径超出项目目录：${label}`);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(probe);
+      if (parent === probe) throw new Error(`路径超出项目目录：${label}`);
+      probe = parent;
+    }
+  }
+}
+
+function remapConfigPath(rel: string, oldRel: string, newRel: string, isDir: boolean): string {
+  if (!isDir) return rel === oldRel ? newRel : rel;
+  if (rel === oldRel) return newRel;
+  if (rel.startsWith(`${oldRel}/`)) return newRel + rel.slice(oldRel.length);
+  return rel;
+}
+
+function removeConfigPath(rel: string, targetRel: string, isDir: boolean): string | null {
+  if (!isDir) return rel === targetRel ? null : rel;
+  if (rel === targetRel || rel.startsWith(`${targetRel}/`)) return null;
+  return rel;
+}
+
+/**
+ * Rewrite config.files / config.includes / debug.breakpoints after a file or
+ * directory path change. `mapRel` returns the new relative path or null to
+ * drop the reference.
+ */
+async function rewriteConfigReferences(
+  root: string,
+  mapRel: (rel: string) => string | null,
+): Promise<void> {
+  const configPath = path.join(root, CONFIG_FILE);
+  let raw: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    raw = parsed as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  let changed = false;
+  const mapNorm = (value: string): string | null => {
+    let rel = value;
+    try {
+      rel = normalizeProjectRel(value);
+    } catch {
+      return value;
+    }
+    return mapRel(rel);
+  };
+  for (const field of ['files', 'includes'] as const) {
+    if (!Array.isArray(raw[field])) continue;
+    const next: unknown[] = [];
+    let listChanged = false;
+    for (const item of raw[field] as unknown[]) {
+      if (typeof item !== 'string') { next.push(item); continue; }
+      const mapped = mapNorm(item);
+      if (mapped === null) { listChanged = true; continue; }
+      if (mapped !== item) listChanged = true;
+      next.push(mapped);
+    }
+    if (listChanged) {
+      raw[field] = next;
+      changed = true;
+    }
+  }
+  const debug = raw.debug && typeof raw.debug === 'object' && !Array.isArray(raw.debug)
+    ? raw.debug as Record<string, unknown>
+    : undefined;
+  if (debug && Array.isArray(debug.breakpoints)) {
+    const next: unknown[] = [];
+    let bpChanged = false;
+    for (const item of debug.breakpoints as unknown[]) {
+      if (!item || typeof item !== 'object') { next.push(item); continue; }
+      const bp = item as Record<string, unknown>;
+      if (typeof bp.file !== 'string') { next.push(item); continue; }
+      const mapped = mapNorm(bp.file);
+      if (mapped === null) { bpChanged = true; continue; }
+      if (mapped !== bp.file) {
+        next.push({ ...bp, file: mapped });
+        bpChanged = true;
+      } else {
+        next.push(item);
+      }
+    }
+    if (bpChanged) {
+      debug.breakpoints = next;
+      changed = true;
+    }
+  }
+  if (changed) await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+}
+
+/** Rename or move a Verilog file or directory inside the project. */
+export async function renameProjectPath(root: string, oldInput: string, newInput: string): Promise<void> {
   const oldRel = normalizeProjectRel(oldInput);
   const newRel = normalizeProjectRel(newInput);
-  if (!isVerilogFile(oldRel) || !isVerilogFile(newRel)) throw new Error('只能重命名 .v 或 .vh 文件');
+  if (oldRel === newRel) return;
   const oldAbs = safeResolve(root, oldRel);
   const newAbs = safeResolve(root, newRel);
-  if (oldAbs === newAbs) return;
-  const oldStat = await fs.stat(oldAbs).catch(() => null);
-  if (!oldStat || !oldStat.isFile()) throw new Error(`文件不存在：${oldRel}`);
-  const targetStat = await fs.stat(newAbs).catch(() => null);
-  if (targetStat) throw new Error(`目标文件已存在：${newRel}`);
+  const oldStat = await fs.lstat(oldAbs).catch(() => null);
+  if (!oldStat) throw missingPathError(oldRel);
+  if (oldStat.isSymbolicLink()) throw new Error(`不支持操作符号链接：${oldRel}`);
+  const isDir = oldStat.isDirectory();
+  if (!isDir && !oldStat.isFile()) throw new Error(`不支持的路径类型：${oldRel}`);
+  if (!isDir) {
+    if (!isVerilogFile(oldRel) || !isVerilogFile(newRel)) throw new Error('只能重命名 .v 或 .vh 文件');
+  } else {
+    if (newRel === oldRel || newRel.startsWith(`${oldRel}/`)) throw new Error('不能将目录移动到自身内部');
+    if (SKIP_DIRS.has(oldRel.split('/')[0]) || SKIP_DIRS.has(newRel.split('/')[0])) {
+      throw new Error(`不能重命名受保护的目录：${oldRel}`);
+    }
+  }
+  const targetStat = await fs.lstat(newAbs).catch(() => null);
+  if (targetStat) {
+    if (isDir) throw new Error(`目标目录已存在：${newRel}`);
+    throw new Error(`目标文件已存在：${newRel}`);
+  }
+  await assertPathInsideRealRoot(root, oldAbs, oldRel);
+  await assertPathInsideRealRoot(root, newAbs, newRel);
   await fs.mkdir(path.dirname(newAbs), { recursive: true });
   await fs.rename(oldAbs, newAbs);
-  // Keep explicit file order/config in sync when it referenced the old path.
-  const configPath = path.join(root, CONFIG_FILE);
-  try {
-    const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
-    let changed = false;
-    if (Array.isArray(raw.files)) {
-      raw.files = raw.files.map(item => {
-        if (typeof item !== 'string') return item;
-        if (normalizeProjectRel(item) === oldRel) { changed = true; return newRel; }
-        return item;
-      });
-    }
-    const debug = raw.debug && typeof raw.debug === 'object' ? raw.debug as Record<string, unknown> : undefined;
-    if (debug && Array.isArray(debug.breakpoints)) {
-      debug.breakpoints = debug.breakpoints.map(item => {
-        if (!item || typeof item !== 'object') return item;
-        const bp = item as Record<string, unknown>;
-        if (typeof bp.file === 'string' && normalizeProjectRel(bp.file) === oldRel) {
-          changed = true;
-          return { ...bp, file: newRel };
-        }
-        return item;
-      });
-    }
-    if (changed) await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
-  } catch { /* optional config update */ }
+  await rewriteConfigReferences(root, rel => remapConfigPath(rel, oldRel, newRel, isDir));
+}
+
+/** Move a file or directory into another project directory ('' means project root). */
+export async function moveProjectPath(root: string, oldInput: string, targetDirInput: string): Promise<string> {
+  const oldRel = normalizeProjectRel(oldInput);
+  const targetDir = targetDirInput.trim() ? normalizeProjectRel(targetDirInput) : '';
+  const oldAbs = safeResolve(root, oldRel);
+  const oldStat = await fs.lstat(oldAbs).catch(() => null);
+  if (!oldStat) throw missingPathError(oldRel);
+  if (oldStat.isSymbolicLink()) throw new Error(`不支持操作符号链接：${oldRel}`);
+  const isDir = oldStat.isDirectory();
+  const targetAbs = targetDir ? safeResolve(root, targetDir) : root;
+  const targetStat = await fs.lstat(targetAbs).catch(() => null);
+  if (!targetStat || !targetStat.isDirectory()) throw new Error(`目标目录不存在：${targetDir || '.'}`);
+  if (targetStat.isSymbolicLink()) throw new Error(`不支持移动到符号链接目录：${targetDir}`);
+  await assertPathInsideRealRoot(root, targetAbs, targetDir || '.');
+  if (isDir && targetDir && (targetDir === oldRel || targetDir.startsWith(`${oldRel}/`))) {
+    throw new Error('不能将目录移动到自身内部');
+  }
+  const newRel = targetDir ? `${targetDir}/${path.posix.basename(oldRel)}` : path.posix.basename(oldRel);
+  if (newRel === oldRel) return newRel;
+  await renameProjectPath(root, oldRel, newRel);
+  return newRel;
+}
+
+/** Delete a Verilog file or a project directory recursively. */
+export async function deleteProjectPath(root: string, input: string): Promise<void> {
+  const rel = normalizeProjectRel(input);
+  const abs = safeResolve(root, rel);
+  const st = await fs.lstat(abs).catch(() => null);
+  if (!st) throw missingPathError(rel);
+  if (st.isSymbolicLink()) throw new Error(`不支持删除符号链接：${rel}`);
+  await assertPathInsideRealRoot(root, abs, rel);
+  if (st.isFile()) {
+    if (!isVerilogFile(rel)) throw new Error('只能删除 .v 或 .vh 文件');
+    await fs.unlink(abs);
+    await rewriteConfigReferences(root, item => removeConfigPath(item, rel, false));
+    return;
+  }
+  if (!st.isDirectory()) throw new Error(`不支持的路径类型：${rel}`);
+  if (SKIP_DIRS.has(rel.split('/')[0])) throw new Error(`拒绝删除受保护的目录：${rel}`);
+  await fs.rm(abs, { recursive: true, force: false });
+  await rewriteConfigReferences(root, item => removeConfigPath(item, rel, true));
+}
+
+export async function renameProjectFile(root: string, oldInput: string, newInput: string): Promise<void> {
+  const oldRel = normalizeProjectRel(oldInput);
+  if (!isVerilogFile(oldRel)) throw new Error('只能重命名 .v 或 .vh 文件');
+  const oldAbs = safeResolve(root, oldRel);
+  const st = await fs.lstat(oldAbs).catch(() => null);
+  if (!st || !st.isFile()) throw new Error(`文件不存在：${oldRel}`);
+  await renameProjectPath(root, oldRel, newInput);
 }
 
 export async function deleteProjectFile(root: string, input: string): Promise<void> {
   const rel = normalizeProjectRel(input);
   if (!isVerilogFile(rel)) throw new Error('只能删除 .v 或 .vh 文件');
   const abs = safeResolve(root, rel);
-  const st = await fs.stat(abs).catch(() => null);
+  const st = await fs.lstat(abs).catch(() => null);
   if (!st || !st.isFile()) throw new Error(`文件不存在：${rel}`);
-  await fs.unlink(abs);
-  const configPath = path.join(root, CONFIG_FILE);
-  try {
-    const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
-    const debug = raw.debug && typeof raw.debug === 'object' ? raw.debug as Record<string, unknown> : undefined;
-    if (debug && Array.isArray(debug.breakpoints)) {
-      const next = debug.breakpoints.filter(item => {
-        if (!item || typeof item !== 'object') return false;
-        const bp = item as Record<string, unknown>;
-        return !(typeof bp.file === 'string' && normalizeProjectRel(bp.file) === rel);
-      });
-      if (next.length !== debug.breakpoints.length) {
-        debug.breakpoints = next;
-        await fs.writeFile(configPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
-      }
-    }
-  } catch { /* optional config update */ }
+  await deleteProjectPath(root, rel);
+}
+
+export async function deleteProjectDirectory(root: string, input: string): Promise<void> {
+  const rel = normalizeProjectRel(input);
+  const abs = safeResolve(root, rel);
+  const st = await fs.lstat(abs).catch(() => null);
+  if (!st || !st.isDirectory()) throw new Error(`目录不存在：${rel}`);
+  await deleteProjectPath(root, rel);
 }
 
 /** Compile inputs: explicit config.files, else all discovered .v files sorted. */

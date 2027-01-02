@@ -28,6 +28,12 @@ import {
   generateTestbench, parseExpectedSpec, parseStimulusBits, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from './stimulus';
 import {
+  autosaveEntries, createAutosaveStore, normalizeAutosaveStore, remapAutosaveStore,
+  serializeAutosaveStore, withAutosaveRecord, withoutAutosaveRecord,
+  type AutosaveEntry, type AutosaveStore,
+} from './autosave';
+import { PROJECT_TEMPLATES, isProjectTemplateId, projectTemplate, validateModuleName } from './templates';
+import {
   buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
   modulePortsInOrder, occurrencesForTarget, type ModuleInfo, type ProjectIndex, type SymbolInfo, type SymbolKind,
 } from './verilog-index';
@@ -424,7 +430,8 @@ function updateCursorStatus(): void {
 /* ------------------------------------------------------------------ */
 
 let treeMenu: HTMLDivElement | undefined;
-let renamingFile: string | null = null;
+let renamingEntry: { relPath: string; type: 'file' | 'dir' } | null = null;
+let dragTreeEntry: { relPath: string; type: 'file' | 'dir'; name: string } | null = null;
 
 function closeTreeMenu(): void {
   treeMenu?.remove();
@@ -552,12 +559,90 @@ function bindSidebarTree(): void {
   setSidebarMode(saved === 'modules' ? 'modules' : 'files');
 }
 
+function pathIsUnder(relPath: string, prefix: string): boolean {
+  return relPath === prefix || relPath.startsWith(`${prefix}/`);
+}
+
+function mapPathPrefix(relPath: string, oldPrefix: string, newPrefix: string): string {
+  if (relPath === oldPrefix) return newPrefix;
+  if (relPath.startsWith(`${oldPrefix}/`)) return newPrefix + relPath.slice(oldPrefix.length);
+  return relPath;
+}
+
+function sourceParentDir(relPath: string): string {
+  return relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
+}
+
+function clearDropTargets(): void {
+  document.querySelectorAll('.drop-target').forEach(node => node.classList.remove('drop-target'));
+}
+
+function canDropOnDir(
+  targetDir: string,
+  source: { relPath: string; type: 'file' | 'dir' } | null = dragTreeEntry,
+): boolean {
+  if (!project || !source) return false;
+  if (source.type === 'dir' && (targetDir === source.relPath || targetDir.startsWith(`${source.relPath}/`))) return false;
+  return sourceParentDir(source.relPath) !== targetDir;
+}
+
+function bindDropTarget(element: HTMLElement, targetDir: string, rootBackground = false): void {
+  element.addEventListener('dragover', event => {
+    if (rootBackground && event.target !== element) return;
+    if (!canDropOnDir(targetDir)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    if (!element.classList.contains('drop-target')) {
+      clearDropTargets();
+      element.classList.add('drop-target');
+    }
+  });
+  element.addEventListener('dragleave', event => {
+    const related = event.relatedTarget as Node | null;
+    if (!related || !element.contains(related)) element.classList.remove('drop-target');
+  });
+  element.addEventListener('drop', event => {
+    if (rootBackground && event.target !== element) return;
+    const source = dragTreeEntry;
+    if (!canDropOnDir(targetDir, source)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const entry = source!;
+    dragTreeEntry = null;
+    clearDropTargets();
+    void moveTreeEntry(entry.relPath, entry.type, targetDir);
+  });
+}
+
+function makeTreeRowDraggable(
+  row: HTMLElement,
+  entry: { relPath: string; type: 'file' | 'dir'; name: string },
+): void {
+  row.draggable = true;
+  row.addEventListener('dragstart', event => {
+    if (!project) { event.preventDefault(); return; }
+    dragTreeEntry = entry;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', entry.relPath);
+    }
+    row.classList.add('dragging');
+  });
+  row.addEventListener('dragend', () => {
+    dragTreeEntry = null;
+    row.classList.remove('dragging');
+    clearDropTargets();
+  });
+}
+
 function renderFileTree(): void {
   closeTreeMenu();
   const treeEl = $('file-tree');
   treeEl.innerHTML = '';
   $('btn-new-file').toggleAttribute('disabled', !project);
   $('btn-refresh').toggleAttribute('disabled', !project);
+  $('btn-recovery').toggleAttribute('disabled', !project);
   $('project-root-label').textContent = project ? project.root : '';
   $('project-root-label').title = project ? project.root : '';
   if (!project) {
@@ -565,8 +650,7 @@ function renderFileTree(): void {
     return;
   }
   if (!project.files.length) {
-    treeEl.append(el('div', 'panel-hint', '项目中没有找到 .v / .vh 文件。点击右上角 ＋ 新建文件。'));
-    return;
+    treeEl.append(el('div', 'panel-hint', '项目中没有找到 .v / .vh 文件。点击右上角 ＋ 新建文件，或把文件/目录拖到项目根目录移动。'));
   }
 
   const build = (nodes: FileNode[], parent: HTMLElement, depth: number) => {
@@ -579,6 +663,8 @@ function renderFileTree(): void {
         const name = el('span', 'file-name', node.name);
         name.title = node.relPath;
         row.append(caret, name);
+        makeTreeRowDraggable(row, { relPath: node.relPath, type: 'dir', name: node.name });
+        bindDropTarget(row, node.relPath);
         row.onclick = () => {
           if (collapsedDirs.has(node.relPath)) collapsedDirs.delete(node.relPath);
           else collapsedDirs.add(node.relPath);
@@ -589,8 +675,10 @@ function renderFileTree(): void {
           event.stopPropagation();
           showTreeMenu(event.clientX, event.clientY, [
             { label: '在此新建 Verilog 文件…', action: () => openNewFileDialog(node.relPath) },
+            { label: '重命名目录…', action: () => openRenameDialog(node.relPath, 'dir') },
+            { label: '删除目录', action: () => { void deleteTreeEntry(node.relPath, 'dir'); } },
             { label: '刷新文件树', action: () => { void refreshProject(); } },
-          ], 1);
+          ], 3);
         });
         parent.append(row);
         if (!collapsed && node.children) build(node.children, parent, depth + 1);
@@ -604,15 +692,16 @@ function renderFileTree(): void {
         name.title = node.relPath;
         row.append(badge, name);
         if (doc?.dirty) row.append(el('span', 'dirty-mark'));
+        makeTreeRowDraggable(row, { relPath: node.relPath, type: 'file', name: node.name });
         row.onclick = () => { void openFile(node.relPath); };
         row.addEventListener('contextmenu', event => {
           event.preventDefault();
           event.stopPropagation();
-          const parentDir = node.relPath.includes('/') ? node.relPath.slice(0, node.relPath.lastIndexOf('/')) : '';
+          const parentDir = sourceParentDir(node.relPath);
           showTreeMenu(event.clientX, event.clientY, [
             { label: '在同目录新建 Verilog 文件…', action: () => openNewFileDialog(parentDir) },
-            { label: '重命名…', action: () => openRenameDialog(node.relPath) },
-            { label: '删除文件', action: () => { void deleteTreeFile(node.relPath); } },
+            { label: '重命名…', action: () => openRenameDialog(node.relPath, 'file') },
+            { label: '删除文件', action: () => { void deleteTreeEntry(node.relPath, 'file'); } },
             { label: '刷新文件树', action: () => { void refreshProject(); } },
           ], 3);
         });
@@ -665,11 +754,6 @@ function toggleDir(): void { /* handled in renderFileTree */ }
 /* Editor, tabs, diagnostics                                           */
 /* ------------------------------------------------------------------ */
 
-interface AutosaveStore {
-  version: 1;
-  files: Record<string, string>;
-}
-
 const autosaveTimers = new Map<string, number>();
 
 function autosaveKey(root: string): string {
@@ -678,23 +762,17 @@ function autosaveKey(root: string): string {
 
 function readAutosaveStore(root: string): AutosaveStore {
   try {
-    const parsed = JSON.parse(localStorage.getItem(autosaveKey(root)) ?? 'null') as unknown;
-    if (parsed && typeof parsed === 'object' && (parsed as AutosaveStore).version === 1
-        && (parsed as AutosaveStore).files && typeof (parsed as AutosaveStore).files === 'object') {
-      const files: Record<string, string> = {};
-      for (const [rel, text] of Object.entries((parsed as AutosaveStore).files)) {
-        if (typeof rel === 'string' && typeof text === 'string') files[rel] = text;
-      }
-      return { version: 1, files };
-    }
-  } catch { /* ignore corrupt autosave data */ }
-  return { version: 1, files: {} };
+    return normalizeAutosaveStore(JSON.parse(localStorage.getItem(autosaveKey(root)) ?? 'null'));
+  } catch {
+    return createAutosaveStore();
+  }
 }
 
 function writeAutosaveStore(root: string, store: AutosaveStore): void {
   try {
-    if (!Object.keys(store.files).length) localStorage.removeItem(autosaveKey(root));
-    else localStorage.setItem(autosaveKey(root), JSON.stringify(store));
+    const normalized = normalizeAutosaveStore(store);
+    if (!Object.keys(normalized.files).length) localStorage.removeItem(autosaveKey(root));
+    else localStorage.setItem(autosaveKey(root), serializeAutosaveStore(normalized));
   } catch { /* localStorage quota or disabled: autosave is best effort */ }
 }
 
@@ -707,8 +785,8 @@ function scheduleAutosave(relPath: string, text: string): void {
     autosaveTimers.delete(relPath);
     if (!project || project.root !== root) return;
     const store = readAutosaveStore(root);
-    store.files[relPath] = text;
-    writeAutosaveStore(root, store);
+    const next = withAutosaveRecord(store, relPath, text, Date.now());
+    writeAutosaveStore(root, next);
   }, 500);
   autosaveTimers.set(relPath, timer);
 }
@@ -722,10 +800,7 @@ function clearAutosave(relPath: string): void {
   if (!project) return;
   const root = project.root;
   const store = readAutosaveStore(root);
-  if (relPath in store.files) {
-    delete store.files[relPath];
-    writeAutosaveStore(root, store);
-  }
+  if (relPath in store.files) writeAutosaveStore(root, withoutAutosaveRecord(store, relPath));
 }
 
 function flushAutosaveTimers(): void {
@@ -734,15 +809,48 @@ function flushAutosaveTimers(): void {
     return;
   }
   const root = project.root;
+  let store = readAutosaveStore(root);
+  let changed = false;
   for (const [rel, timer] of autosaveTimers) {
     window.clearTimeout(timer);
     const doc = docs.get(rel);
     if (!doc || !doc.dirty) continue;
-    const store = readAutosaveStore(root);
-    store.files[rel] = doc.model.getValue();
-    writeAutosaveStore(root, store);
+    store = withAutosaveRecord(store, rel, doc.model.getValue(), Date.now());
+    changed = true;
   }
+  if (changed) writeAutosaveStore(root, store);
   autosaveTimers.clear();
+}
+
+function remapAutosavePaths(oldPrefix: string, newPrefix: string, isDir: boolean): void {
+  if (!project) return;
+  const root = project.root;
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, oldPrefix) : rel === oldPrefix;
+  for (const [rel, timer] of [...autosaveTimers]) {
+    if (!affected(rel)) continue;
+    window.clearTimeout(timer);
+    autosaveTimers.delete(rel);
+    const newRel = mapPathPrefix(rel, oldPrefix, newPrefix);
+    const doc = docs.get(newRel);
+    if (doc?.dirty) scheduleAutosave(newRel, doc.model.getValue());
+  }
+  const store = readAutosaveStore(root);
+  const remapped = remapAutosaveStore(store, rel => affected(rel) ? mapPathPrefix(rel, oldPrefix, newPrefix) : rel);
+  writeAutosaveStore(root, remapped);
+}
+
+function removeAutosavePaths(targetRel: string, isDir: boolean): void {
+  if (!project) return;
+  const root = project.root;
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, targetRel) : rel === targetRel;
+  for (const [rel, timer] of [...autosaveTimers]) {
+    if (!affected(rel)) continue;
+    window.clearTimeout(timer);
+    autosaveTimers.delete(rel);
+  }
+  const store = readAutosaveStore(root);
+  const remapped = remapAutosaveStore(store, rel => affected(rel) ? null : rel);
+  writeAutosaveStore(root, remapped);
 }
 
 async function restoreAutosave(root: string): Promise<void> {
@@ -752,7 +860,8 @@ async function restoreAutosave(root: string): Promise<void> {
   if (!entries.length) return;
   let restored = 0;
   let changed = false;
-  for (const [rel, text] of entries) {
+  for (const [rel, record] of entries) {
+    const text = record.text;
     if (!project || project.root !== root) return;
     if (!project.verilogFiles.includes(rel) || text.length > 4_000_000) {
       delete store.files[rel];
@@ -774,8 +883,143 @@ async function restoreAutosave(root: string): Promise<void> {
     doc.model.setValue(text);
     if (doc.dirty) restored += 1;
   }
-  if (changed) writeAutosaveStore(root, store);
+  writeAutosaveStore(root, store);
   if (restored > 0) showToast(`已恢复 ${restored} 个自动保存的未保存文件`, 'info');
+}
+
+function formatAutosaveTime(savedAt: number): string {
+  if (!savedAt) return '旧版记录（无保存时间）';
+  const date = new Date(savedAt);
+  if (Number.isNaN(date.getTime())) return '未知时间';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+    + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function autosavePreview(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  let excerpt = lines.slice(0, 10).join('\n');
+  let truncated = lines.length > 10;
+  if (excerpt.length > 480) {
+    excerpt = excerpt.slice(0, 480);
+    truncated = true;
+  }
+  return excerpt + (truncated ? '\n…' : '');
+}
+
+function renderRecoveryDialog(): void {
+  const list = $('recovery-list');
+  const summary = $('recovery-summary');
+  const clearAll = $button('recovery-clear-all');
+  list.replaceChildren();
+  if (!project) {
+    summary.textContent = '尚未打开项目。打开项目后可查看该项目的自动保存恢复数据。';
+    clearAll.disabled = true;
+    list.append(el('div', 'panel-hint', '尚未打开项目。'));
+    return;
+  }
+  const entries = autosaveEntries(readAutosaveStore(project.root));
+  summary.textContent = entries.length
+    ? `项目「${project.name}」有 ${entries.length} 个自动保存的未保存文件，按保存时间从新到旧排列。`
+    : `项目「${project.name}」暂无自动保存的恢复数据。`;
+  clearAll.disabled = entries.length === 0;
+  if (!entries.length) {
+    list.append(el('div', 'panel-hint', '当前没有可恢复的数据。编辑文件后未保存内容会自动记录在这里。'));
+    return;
+  }
+  for (const entry of entries) {
+    const exists = project.verilogFiles.includes(entry.path);
+    const row = el('div', 'recovery-row');
+    const head = el('div', 'recovery-head');
+    const pathEl = el('span', 'recovery-path', entry.path);
+    pathEl.title = entry.path;
+    const timeEl = el('span', 'recovery-time', formatAutosaveTime(entry.savedAt));
+    head.append(pathEl, timeEl);
+    if (!exists) head.append(el('span', 'recovery-stale', '文件已不在项目中'));
+    const preview = el('pre', 'recovery-preview', autosavePreview(entry.text));
+    preview.title = '自动保存内容预览（前 10 行）';
+    const actions = el('div', 'recovery-actions');
+    const restore = el('button', 'btn small primary', '恢复') as HTMLButtonElement;
+    restore.type = 'button';
+    restore.disabled = !exists;
+    restore.title = exists ? `将 ${entry.path} 的自动保存内容载入编辑器` : '磁盘上已找不到该文件';
+    restore.setAttribute('aria-label', `恢复 ${entry.path}`);
+    restore.onclick = () => { void restoreAutosaveEntry(entry.path); };
+    const discard = el('button', 'btn small ghost', '丢弃') as HTMLButtonElement;
+    discard.type = 'button';
+    discard.title = `丢弃 ${entry.path} 的恢复数据`;
+    discard.setAttribute('aria-label', `丢弃 ${entry.path}`);
+    discard.onclick = () => discardAutosaveEntry(entry.path);
+    actions.append(restore, discard);
+    row.append(head, preview, actions);
+    list.append(row);
+  }
+}
+
+function openRecoveryDialog(): void {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  renderRecoveryDialog();
+  const dialog = $dialog('recovery-dialog');
+  if (!dialog.open) dialog.showModal();
+}
+
+async function restoreAutosaveEntry(relPath: string): Promise<void> {
+  if (!project) return;
+  const root = project.root;
+  const store = readAutosaveStore(root);
+  const record = store.files[relPath];
+  if (!record) {
+    showToast('恢复数据已不存在', 'error');
+    renderRecoveryDialog();
+    return;
+  }
+  if (!project.verilogFiles.includes(relPath)) {
+    showToast(`文件已不在项目中：${relPath}`, 'error');
+    renderRecoveryDialog();
+    return;
+  }
+  const existing = docs.get(relPath);
+  if (existing && existing.model.getValue() !== record.text) {
+    if (!window.confirm(`文件 ${relPath} 已在编辑器中打开，恢复将覆盖当前编辑内容，确定继续吗？`)) return;
+  }
+  if (!existing && !await ensureDocLoaded(relPath)) {
+    showToast(`无法打开文件：${relPath}`, 'error');
+    return;
+  }
+  const doc = docs.get(relPath);
+  if (!doc) return;
+  if (doc.model.getValue() !== record.text) doc.model.setValue(record.text);
+  writeAutosaveStore(root, withAutosaveRecord(readAutosaveStore(root), relPath, record.text, Date.now()));
+  await openFile(relPath);
+  renderRecoveryDialog();
+  showToast(`已恢复 ${relPath} 的自动保存内容`, 'success');
+}
+
+function discardAutosaveEntry(relPath: string): void {
+  if (!project) return;
+  clearAutosave(relPath);
+  renderRecoveryDialog();
+  showToast(`已丢弃 ${relPath} 的恢复数据`, 'success');
+}
+
+function clearAllAutosave(): void {
+  if (!project) return;
+  const root = project.root;
+  const store = readAutosaveStore(root);
+  const count = Object.keys(store.files).length;
+  if (!count) {
+    renderRecoveryDialog();
+    return;
+  }
+  if (!window.confirm(`确定丢弃全部 ${count} 个文件的自动保存恢复数据吗？此操作不可撤销。`)) return;
+  for (const timer of autosaveTimers.values()) window.clearTimeout(timer);
+  autosaveTimers.clear();
+  writeAutosaveStore(root, createAutosaveStore());
+  renderRecoveryDialog();
+  showToast(`已清空 ${count} 条恢复数据`, 'success');
 }
 
 function renderTabs(): void {
@@ -791,6 +1035,7 @@ function renderTabs(): void {
     const close = el('button', 'tab-close', '×');
     close.type = 'button';
     close.title = '关闭文件';
+    close.setAttribute('aria-label', `关闭 ${doc.relPath}`);
     close.onclick = (event) => { event.stopPropagation(); void closeFile(doc.relPath); };
     tab.append(close);
     tab.onclick = () => showDoc(doc.relPath);
@@ -968,10 +1213,12 @@ function renderBreakpointList(): void {
     const edit = el('button', 'bp-icon', '✎') as HTMLButtonElement;
     edit.type = 'button';
     edit.title = '编辑断点条件/日志';
+    edit.setAttribute('aria-label', `编辑断点 ${file}:${line}`);
     edit.onclick = (event) => { event.stopPropagation(); openBreakpointDialog(file, line); };
     const remove = el('button', 'bp-icon', '×') as HTMLButtonElement;
     remove.type = 'button';
     remove.title = '删除断点';
+    remove.setAttribute('aria-label', `删除断点 ${file}:${line}`);
     remove.onclick = (event) => { event.stopPropagation(); removeBreakpoint(file, line); };
     row.append(edit, remove);
     section.append(row);
@@ -1103,6 +1350,32 @@ function showDoc(relPath: string): void {
   updateControls();
 }
 
+function createTrackedDoc(
+  relPath: string,
+  text: string,
+  savedText: string = text,
+  viewState: monaco.editor.ICodeEditorViewState | null = null,
+): OpenDoc {
+  const uri = monaco.Uri.from({ scheme: 'ivstudio', path: '/' + relPath });
+  const model = monaco.editor.createModel(text, 'verilog2005', uri);
+  const created: OpenDoc = { relPath, model, savedText, dirty: text !== savedText, viewState };
+  docs.set(relPath, created);
+  indexTexts.set(relPath, text);
+  model.onDidChangeContent(() => {
+    const dirty = model.getValue() !== created.savedText;
+    if (dirty !== created.dirty) {
+      created.dirty = dirty;
+      renderTabs();
+      renderFileTree();
+    }
+    indexTexts.set(created.relPath, model.getValue());
+    scheduleIndexRebuild();
+    if (dirty) scheduleAutosave(created.relPath, model.getValue());
+    else clearAutosave(created.relPath);
+  });
+  return created;
+}
+
 async function openFile(relPathInput: string, opts: { line?: number } = {}): Promise<void> {
   if (!project) return;
   const relPath = relPathInput.replace(/\\/g, '/');
@@ -1120,27 +1393,7 @@ async function openFile(relPathInput: string, opts: { line?: number } = {}): Pro
       return;
     }
     doc = docs.get(relPath);
-    if (!doc) {
-      const uri = monaco.Uri.from({ scheme: 'ivstudio', path: '/' + relPath });
-      const model = monaco.editor.createModel(text, 'verilog2005', uri);
-      const created: OpenDoc = { relPath, model, savedText: text, dirty: false, viewState: null };
-      doc = created;
-      docs.set(relPath, doc);
-      indexTexts.set(relPath, text);
-      scheduleIndexRebuild();
-      model.onDidChangeContent(() => {
-        const dirty = model.getValue() !== created.savedText;
-        if (dirty !== created.dirty) {
-          created.dirty = dirty;
-          renderTabs();
-          renderFileTree();
-        }
-        indexTexts.set(relPath, model.getValue());
-        scheduleIndexRebuild();
-        if (dirty) scheduleAutosave(relPath, model.getValue());
-        else clearAutosave(relPath);
-      });
-    }
+    if (!doc) doc = createTrackedDoc(relPath, text);
   }
   showDoc(relPath);
   applyDiagnostics();
@@ -1432,6 +1685,8 @@ function applyProject(next: ProjectData): void {
   if (searchDialog?.open) searchDialog.close();
   const waveGroupsDialog = document.getElementById('wave-groups-dialog') as HTMLDialogElement | null;
   if (waveGroupsDialog?.open) waveGroupsDialog.close();
+  const recoveryDialog = document.getElementById('recovery-dialog') as HTMLDialogElement | null;
+  if (recoveryDialog?.open) recoveryDialog.close();
   const searchResultsEl = document.getElementById('search-results');
   if (searchResultsEl) searchResultsEl.replaceChildren();
   const searchStatusEl = document.getElementById('search-status');
@@ -1612,10 +1867,15 @@ async function createNewFile(event: Event): Promise<void> {
   }
 }
 
-function openRenameDialog(relPath: string): void {
+function openRenameDialog(relPath: string, type: 'file' | 'dir' = 'file'): void {
   if (!project) return;
-  renamingFile = relPath;
+  renamingEntry = { relPath, type };
+  $('rename-title').textContent = type === 'dir' ? '重命名目录' : '重命名文件';
   $('rename-from').textContent = `原路径：${relPath}`;
+  $('rename-label').textContent = type === 'dir'
+    ? '新路径（相对项目根目录，可同时移动到其他目录）'
+    : '新路径（相对项目根目录，以 .v 或 .vh 结尾）';
+  $input('rename-path').placeholder = type === 'dir' ? 'rtl/newname' : 'rtl/alu.v';
   $input('rename-path').value = relPath;
   $('rename-error').textContent = '';
   $dialog('rename-dialog').showModal();
@@ -1628,6 +1888,7 @@ function closeDocForRemovedPath(relPath: string): void {
   const doc = docs.get(relPath);
   if (!doc) return;
   docs.delete(relPath);
+  indexTexts.delete(relPath);
   if (editor.getModel() === doc.model) editor.setModel(null);
   doc.model.dispose();
   if (activePath === relPath) activePath = null;
@@ -1641,66 +1902,295 @@ function projectMutationBlocked(): boolean {
   return false;
 }
 
+function rekeyOpenDoc(oldRel: string, newRel: string): void {
+  const oldDoc = docs.get(oldRel);
+  if (!oldDoc) return;
+  const text = oldDoc.model.getValue();
+  const savedText = oldDoc.savedText;
+  const dirty = oldDoc.dirty;
+  const wasActive = activePath === oldRel;
+  if (editor.getModel() === oldDoc.model) oldDoc.viewState = editor.saveViewState();
+  const viewState = oldDoc.viewState;
+  docs.delete(oldRel);
+  indexTexts.delete(oldRel);
+  if (editor.getModel() === oldDoc.model) editor.setModel(null);
+  oldDoc.model.dispose();
+  if (wasActive) activePath = newRel;
+  const created = createTrackedDoc(newRel, text, savedText, viewState);
+  created.dirty = dirty;
+  if (wasActive) {
+    editor.setModel(created.model);
+    if (created.viewState) editor.restoreViewState(created.viewState);
+  }
+}
+
+function remapDiagnosticsForPath(oldPrefix: string, newPrefix: string, isDir: boolean): void {
+  const remap = (list: Diagnostic[]): Diagnostic[] => list.map(item => {
+    if (!item.file) return item;
+    const affected = isDir ? pathIsUnder(item.file, oldPrefix) : item.file === oldPrefix;
+    return affected ? { ...item, file: mapPathPrefix(item.file, oldPrefix, newPrefix) } : item;
+  });
+  diagnostics = remap(diagnostics);
+  lintDiagnostics = remap(lintDiagnostics);
+  synthDiagnostics = remap(synthDiagnostics);
+}
+
+function applyPathMoved(oldRel: string, newRel: string, isDir: boolean, updated: ProjectData): void {
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, oldRel) : rel === oldRel;
+  for (const rel of [...docs.keys()]) {
+    if (affected(rel)) rekeyOpenDoc(rel, mapPathPrefix(rel, oldRel, newRel));
+  }
+  const nextBreakpoints = new Map<string, Map<number, BreakpointMeta>>();
+  for (const [file, lines] of breakpoints) {
+    const nextFile = affected(file) ? mapPathPrefix(file, oldRel, newRel) : file;
+    nextBreakpoints.set(nextFile, lines);
+  }
+  breakpoints = nextBreakpoints;
+  remapDiagnosticsForPath(oldRel, newRel, isDir);
+  project = updated;
+  projectModules = [...updated.modules];
+  collapsedDirs.clear();
+  renderProject();
+  remapAutosavePaths(oldRel, newRel, isDir);
+  persistBreakpoints();
+  refreshExecDecoration();
+  applyDiagnostics();
+  renderTabs();
+  if (activePath && docs.has(activePath)) showDoc(activePath);
+  else {
+    const next = docs.keys().next();
+    if (!next.done) showDoc(next.value);
+    else {
+      $('welcome').hidden = false;
+      refreshBpDecorations();
+      updateCursorStatus();
+    }
+  }
+  void refreshProjectIndex();
+}
+
+async function moveTreeEntry(sourceRel: string, sourceType: 'file' | 'dir', targetDir: string): Promise<void> {
+  if (!project) return;
+  if (projectMutationBlocked()) return;
+  if (!canDropOnDir(targetDir, { relPath: sourceRel, type: sourceType })) return;
+  const isDir = sourceType === 'dir';
+  const newRel = targetDir ? `${targetDir}/${basename(sourceRel)}` : basename(sourceRel);
+  if (newRel === sourceRel) return;
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, sourceRel) : rel === sourceRel;
+  const dirtyDocs = [...docs.values()].filter(doc => affected(doc.relPath) && doc.dirty);
+  if (dirtyDocs.length) {
+    const list = dirtyDocs.map(doc => doc.relPath).join('、');
+    if (!window.confirm(`以下文件有未保存修改：${list}。移动后将保留未保存内容并更新路径，确定继续吗？`)) return;
+  }
+  try {
+    const updated = await api.movePath(sourceRel, targetDir);
+    applyPathMoved(sourceRel, newRel, isDir, updated);
+    showToast(`已移动：${sourceRel} → ${newRel}`, 'success');
+  } catch (error) {
+    showToast(`移动失败：${errorText(error)}`, 'error');
+  }
+}
+
 async function submitRenameDialog(event: Event): Promise<void> {
   event.preventDefault();
-  if (!project || !renamingFile) return;
+  if (!project || !renamingEntry) return;
   if (projectMutationBlocked()) return;
-  const oldRel = renamingFile;
+  const { relPath: oldRel, type } = renamingEntry;
+  const isDir = type === 'dir';
   const newRel = $input('rename-path').value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
   const errEl = $('rename-error');
   if (!newRel) { errEl.textContent = '请输入新路径'; return; }
-  if (!/\.(v|vh)$/i.test(newRel)) { errEl.textContent = '路径必须以 .v 或 .vh 结尾'; return; }
-  if (newRel === oldRel) { $dialog('rename-dialog').close(); renamingFile = null; return; }
-  const openDoc = docs.get(oldRel);
-  if (openDoc?.dirty && !window.confirm(`文件 ${oldRel} 有未保存修改，重命名后未保存内容将丢失，确定继续吗？`)) return;
+  if (!isDir && !/\.(v|vh)$/i.test(newRel)) { errEl.textContent = '路径必须以 .v 或 .vh 结尾'; return; }
+  if (newRel === oldRel) { $dialog('rename-dialog').close(); renamingEntry = null; return; }
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, oldRel) : rel === oldRel;
+  const dirtyDocs = [...docs.values()].filter(doc => affected(doc.relPath) && doc.dirty);
+  if (dirtyDocs.length) {
+    const list = dirtyDocs.map(doc => doc.relPath).join('、');
+    if (!window.confirm(`以下文件有未保存修改：${list}。重命名后将保留未保存内容并更新路径，确定继续吗？`)) return;
+  }
   try {
     const updated = await api.renamePath(oldRel, newRel);
-    const oldBps = breakpoints.get(oldRel);
-    if (oldBps) {
-      breakpoints.delete(oldRel);
-      breakpoints.set(newRel, oldBps);
-    }
-    closeDocForRemovedPath(oldRel);
-    project = updated;
-    projectModules = [...updated.modules];
-    collapsedDirs.clear();
     $dialog('rename-dialog').close();
-    renamingFile = null;
-    renderProject();
-    persistBreakpoints();
-    refreshExecDecoration();
-    renderProblems();
-    void refreshProjectIndex();
-    await openFile(newRel);
+    renamingEntry = null;
+    applyPathMoved(oldRel, newRel, isDir, updated);
     showToast(`已重命名：${oldRel} → ${newRel}`, 'success');
   } catch (error) {
     errEl.textContent = errorText(error);
   }
 }
 
-async function deleteTreeFile(relPath: string): Promise<void> {
+function removePathState(targetRel: string, isDir: boolean): void {
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, targetRel) : rel === targetRel;
+  for (const rel of [...docs.keys()]) {
+    if (affected(rel)) closeDocForRemovedPath(rel);
+  }
+  removeAutosavePaths(targetRel, isDir);
+  const nextBreakpoints = new Map<string, Map<number, BreakpointMeta>>();
+  for (const [file, lines] of breakpoints) {
+    if (!affected(file)) nextBreakpoints.set(file, lines);
+  }
+  breakpoints = nextBreakpoints;
+  const filterDiagnostics = (list: Diagnostic[]): Diagnostic[] => list.filter(item => !item.file || !affected(item.file));
+  diagnostics = filterDiagnostics(diagnostics);
+  lintDiagnostics = filterDiagnostics(lintDiagnostics);
+  synthDiagnostics = filterDiagnostics(synthDiagnostics);
+}
+
+async function deleteTreeEntry(relPath: string, type: 'file' | 'dir'): Promise<void> {
   if (!project) return;
   if (projectMutationBlocked()) return;
-  const dirty = docs.get(relPath)?.dirty;
-  const message = `确定删除文件 ${relPath} 吗？此操作不可撤销。` + (dirty ? '\n该文件有未保存修改，修改也会丢失。' : '');
+  const isDir = type === 'dir';
+  const affected = (rel: string) => isDir ? pathIsUnder(rel, relPath) : rel === relPath;
+  const dirtyDocs = [...docs.values()].filter(doc => affected(doc.relPath) && doc.dirty);
+  const what = isDir ? `目录 ${relPath} 及其中的所有文件` : `文件 ${relPath}`;
+  let message = `确定删除${what}吗？此操作不可撤销。`;
+  if (dirtyDocs.length) {
+    message += `\n有 ${dirtyDocs.length} 个文件存在未保存修改（${dirtyDocs.map(doc => doc.relPath).join('、')}），修改也会丢失。`;
+  }
   if (!window.confirm(message)) return;
   try {
     const updated = await api.deletePath(relPath);
-    closeDocForRemovedPath(relPath);
-    breakpoints.delete(relPath);
+    removePathState(relPath, isDir);
     project = updated;
     projectModules = [...updated.modules];
     collapsedDirs.clear();
     renderProject();
     persistBreakpoints();
     refreshExecDecoration();
-    renderProblems();
+    applyDiagnostics();
     renderTabs();
-    if (!activePath) $('welcome').hidden = docs.size > 0;
+    if (!activePath) {
+      const next = docs.keys().next();
+      if (!next.done) showDoc(next.value);
+      else {
+        $('welcome').hidden = false;
+        renderTabs();
+        renderFileTree();
+        refreshBpDecorations();
+        refreshExecDecoration();
+        updateCursorStatus();
+      }
+    }
     void refreshProjectIndex();
-    showToast(`已删除 ${relPath}`, 'success');
+    showToast(isDir ? `已删除目录 ${relPath}` : `已删除 ${relPath}`, 'success');
   } catch (error) {
     showToast(`删除失败：${errorText(error)}`, 'error');
+  }
+}
+
+function deleteTreeFile(relPath: string): Promise<void> {
+  return deleteTreeEntry(relPath, 'file');
+}
+
+let newProjectTemplateDefaultTop = '';
+
+function populateNewProjectTemplates(): void {
+  const select = $select('new-project-template');
+  if (select.options.length) return;
+  for (const template of PROJECT_TEMPLATES) {
+    const option = document.createElement('option');
+    option.value = template.id;
+    option.textContent = template.label;
+    select.append(option);
+  }
+  select.value = 'empty';
+}
+
+function syncNewProjectTemplate(): void {
+  const select = $select('new-project-template');
+  const template = projectTemplate(select.value);
+  const desc = $('new-project-template-desc');
+  desc.textContent = template.description;
+  const topInput = $input('new-project-top');
+  topInput.disabled = !template.supportsTop;
+  topInput.placeholder = template.supportsTop ? template.defaultTop : '空项目没有默认顶层模块';
+  if (template.supportsTop) {
+    if (!topInput.value.trim() || topInput.value.trim() === newProjectTemplateDefaultTop) {
+      topInput.value = template.defaultTop;
+    }
+  } else {
+    topInput.value = '';
+  }
+  newProjectTemplateDefaultTop = template.defaultTop;
+}
+
+function openNewProjectDialog(): void {
+  populateNewProjectTemplates();
+  const dirInput = $input('new-project-dir');
+  const nameInput = $input('new-project-name');
+  if (!dirInput.value.trim()) {
+    // Keep any previously typed directory; otherwise start empty.
+    dirInput.value = '';
+  }
+  $('new-project-error').textContent = '';
+  $select('new-project-template').value = 'empty';
+  newProjectTemplateDefaultTop = '';
+  $input('new-project-top').value = '';
+  nameInput.value = '';
+  syncNewProjectTemplate();
+  $dialog('new-project-dialog').showModal();
+  dirInput.focus();
+}
+
+async function browseNewProjectDirectory(): Promise<void> {
+  try {
+    const selected = await api.selectProjectDirectory();
+    if (!selected) return;
+    const dirInput = $input('new-project-dir');
+    dirInput.value = selected;
+    const nameInput = $input('new-project-name');
+    if (!nameInput.value.trim()) {
+      const parts = selected.replace(/\\/g, '/').split('/').filter(Boolean);
+      nameInput.value = parts[parts.length - 1] ?? '';
+    }
+  } catch (error) {
+    $('new-project-error').textContent = `选择目录失败：${errorText(error)}`;
+  }
+}
+
+async function submitNewProjectDialog(event: Event): Promise<void> {
+  event.preventDefault();
+  const errEl = $('new-project-error');
+  errEl.textContent = '';
+  const directory = $input('new-project-dir').value.trim();
+  const name = $input('new-project-name').value.trim();
+  const templateValue = $select('new-project-template').value;
+  if (!directory) { errEl.textContent = '请选择或输入目标目录'; return; }
+  if (!isProjectTemplateId(templateValue)) { errEl.textContent = '请选择项目模板'; return; }
+  const template = projectTemplate(templateValue);
+  let top = '';
+  if (template.supportsTop) {
+    try {
+      top = validateModuleName($input('new-project-top').value) || template.defaultTop;
+    } catch (error) {
+      errEl.textContent = errorText(error);
+      return;
+    }
+  }
+  const submit = $button('new-project-submit');
+  submit.disabled = true;
+  try {
+    flushAutosaveTimers();
+    let res = await api.createProject({ directory, name, template: template.id, top, force: false });
+    if (!res.ok && res.needsConfirm) {
+      const existing = res.existing?.length
+        ? `\n目录中已有：${res.existing.join('、')}${res.existing.length >= 12 ? '…' : ''}`
+        : '';
+      const ok = window.confirm(`${res.error ?? '目标目录非空'}${existing}\n\n继续将在该目录中写入模板文件与 ivstudio.json（可能覆盖同名文件），确定继续吗？`);
+      if (!ok) return;
+      res = await api.createProject({ directory, name, template: template.id, top, force: true });
+    }
+    if (!res.ok || !res.project) {
+      errEl.textContent = res.error ?? '创建项目失败';
+      return;
+    }
+    $dialog('new-project-dialog').close();
+    applyProject(res.project);
+    showToast(`已创建并打开项目：${res.project.name}`, 'success');
+  } catch (error) {
+    errEl.textContent = errorText(error);
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -1743,6 +2233,7 @@ function updateControls(): void {
   $button('btn-stop').disabled = !active;
   $button('btn-new-file').disabled = !hasProject;
   $button('btn-refresh').disabled = !hasProject;
+  $button('btn-recovery').disabled = !hasProject;
   $select('top-select').disabled = !hasProject || busy || active;
   $button('btn-signal-refresh').disabled = !(hasProject && treeLoaded && simState === 'stopped');
   $input('signal-filter').disabled = !(hasProject && treeLoaded);
@@ -2840,6 +3331,16 @@ function bindDialogs(): void {
   $('rename-close').addEventListener('click', () => $dialog('rename-dialog').close());
   $('rename-cancel').addEventListener('click', () => $dialog('rename-dialog').close());
   $('rename-form').addEventListener('submit', event => { void submitRenameDialog(event); });
+
+  $('new-project-close').addEventListener('click', () => $dialog('new-project-dialog').close());
+  $('new-project-cancel').addEventListener('click', () => $dialog('new-project-dialog').close());
+  $('new-project-browse').addEventListener('click', () => { void browseNewProjectDirectory(); });
+  $('new-project-template').addEventListener('change', syncNewProjectTemplate);
+  $('new-project-form').addEventListener('submit', event => { void submitNewProjectDialog(event); });
+
+  $('recovery-close').addEventListener('click', () => $dialog('recovery-dialog').close());
+  $('recovery-ok').addEventListener('click', () => $dialog('recovery-dialog').close());
+  $('recovery-clear-all').addEventListener('click', clearAllAutosave);
 }
 
 function renderRecentProjects(): void {
@@ -2895,8 +3396,11 @@ function openRecentMenu(): void {
 
 function bindToolbar(): void {
   $button('btn-open').onclick = () => { void openProjectFlow(); };
+  $button('btn-new-project').onclick = openNewProjectDialog;
   $button('btn-open-recent').onclick = openRecentMenu;
   $button('welcome-open').onclick = () => { void openProjectFlow(); };
+  $button('welcome-new').onclick = openNewProjectDialog;
+  $button('btn-recovery').onclick = openRecoveryDialog;
   $button('btn-settings').onclick = openSettingsDialog;
   $button('btn-save').onclick = () => { void saveActive(); };
   $button('btn-check').onclick = () => { void runCheck(true); };
@@ -2931,6 +3435,8 @@ function bindToolbar(): void {
     ], 1);
   });
   $button('btn-refresh').onclick = () => { void refreshProject(); };
+  bindDropTarget($('project-root-label'), '');
+  bindDropTarget($('file-tree'), '', true);
   $button('btn-console-clear').onclick = clearConsole;
   $input('console-input').addEventListener('keydown', event => {
     if (event.key !== 'Enter') return;
@@ -4336,23 +4842,7 @@ async function ensureDocLoaded(relPath: string): Promise<boolean> {
   let text: string;
   try { text = await api.readFile(relPath); } catch { return false; }
   if (docs.has(relPath)) return true;
-  const uri = monaco.Uri.from({ scheme: 'ivstudio', path: '/' + relPath });
-  const model = monaco.editor.createModel(text, 'verilog2005', uri);
-  const created: OpenDoc = { relPath, model, savedText: text, dirty: false, viewState: null };
-  docs.set(relPath, created);
-  indexTexts.set(relPath, text);
-  model.onDidChangeContent(() => {
-    const dirty = model.getValue() !== created.savedText;
-    if (dirty !== created.dirty) {
-      created.dirty = dirty;
-      renderTabs();
-      renderFileTree();
-    }
-    indexTexts.set(relPath, model.getValue());
-    scheduleIndexRebuild();
-    if (dirty) scheduleAutosave(relPath, model.getValue());
-    else clearAutosave(relPath);
-  });
+  createTrackedDoc(relPath, text);
   renderTabs();
   applyDiagnostics();
   return true;
@@ -4574,6 +5064,8 @@ function registerLanguageProviders(): void {
 
 
 async function init(): Promise<void> {
+  window.addEventListener('beforeunload', () => { flushAutosaveTimers(); });
+  window.addEventListener('pagehide', () => { flushAutosaveTimers(); });
   setupMonaco();
   waveView = new WaveformView($('wave-view'), {
     onRequestAddSignal: openWaveAddDialog,
