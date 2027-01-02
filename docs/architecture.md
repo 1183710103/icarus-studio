@@ -1,6 +1,6 @@
 # 架构与设计决策
 
-> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并。项目名 `Icarus Studio` 为占位名。
 > 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
@@ -40,7 +40,11 @@
    Icarus 与 QIS 数据源统一成同一波形模型。实时 VCD 解析放在 `vcd-worker.js` Web Worker 中，
    通过带协议版本/代次/请求 ID 的增量消息（`vcd-worker-core.ts`）向渲染线程发送可序列化增量；
    Worker 不可用或异常时回退同步解析器，参考 VCD 对比解析仍保留在渲染线程。画布只分配视口大小，
-   随滚动位置虚拟绘制可见信号行。
+   随滚动位置虚拟绘制可见信号行。进制在原有 bin/hex/dec/oct 基础上增加二进制补码有符号十进制（`sdec`）
+   与字节 ASCII（`ascii`，不可打印字节转义为 `\xHH`，未知态显示 x/z/X），统一由 `vcd.ts` 的纯函数
+   `formatValue` 提供，波形值列表、复制与 CSV 导出共用。信号跳转源码声明由纯解析器
+   `wave-signal-reveal.ts` 根据项目索引的模块实例链（`tb.dut.sig` → 模块/实例/信号）解析，配置的顶层名
+   作为路径缺省作用域与生成 TB 包装层的回退；渲染进程只负责打开文件与行号，失败时给出中文提示。
 7. **网表/原理图**：直接改造复用参考项目的 `design/cells/simulation/native-memory/schematic/symbols/
    routing/optimize-layout/critical-path/memory*` 等模块，补充：配色预设/自定义持久化（`netlist-palette.ts`）、
    存储器文本映像导入导出（`memory-image.ts`）、大层级按需渲染占位与 QIS 阈值策略（`netlist-scale.ts`）、
@@ -109,6 +113,11 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     左侧「文件 / 模块」视图可切换并记忆：设计模块层级树（自动识别顶层、实例展开、外部/循环提示）与
     testbench 树（按命名与结构启发式识别 TB）分区展示（`module-hierarchy.ts`）——已完成；
   - 新波形引擎（VCD 流式读取、暂停/结束时刷新追加、光标/Shift 区间测量、进制、添加/拖拽信号、缩放平移）——已完成；
+  - 波形显示与导航增强（已完成）：进制新增有符号十进制 `sdec`（二进制补码，如 `11111111` → `-1`）与 ASCII
+    （按字节输出可打印字符，非打印字节显示 `\xHH`、反斜杠转义、未知态 `x`/`z`/`X`），信号行进制按钮循环切换、
+    右键菜单直接选择；双击信号行或右键「跳转到源码声明」调用 `WaveformView` 的 `onRevealSignal(path)`，
+    经 `resolveWaveSignalDeclaration` 沿模块实例层次定位声明并打开源码文件/行，无法定位时中文提示；信号组保存的
+    进制元数据兼容新进制；
   - 波形信号组与排序（已完成）：按项目保存/载入/删除命名信号组（保存信号顺序、每信号进制与定宽 HEX
     状态，兼容旧版 `string[]` 信号组），波形列表支持 HTML5 拖放重排，支持按名称排序——已完成；
   - 时间标记与区间统计（已完成）：波形双击/右键添加多个时间标记（M1/M2…），`waveform-analysis.ts`
@@ -219,7 +228,10 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
   - 通过 SimSession `extraSources`/`topOverride` 在 IDE 内运行生成 TB，复用波形/信号树/调试——已完成；
   - 批量激励回归（已完成）：`src/app/regression.ts` 顺序读取 `stimulus/*.ivstim`，执行端口提取（含参数覆盖）、
     TB 生成/仿真与 `@@STIMEXP`/全部 `@@STIMCHK`/`@@STIMASSERT` 结果检查（任一检查点或断言失败、或预期结果缺失即失败），
-    汇总通过/失败、失败检查点/断言时间与日志并支持复制报告——已完成；
+    汇总通过/失败、失败检查点/断言时间、每项耗时（`durationMs`）与总耗时（`totalDurationMs`）、日志并支持复制报告；
+    `runStimulusRegression(..., filter?)` 与 IPC `stimulus:regression` 支持可选文件筛选列表（裸文件名或 `stimulus/...`
+    路径）；对话框「仅重跑失败」重新运行失败 `.ivstim` 并按文件合并结果、重新计算统计与总耗时，失败项文件路径可点击
+    或通过「在激励页打开」切换到对应顶层模块（命名不一致时提示按 `stimulus/<top>.ivstim` 约定读取）——已完成；
   - 尚未包含（后续增强）：暂停时把输入写入值自动记回 `.ivstim` 模型（当前写入暂停仿真仅做单点 deposit，不改写
     激励文件；后续定时事件仍可能覆盖写入值）、自由拖拽以外的图形化多信号编辑、断言表达式语言（当前仅支持
     `==`/`!=` 与常量/通配期望值）、更复杂的握手协议模板（当前以通用序列循环覆盖）。
@@ -253,7 +265,7 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     memory-editor/palette-editor、synthesis-settings/lint-settings 等），仅保留当前应用使用及参考测试依赖的模块；
   - 波形查看器补充（已完成）：信号行选中、上一/下一跳变导航、PNG/CSV 导出（系统保存对话框）、
     信号组保存顺序/进制/定宽状态与行拖放重排、多时间标记与区间统计、参考 VCD 路径持久化与差异导航、
-    大 VCD 视口/密集绘制优化；
+    大 VCD 视口/密集绘制优化、有符号十进制/ASCII 进制、双击信号行/右键跳转到源码声明；
   - lint 预设 UI（已完成）：项目设置中可调检查模式（完整/快速）、严格程度（默认/严格/全部）与额外参数，配置写入 `ivstudio.json`；
   - 未完成：波形协议解码器/虚拟信号/书签、参考 VCD 解析 Worker 化、完全虚拟化信号列表 DOM、Windows 桌面 GUI
     人工交互验证（Windows 构建、打包与打包后工具链已由 CI 冒烟测试验证）；
@@ -269,7 +281,11 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
   总耗时（本机约 1 秒，仅供观察，不设置易抖动的硬阈值，也不加入 `test:all` 的通过条件）。
 - **测试覆盖**：`test/app-suite.ts` 对 `VcdDeltaTracker`/`applyVcdDelta`/`handleVcdWorkerRequest` 做纯 Node
   单元测试，验证 1 字节起的任意分块流式增量与整文件解析完全等价（含同一时间戳覆盖、真实值/总线、carry），
-  协议 reset/代次切换/版本错误响应，以及 `VcdParser.adopt()` 从镜像快照续接解析。
+  协议 reset/代次切换/版本错误响应，以及 `VcdParser.adopt()` 从镜像快照续接解析；同时覆盖 `sdec`/ASCII 格式化
+  （含负值、补码边界、不可打印转义、未知态与半字节对齐）、信号组新进制兼容及 `resolveWaveSignalDeclaration`
+  的直接层次路径、顶层提示回退、生成 TB 包装作用域、数组/范围后缀与无法定位分支。`test/stimulus-suite.ts`
+  覆盖批量回归的每项/总耗时字段、按失败文件筛选重跑（`string[]` 与 `{ files }` 两种形式、裸文件名）及空/不存在
+  筛选列表的错误返回。
 - **打包**：`vcd-worker.js` 由 `scripts/build.mjs` 与 `renderer.js`/`index-worker.js` 一起输出到 `dist/`，
   `scripts/package.mjs` 递归复制整个 `dist/`，因此离线发行包自动包含该 Worker；CSP 已允许 `worker-src 'self'`，
   加载相对路径 `./vcd-worker.js` 与现有索引/布局 Worker 一致，不需要新增依赖或网络访问。

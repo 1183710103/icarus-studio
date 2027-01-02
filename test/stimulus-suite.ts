@@ -808,6 +808,61 @@ endmodule
     }
   });
 
+  await test('batch regression supports failed-file filter and reports durations', async () => {
+    const inv = 'module inv(input wire a, output wire y);\n  assign y = ~a;\nendmodule\n';
+    const { dir, project } = await makeProject({ 'inv.v': inv });
+    try {
+      await import('node:fs/promises').then(fs => fs.mkdir(path.join(dir, 'stimulus'), { recursive: true }));
+      const base = {
+        version: 1, top: 'inv', stopTime: 10,
+        signals: { a: { kind: 'timeline', events: [{ time: 0, value: '0' }] } },
+      };
+      await writeFile(path.join(dir, 'stimulus', 'a_pass.ivstim'), JSON.stringify({ ...base, expect: { y: '1' } }));
+      await writeFile(path.join(dir, 'stimulus', 'b_fail.ivstim'), JSON.stringify({ ...base, expect: { y: '0' } }));
+
+      const full = await runStimulusRegression(project, iverilogPath, vvpPath);
+      assert.equal(full.passed, 1, JSON.stringify(full));
+      assert.equal(full.failed, 1, JSON.stringify(full));
+      assert.equal(typeof full.totalDurationMs, 'number');
+      assert.ok(Number.isFinite(full.totalDurationMs) && full.totalDurationMs >= 0);
+      for (const item of full.items) {
+        assert.equal(typeof item.durationMs, 'number', JSON.stringify(item));
+        assert.ok(Number.isFinite(item.durationMs) && item.durationMs >= 0, JSON.stringify(item));
+      }
+
+      const failedFiles = full.items.filter(item => !item.ok).map(item => item.file);
+      const rerunFailed = await runStimulusRegression(project, iverilogPath, vvpPath, failedFiles);
+      assert.equal(rerunFailed.items.length, 1, JSON.stringify(rerunFailed));
+      assert.equal(rerunFailed.items[0].file, 'stimulus/b_fail.ivstim');
+      assert.equal(rerunFailed.items[0].ok, false);
+      assert.equal(rerunFailed.passed, 0);
+      assert.equal(rerunFailed.failed, 1);
+      assert.equal(rerunFailed.ok, false);
+      assert.ok(Number.isFinite(rerunFailed.totalDurationMs) && rerunFailed.totalDurationMs >= 0);
+
+      // Bare file names and { files } object are accepted as filters.
+      const bare = await runStimulusRegression(project, iverilogPath, vvpPath, ['a_pass.ivstim']);
+      assert.equal(bare.ok, true, JSON.stringify(bare));
+      assert.equal(bare.items.length, 1);
+      assert.equal(bare.items[0].file, 'stimulus/a_pass.ivstim');
+      const objectFilter = await runStimulusRegression(project, iverilogPath, vvpPath, { files: ['stimulus/a_pass.ivstim'] });
+      assert.equal(objectFilter.ok, true, JSON.stringify(objectFilter));
+      assert.equal(objectFilter.passed, 1);
+
+      // Empty or unmatched filters fail clearly instead of running everything.
+      const emptyFilter = await runStimulusRegression(project, iverilogPath, vvpPath, []);
+      assert.equal(emptyFilter.ok, false);
+      assert.equal(emptyFilter.items.length, 0);
+      assert.match(emptyFilter.error ?? '', /筛选/);
+      assert.ok(Number.isFinite(emptyFilter.totalDurationMs) && emptyFilter.totalDurationMs >= 0);
+      const missingFilter = await runStimulusRegression(project, iverilogPath, vvpPath, ['stimulus/nope.ivstim']);
+      assert.equal(missingFilter.ok, false);
+      assert.equal(missingFilter.items.length, 0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('timeline editing helpers: snapping, drag mapping, collisions and click insertion', () => {
     assert.equal(snapTimelineTime(12.36, 100), 12.4);
     assert.equal(snapTimelineTime(12.34, 100), 12.3);

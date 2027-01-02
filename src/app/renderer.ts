@@ -10,6 +10,7 @@ import type {
   WatchpointInput,
 } from './protocol';
 import { WaveformView } from './waveform';
+import { resolveWaveSignalDeclaration } from './wave-signal-reveal';
 import { evaluateBreakpointCondition } from './breakpoints';
 import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
 import { buildReplacePreview, replaceText, searchFiles, searchText, type ReplacePreview, type SearchMatch, type SearchOptions } from './search';
@@ -3231,6 +3232,27 @@ function renderWaveAddList(): void {
   }
 }
 
+function revealWaveSignal(path: string): void {
+  if (!project) {
+    showToast('请先打开项目，再跳转到信号源码声明', 'error');
+    return;
+  }
+  if (!path) {
+    showToast('信号路径为空，无法跳转到源码声明', 'error');
+    return;
+  }
+  rebuildIndexNow();
+  const hints = [project.config.top, project.config.synthesis.top].filter(Boolean);
+  const resolved = resolveWaveSignalDeclaration(verilogIndex, path, { topHints: hints });
+  if (!resolved || !project.verilogFiles.includes(resolved.symbol.file)) {
+    showToast(`无法在项目索引中定位信号「${path}」的源码声明`, 'error');
+    return;
+  }
+  if (viewMode === 'netlist') setView('code');
+  void openFile(resolved.symbol.file, { line: resolved.symbol.line });
+  showToast(`已定位源码：${resolved.symbol.file}:${resolved.symbol.line}（${resolved.moduleName}.${resolved.symbol.name}）`, 'success');
+}
+
 async function exportWaveformPng(): Promise<void> {
   const dataUrl = waveView.exportPng();
   if (!dataUrl) { showToast('当前没有可导出的波形信号', 'error'); return; }
@@ -5541,16 +5563,21 @@ async function runStimulus(): Promise<void> {
   if (totalChecks > 0) setStimulusStatus('正在仿真并比较输出…');
 }
 
+function formatRegressionDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  return `${Math.round(ms)} ms`;
+}
+
 function regressionReportText(result: RegressionResult): string {
   const lines: string[] = [];
   lines.push('批量激励回归报告');
   if (result.items.length) {
-    lines.push(`通过 ${result.passed}，失败 ${result.failed}，共 ${result.items.length} 个激励`);
+    lines.push(`通过 ${result.passed}，失败 ${result.failed}，共 ${result.items.length} 个激励，总耗时 ${formatRegressionDuration(result.totalDurationMs)}`);
   } else if (result.error) {
     lines.push(result.error);
   }
   for (const item of result.items) {
-    lines.push(`${item.ok ? '[通过]' : '[失败]'} ${item.file}（顶层 ${item.top}）：${item.summary}`);
+    lines.push(`${item.ok ? '[通过]' : '[失败]'} ${item.file}（顶层 ${item.top}，耗时 ${formatRegressionDuration(item.durationMs)}）：${item.summary}`);
     if (!item.ok && item.output) {
       lines.push('  日志尾部：');
       for (const line of item.output.split(/\r?\n/)) lines.push(`    ${line}`);
@@ -5559,58 +5586,150 @@ function regressionReportText(result: RegressionResult): string {
   return lines.join('\n') + '\n';
 }
 
-function renderRegressionDialog(result: RegressionResult): void {
+function updateRegressionButtons(): void {
+  const btn = document.getElementById('regression-rerun-failed') as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.disabled = regressionBusy || !regressionResult || regressionResult.items.length === 0 || regressionResult.failed === 0;
+}
+
+function mergeRegressionResult(previous: RegressionResult | null, next: RegressionResult): RegressionResult {
+  if (!previous || !previous.items.length) return next;
+  if (next.error && !next.items.length) return next;
+  const replacements = new Map(next.items.map(item => [item.file, item]));
+  const merged: RegressionResult['items'] = [];
+  const seen = new Set<string>();
+  let unchangedDuration = 0;
+  for (const item of previous.items) {
+    const replacement = replacements.get(item.file);
+    if (replacement) {
+      merged.push(replacement);
+      seen.add(item.file);
+    } else {
+      merged.push(item);
+      unchangedDuration += Number.isFinite(item.durationMs) ? Math.max(0, item.durationMs) : 0;
+    }
+  }
+  for (const item of next.items) {
+    if (!seen.has(item.file)) merged.push(item);
+  }
+  const passed = merged.filter(item => item.ok).length;
+  const failed = merged.length - passed;
+  return {
+    ok: failed === 0,
+    items: merged,
+    passed,
+    failed,
+    totalDurationMs: Math.round(unchangedDuration + (Number.isFinite(next.totalDurationMs) ? next.totalDurationMs : 0)),
+  };
+}
+
+function openRegressionItemStimulus(item: { file: string; top: string }): void {
+  if (!project) return;
+  if (!project.modules.includes(item.top)) {
+    showToast(`顶层模块 ${item.top} 不在当前项目中，无法在激励页打开`, 'error');
+    return;
+  }
+  $dialog('regression-dialog').close();
+  const select = $select('stim-top');
+  if (select.value !== item.top) {
+    select.value = item.top;
+    select.dispatchEvent(new Event('change'));
+  }
+  setActivePanel('stimulus');
+  if (!stimBusy && (stimLoadedTop !== item.top || !stimModel)) void loadStimulusPorts();
+  const expected = `stimulus/${item.top}.ivstim`;
+  if (item.file !== expected) {
+    showToast(`已切换顶层 ${item.top}；激励页按约定读取 ${expected}（回归项为 ${item.file}）`, 'info');
+  } else {
+    showToast(`已在激励页打开 ${item.file}`, 'success');
+  }
+}
+
+function renderRegressionDialog(result: RegressionResult, note?: string): void {
   regressionResult = result;
   const summary = $('regression-summary');
   const hasError = !!result.error && !result.items.length;
   const ok = result.ok && !hasError;
   summary.className = `ref-summary ${ok ? 'ok' : 'bad'}`;
+  const durationText = `总耗时 ${formatRegressionDuration(result.totalDurationMs)}`;
   summary.textContent = result.items.length
-    ? `回归完成：通过 ${result.passed}，失败 ${result.failed}（共 ${result.items.length} 个激励）`
+    ? `回归完成：通过 ${result.passed}，失败 ${result.failed}（共 ${result.items.length} 个激励，${durationText}）${note ? ` · ${note}` : ''}`
     : (result.error ?? '没有可运行的激励文件');
   const list = $('regression-list');
   list.replaceChildren();
   if (!result.items.length) {
     list.append(el('div', 'netlist-empty', result.error ?? '没有可运行的激励文件'));
+    updateRegressionButtons();
     return;
   }
   for (const item of result.items) {
     const row = el('div', `regression-item ${item.ok ? 'passed' : 'failed'}`);
     const head = el('div', 'regression-head');
     head.append(el('span', `regression-badge ${item.ok ? 'ok' : 'fail'}`, item.ok ? '通过' : '失败'));
-    head.append(el('span', 'regression-file', item.file));
+    const fileLabel = el('span', 'regression-file', item.file);
+    fileLabel.title = `顶层 ${item.top}，耗时 ${formatRegressionDuration(item.durationMs)}`;
+    head.append(fileLabel);
     head.append(el('span', 'regression-top', `顶层 ${item.top}`));
+    head.append(el('span', 'regression-duration', `耗时 ${formatRegressionDuration(item.durationMs)}`));
+    if (project?.modules.includes(item.top)) {
+      const openBtn = el('button', 'regression-open', '在激励页打开') as HTMLButtonElement;
+      openBtn.type = 'button';
+      openBtn.title = `切换到激励页并载入顶层 ${item.top}`;
+      openBtn.onclick = (event) => {
+        event.stopPropagation();
+        openRegressionItemStimulus(item);
+      };
+      head.append(openBtn);
+    }
     row.append(head);
     row.append(el('div', 'regression-summary-text', item.summary));
     if (!item.ok && item.output) row.append(el('pre', 'regression-log', item.output));
+    if (!item.ok) {
+      fileLabel.classList.add('clickable');
+      fileLabel.title = `点击在激励页打开顶层 ${item.top}`;
+      fileLabel.onclick = (event) => {
+        event.stopPropagation();
+        openRegressionItemStimulus(item);
+      };
+    }
     list.append(row);
   }
   $button('regression-copy').disabled = false;
+  updateRegressionButtons();
 }
 
-async function runRegressionSuite(): Promise<void> {
+async function runRegressionSuite(files?: string[]): Promise<void> {
   if (!project || regressionBusy) return;
+  const filterFiles = files && files.length ? [...new Set(files)] : undefined;
+  const previousResult = regressionResult;
   regressionBusy = true;
   updateStimControls();
+  updateRegressionButtons();
   const dialog = $dialog('regression-dialog');
   const summary = $('regression-summary');
   summary.className = 'ref-summary';
-  summary.textContent = '正在批量运行激励回归…';
+  summary.textContent = filterFiles ? `正在仅重跑 ${filterFiles.length} 个失败激励…` : '正在批量运行激励回归…';
   const list = $('regression-list');
-  list.replaceChildren(el('div', 'netlist-empty', '正在读取端口、编译并运行 stimulus/*.ivstim，请稍候…'));
+  list.replaceChildren(el('div', 'netlist-empty', filterFiles
+    ? '正在重新读取端口、编译并运行所选失败激励，请稍候…'
+    : '正在读取端口、编译并运行 stimulus/*.ivstim，请稍候…'));
   $button('regression-copy').disabled = true;
   if (!dialog.open) dialog.showModal();
   try {
-    const result = await api.runStimulusRegression();
-    renderRegressionDialog(result);
+    const raw = await api.runStimulusRegression(filterFiles);
+    const result = filterFiles ? mergeRegressionResult(previousResult, raw) : raw;
+    renderRegressionDialog(result, filterFiles ? `本次仅重跑 ${filterFiles.length} 个失败激励` : undefined);
     if (result.ok) showToast(`回归通过：${result.passed} 个激励全部通过`, 'success');
     else showToast(`回归完成：${result.passed} 通过 / ${result.failed} 失败`, 'error');
   } catch (error) {
-    renderRegressionDialog({ ok: false, items: [], passed: 0, failed: 0, error: errorText(error) });
+    renderRegressionDialog({
+      ok: false, items: [], passed: 0, failed: 0, totalDurationMs: 0, error: errorText(error),
+    });
     showToast(`批量回归失败：${errorText(error)}`, 'error');
   } finally {
     regressionBusy = false;
     updateStimControls();
+    updateRegressionButtons();
   }
 }
 
@@ -6001,6 +6120,15 @@ function bindStimulusPanel(): void {
   $button('stim-checkpoints').onclick = openStimCheckpointsDialog;
   $button('stim-assertions').onclick = openStimAssertionsDialog;
   $button('stim-regression').onclick = () => { void runRegressionSuite(); };
+  $button('regression-rerun-failed').onclick = () => {
+    if (!regressionResult || regressionBusy) return;
+    const failedFiles = [...new Set(regressionResult.items.filter(item => !item.ok).map(item => item.file))];
+    if (!failedFiles.length) {
+      showToast('当前没有失败激励可重跑', 'info');
+      return;
+    }
+    void runRegressionSuite(failedFiles);
+  };
   $button('stim-auto').onclick = () => {
     if (!project || !stimPorts.length || !stimTop) { showToast('请先读取端口', 'error'); return; }
     const previousExpect = stimModel?.expect ? { ...stimModel.expect } : {};
@@ -6538,6 +6666,7 @@ async function init(): Promise<void> {
     onNextMismatch: () => jumpReferenceMismatch(1),
     onReferenceVcdFile: file => { void loadReferenceVcdFile(file); },
     onManageSignalGroups: openWaveGroupsDialog,
+    onRevealSignal: path => revealWaveSignal(path),
     notify: (message, kind) => showToast(message, kind ?? 'success'),
     onDropSignal: (name, added) => {
       if (!added) showToast(`无法添加波形信号：${name}（当前没有波形数据）`, 'error');

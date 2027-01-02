@@ -15,7 +15,7 @@ export interface WaveGroupEntry {
   fullWidth?: boolean;
 }
 
-const RADIX_VALUES: Radix[] = ['bin', 'hex', 'dec', 'oct'];
+const RADIX_VALUES: Radix[] = ['bin', 'hex', 'dec', 'sdec', 'oct', 'ascii'];
 
 export function isRadix(value: unknown): value is Radix {
   return typeof value === 'string' && (RADIX_VALUES as string[]).includes(value);

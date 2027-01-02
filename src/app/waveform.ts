@@ -41,6 +41,8 @@ export interface WaveformOptions {
   onManageSignalGroups?: () => void;
   /** Called when a signal name is dropped from the signal panel. */
   onDropSignal?: (name: string, added: boolean) => void;
+  /** Called when the user double-clicks a signal row or chooses 「跳转到源码声明」. */
+  onRevealSignal?: (path: string) => void;
   /** Show a transient UI notification (e.g. after copying a value). */
   notify?: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
@@ -53,9 +55,10 @@ interface Segment {
 
 const COLORS = ['#5ae9bd', '#7aa2f7', '#f3b966', '#bb9af7', '#f7768e', '#73daca', '#e0af68', '#9ece6a'];
 const RADIX_LABELS: Record<Radix, string> = {
-  bin: '二进制', hex: '十六进制', dec: '十进制', oct: '八进制',
+  bin: '二进制', hex: '十六进制', dec: '十进制', sdec: '有符号', oct: '八进制', ascii: 'ASCII',
 };
-const RADIX_ORDER: Radix[] = ['bin', 'hex', 'dec', 'oct'];
+const RADIX_ORDER: Radix[] = ['bin', 'hex', 'dec', 'sdec', 'oct', 'ascii'];
+const RADIX_TOOLTIP = '点击切换进制（二进制/十六进制/十进制/有符号十进制/八进制/ASCII）';
 const ROW_HEIGHT = 30;
 const HEADER_HEIGHT = 26;
 const PAD_LEFT = 10;
@@ -848,7 +851,7 @@ export class WaveformView {
       row.style.height = `${ROW_HEIGHT}px`;
       row.dataset.path = sig.var.displayPath;
       row.draggable = true;
-      row.title = '拖动调整信号顺序；双击切换二进制/十六进制';
+      row.title = '拖动调整信号顺序；单击选中；双击跳转到源码声明；右键切换进制或复制值';
       row.onclick = () => this.selectSignal(sig);
       const swatch = document.createElement('span');
       swatch.className = 'wave-swatch';
@@ -861,16 +864,12 @@ export class WaveformView {
       radixBtn.type = 'button';
       radixBtn.className = 'wave-radix';
       radixBtn.textContent = RADIX_LABELS[sig.radix];
-      radixBtn.title = '点击切换进制';
+      radixBtn.title = RADIX_TOOLTIP;
       radixBtn.setAttribute('aria-label', `切换 ${sig.var.displayPath} 进制`);
       radixBtn.onclick = (event) => {
         event.stopPropagation();
         const next = RADIX_ORDER[(RADIX_ORDER.indexOf(sig.radix) + 1) % RADIX_ORDER.length];
-        sig.radix = next;
-        radixBtn.textContent = RADIX_LABELS[next];
-        this.updateValues();
-        this.updateStats();
-        this.paint();
+        this.setSignalRadix(sig, next);
       };
       const value = document.createElement('span');
       value.className = 'wave-value';
@@ -891,13 +890,10 @@ export class WaveformView {
         this.paint();
       };
       row.append(swatch, name, radixBtn, value, remove);
-      row.addEventListener('dblclick', () => {
-        // 双击信号行：切换二进制/十六进制。
-        sig.radix = sig.radix === 'bin' ? 'hex' : 'bin';
-        radixBtn.textContent = RADIX_LABELS[sig.radix];
-        this.updateValues();
-        this.updateStats();
-        this.paint();
+      row.addEventListener('dblclick', (event) => {
+        // 双击信号行：跳转到源码声明（按钮上的双击不触发）。
+        if ((event.target as HTMLElement | null)?.closest('button')) return;
+        this.revealSignal(sig);
       });
       row.addEventListener('contextmenu', (event) => {
         event.preventDefault();
@@ -1074,9 +1070,15 @@ export class WaveformView {
       };
       menu.append(item);
     };
+    addItem('跳转到源码声明', () => { this.revealSignal(sig); });
     addItem('复制值', () => { void this.copySignalValue(sig); });
     addItem('复制「信号名 = 值」', () => { void this.copySignalAssignment(sig); });
     addItem('复制全部信号值', () => { void this.copyAllValues(); });
+    for (const radix of RADIX_ORDER) {
+      addItem(`${radix === sig.radix ? '✓ ' : '　'}进制：${RADIX_LABELS[radix]}`, () => {
+        this.setSignalRadix(sig, radix);
+      });
+    }
     document.body.append(menu);
     this.rowMenu = menu;
     const rect = menu.getBoundingClientRect();
@@ -1091,6 +1093,20 @@ export class WaveformView {
     setTimeout(() => {
       if (this.rowMenu === menu) document.addEventListener('pointerdown', close, true);
     }, 0);
+  }
+
+  private setSignalRadix(sig: WaveSignal, radix: Radix): void {
+    if (sig.radix === radix) return;
+    sig.radix = radix;
+    this.updateRadixAndNames();
+    this.updateValues();
+    this.updateStats();
+    this.paint();
+  }
+
+  private revealSignal(sig: WaveSignal): void {
+    if (this.options.onRevealSignal) this.options.onRevealSignal(sig.var.path);
+    else this.options.notify?.(`未提供源码定位功能：${sig.var.displayPath}`, 'error');
   }
 
   private selectSignal(sig: WaveSignal): void {

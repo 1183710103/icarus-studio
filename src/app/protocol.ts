@@ -321,6 +321,8 @@ export interface RegressionItem {
   status: 'passed' | 'failed';
   summary: string;
   output?: string;
+  /** Wall-clock run duration of this stimulus in milliseconds. */
+  durationMs: number;
 }
 
 export interface RegressionResult {
@@ -328,6 +330,8 @@ export interface RegressionResult {
   items: RegressionItem[];
   passed: number;
   failed: number;
+  /** Wall-clock duration of the whole regression run in milliseconds. */
+  totalDurationMs: number;
   error?: string;
 }
 
@@ -395,7 +399,7 @@ export interface IpcApi {
     params?: Record<string, string>;
     parameterOverrides?: Record<string, string>;
   }): Promise<PortInfo[]>;
-  runStimulusRegression(): Promise<RegressionResult>;
+  runStimulusRegression(files?: string[]): Promise<RegressionResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
   openTextFile(req?: OpenTextFileRequest): Promise<TextFile | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;

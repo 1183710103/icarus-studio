@@ -33,6 +33,7 @@ import {
 import { VCD_PROBE_MODULE, vcdProbeArgs, vcdProbeSource, verilogStringLiteral } from '../src/icarus-vcd';
 import { conditionSignals, evaluateBreakpointCondition, formatBreakpointLog } from '../src/app/breakpoints';
 import { buildModuleHierarchy, isTbModuleName } from '../src/app/module-hierarchy';
+import { resolveWaveSignalDeclaration } from '../src/app/wave-signal-reveal';
 import { buildProjectIndex } from '../src/app/verilog-index';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
@@ -188,6 +189,28 @@ async function main(): Promise<void> {
     assert.equal(formatValue('1010', 8, 'hex'), 'A');
     assert.equal(formatValue('1010', 8, 'bin'), '00001010');
     assert.equal(formatValue('1x', 4, 'dec'), 'X');
+    // Signed decimal two's-complement formatting.
+    assert.equal(formatValue('01111111', 8, 'sdec'), '127');
+    assert.equal(formatValue('11111111', 8, 'sdec'), '-1');
+    assert.equal(formatValue('10000000', 8, 'sdec'), '-128');
+    assert.equal(formatValue('1', 1, 'sdec'), '-1');
+    assert.equal(formatValue('0', 1, 'sdec'), '0');
+    assert.equal(formatValue('xxxxxxxx', 8, 'sdec'), 'x');
+    assert.equal(formatValue('zzzzzzzz', 8, 'sdec'), 'z');
+    assert.equal(formatValue('0000xxxx', 8, 'sdec'), 'X');
+    // ASCII byte formatting: printable characters direct, non-printable escaped.
+    assert.equal(formatValue('01000001', 8, 'ascii'), 'A');
+    assert.equal(formatValue('0100000101000010', 16, 'ascii'), 'AB');
+    assert.equal(formatValue('00100000', 8, 'ascii'), ' ');
+    assert.equal(formatValue('00000000', 8, 'ascii'), '\\x00');
+    assert.equal(formatValue('00001010', 8, 'ascii'), '\\x0A');
+    assert.equal(formatValue('11111111', 8, 'ascii'), '\\xFF');
+    assert.equal(formatValue('01011100', 8, 'ascii'), '\\\\');
+    assert.equal(formatValue('0000110001000001', 16, 'ascii'), '\\x0CA');
+    assert.equal(formatValue('0101', 4, 'ascii'), '\\x05');
+    assert.equal(formatValue('xxxxxxxx', 8, 'ascii'), 'x');
+    assert.equal(formatValue('zzzzzzzz', 8, 'ascii'), 'z');
+    assert.equal(formatValue('0000xxxx', 8, 'ascii'), 'X');
     assert.equal(normalizeBits('1', 4), '0001');
     assert.equal(normalizeBits('x1', 4), 'xxx1');
     assert.equal(normalizeBits('101010', 4), '1010');
@@ -479,6 +502,14 @@ async function main(): Promise<void> {
     });
     assert.deepEqual(normalizeWaveGroups(null), {});
     assert.deepEqual(normalizeWaveGroups('bad'), {});
+    // New radices are accepted in saved groups.
+    assert.deepEqual(normalizeWaveGroupEntries([
+      { path: 'tb.signed', radix: 'sdec' },
+      { path: 'tb.text', radix: 'ascii' },
+    ]), [
+      { path: 'tb.signed', radix: 'sdec' },
+      { path: 'tb.text', radix: 'ascii' },
+    ]);
   });
 
   await test('waveform row reorder uses pre-removal insertion points', () => {
@@ -833,6 +864,56 @@ b11111111 "
     assert.equal(buildModuleHierarchy(multi.modules.values(), []).topName, 'alpha');
     assert.equal(buildModuleHierarchy(multi.modules.values(), ['beta']).topName, 'beta');
     assert.deepEqual(buildModuleHierarchy(multi.modules.values(), ['beta']).designRoots.map(node => node.moduleName), ['alpha', 'beta']);
+  });
+
+
+  await test('wave signal reveal resolver maps hierarchical paths to declarations', () => {
+    const index = buildProjectIndex([
+      { path: 'rtl/leaf.v', text: `module leaf(input wire a, output wire [7:0] data);\n  assign data = {8{a}};\nendmodule\n` },
+      { path: 'rtl/top.v', text: `module top(input wire clk, output wire [7:0] data);\n  wire [3:0] count;\n  leaf u_leaf(.a(clk), .data(data));\nendmodule\n` },
+      { path: 'tb/tb_top.v', text: `module tb_top;\n  reg clk;\n  top dut(.clk(clk));\nendmodule\n` },
+    ]);
+    const local = resolveWaveSignalDeclaration(index, 'tb_top.clk');
+    assert.equal(local?.moduleName, 'tb_top');
+    assert.equal(local?.symbol.file, 'tb/tb_top.v');
+    assert.equal(local?.symbol.line, 2);
+    assert.equal(local?.instances.length, 0);
+    assert.equal(local?.viaFallback, false);
+
+    const deep = resolveWaveSignalDeclaration(index, 'tb_top.dut.u_leaf.data');
+    assert.equal(deep?.moduleName, 'leaf');
+    assert.equal(deep?.symbol.file, 'rtl/leaf.v');
+    assert.equal(deep?.symbol.line, 1);
+    assert.deepEqual(deep?.instances.map(inst => [inst.name, inst.moduleName]), [['dut', 'top'], ['u_leaf', 'leaf']]);
+    assert.equal(deep?.viaFallback, false);
+
+    const mid = resolveWaveSignalDeclaration(index, 'tb_top.dut.count[3:0]');
+    assert.equal(mid?.moduleName, 'top');
+    assert.equal(mid?.symbol.name, 'count');
+    assert.equal(mid?.symbol.file, 'rtl/top.v');
+
+    // Path starting at an instance needs top hints.
+    const hinted = resolveWaveSignalDeclaration(index, 'dut.u_leaf.a', { topHints: ['top'] });
+    assert.equal(hinted?.moduleName, 'leaf');
+    assert.equal(hinted?.symbol.name, 'a');
+    assert.equal(hinted?.viaFallback, true);
+
+    // Generated testbench wrapper scope is ignored via a top hint.
+    const wrapped = resolveWaveSignalDeclaration(index, 'iv_tb_top.dut.count', { topHints: ['top'] });
+    assert.equal(wrapped?.moduleName, 'top');
+    assert.equal(wrapped?.symbol.name, 'count');
+    assert.equal(wrapped?.viaFallback, true);
+
+    // Module-only path resolves to the module declaration.
+    const modOnly = resolveWaveSignalDeclaration(index, 'tb_top');
+    assert.equal(modOnly?.symbol.kind, 'module');
+    assert.equal(modOnly?.symbol.name, 'tb_top');
+
+    // Unknown paths fail cleanly.
+    assert.equal(resolveWaveSignalDeclaration(index, 'tb_top.missing'), undefined);
+    assert.equal(resolveWaveSignalDeclaration(index, 'tb_top.dut.missing'), undefined);
+    assert.equal(resolveWaveSignalDeclaration(index, ''), undefined);
+    assert.equal(resolveWaveSignalDeclaration(index, 'unknown.signal'), undefined);
   });
 
   await test('project debug config normalizes watchpoints and keeps legacy string watches', async () => {
