@@ -57,6 +57,14 @@ import {
   type InstanceConnectionStyle, type ModuleSignature,
 } from './module-instance';
 import { computeVerilogFoldingRanges } from './verilog-folding';
+import {
+  checksOverviewCounts, filterStimulusSummaries,
+  type ChecksOverviewCategory, type StimulusFileSummary,
+} from './checks-overview';
+import {
+  collectModuleDoc, generateModuleHeaderComment, renderModuleMarkdown, renderProjectMarkdown,
+  type ModuleDoc,
+} from './module-docs';
 
 Object.assign(globalThis, { MonacoEnvironment: { getWorker: () => new Worker('./editor-worker.js') } });
 
@@ -434,6 +442,12 @@ interface StimTimelineDrag {
 }
 let stimTimelineDrag: StimTimelineDrag | null = null;
 let stimSuppressTimelineClickUntil = 0;
+let stimPendingFocus: string | null = null;
+let checksOverviews: StimulusFileSummary[] = [];
+let checksOverviewCategory: ChecksOverviewCategory = 'all';
+let checksOverviewQuery = '';
+let checksOverviewLoading = false;
+let checksOverviewError = '';
 
 let verilogIndex: ProjectIndex = buildProjectIndex([]);
 let indexTexts = new Map<string, string>();
@@ -2063,6 +2077,10 @@ function applyProject(next: ProjectData): void {
   if (searchDialog?.open) searchDialog.close();
   const waveGroupsDialog = document.getElementById('wave-groups-dialog') as HTMLDialogElement | null;
   if (waveGroupsDialog?.open) waveGroupsDialog.close();
+  const checksOverviewDialog = document.getElementById('checks-overview-dialog') as HTMLDialogElement | null;
+  if (checksOverviewDialog?.open) checksOverviewDialog.close();
+  const moduleDocsDialog = document.getElementById('module-docs-dialog') as HTMLDialogElement | null;
+  if (moduleDocsDialog?.open) moduleDocsDialog.close();
   const recoveryDialog = document.getElementById('recovery-dialog') as HTMLDialogElement | null;
   if (recoveryDialog?.open) recoveryDialog.close();
   const cmdDialog = document.getElementById('cmd-dialog') as HTMLDialogElement | null;
@@ -3844,6 +3862,16 @@ function workbenchCommands(): PaletteCommand[] {
       keywords: ['module', 'instance', 'instantiate', 'insert module'], run: openModuleInstanceDialog,
     },
     {
+      id: 'docs-copy-current-module', title: '复制当前模块文档(Markdown)', category: '文档',
+      keywords: ['docs', 'documentation', 'markdown', 'module', '文档', '模块'],
+      run: () => { void copyCurrentModuleDocumentation(); },
+    },
+    {
+      id: 'docs-project', title: '生成项目模块文档…', category: '文档',
+      keywords: ['docs', 'documentation', 'markdown', 'project', '文档', '模块'],
+      run: () => { void openProjectModuleDocsDialog(); },
+    },
+    {
       id: 'goto-definition', title: '转到定义', category: '编辑', shortcut: 'F12',
       keywords: ['go to definition', 'definition', 'symbol'], run: () => runEditorAction('editor.action.revealDefinition'),
     },
@@ -3935,6 +3963,11 @@ function workbenchCommands(): PaletteCommand[] {
     {
       id: 'stim-assertions', title: '激励：断言…', category: '激励', keywords: ['stimulus', 'assertion', 'assert'],
       run: () => { setActivePanel('stimulus'); openStimAssertionsDialog(); },
+    },
+    {
+      id: 'checks-overview', title: '检查与断言总览…', category: '激励',
+      keywords: ['checks', 'assertions', 'overview', 'stimulus', '检查', '断言', '总览'],
+      run: () => { openChecksOverviewDialog(); },
     },
     {
       id: 'stim-preview', title: '激励：预览生成的 testbench', category: '激励',
@@ -4215,6 +4248,384 @@ function bindCommandPalette(): void {
       event.preventDefault();
       dialog.close();
     }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Checks & assertions overview                                        */
+/* ------------------------------------------------------------------ */
+
+function updateChecksOverviewTabs(): void {
+  document.querySelectorAll<HTMLButtonElement>('#checks-tabs .checks-tab').forEach(tab => {
+    const active = tab.dataset.checksCat === checksOverviewCategory;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
+  });
+}
+
+function renderChecksOverview(): void {
+  const list = document.getElementById('checks-overview-list');
+  const summaryBox = document.getElementById('checks-overview-summary');
+  if (!list || !summaryBox) return;
+  updateChecksOverviewTabs();
+  list.replaceChildren();
+  if (checksOverviewLoading) {
+    summaryBox.className = 'ref-summary';
+    summaryBox.textContent = '正在扫描项目 stimulus/*.ivstim 检查与断言…';
+    list.append(el('div', 'netlist-empty', '正在读取激励文件…'));
+    return;
+  }
+  if (checksOverviewError) {
+    summaryBox.className = 'ref-summary bad';
+    summaryBox.textContent = checksOverviewError;
+    list.append(el('div', 'netlist-empty', checksOverviewError));
+    return;
+  }
+  const counts = checksOverviewCounts(checksOverviews);
+  const filtered = filterStimulusSummaries(checksOverviews, {
+    query: checksOverviewQuery,
+    category: checksOverviewCategory,
+  });
+  const filtersActive = checksOverviewQuery.trim() !== '' || checksOverviewCategory !== 'all';
+  summaryBox.className = `ref-summary${checksOverviews.length && !counts.warnings ? ' ok' : ''}`;
+  const summaryParts = [
+    `共 ${counts.files} 个激励文件`,
+    `${counts.tops} 个顶层`,
+    `最终期望 ${counts.expect} 项`,
+    `检查点 ${counts.checkpoints} 项`,
+    `断言 ${counts.assertions} 项`,
+  ];
+  if (counts.warnings) summaryParts.push(`解析警告 ${counts.warnings} 条`);
+  if (filtersActive) summaryParts.push(`当前显示 ${filtered.length}/${counts.files} 个文件`);
+  summaryBox.textContent = summaryParts.join(' · ');
+  if (!checksOverviews.length) {
+    list.append(el('div', 'netlist-empty', '项目 stimulus 目录中没有 .ivstim 激励文件'));
+    return;
+  }
+  if (!filtered.length) {
+    list.append(el('div', 'netlist-empty', '没有匹配的检查或断言'));
+    return;
+  }
+  const originals = new Map(checksOverviews.map(item => [item.file, item] as const));
+  for (const summary of filtered) {
+    const original = originals.get(summary.file) ?? summary;
+    const group = el('div', 'checks-group');
+    const head = el('div', 'checks-group-head');
+    const fileButton = el('button', 'checks-file-link', original.file) as HTMLButtonElement;
+    fileButton.type = 'button';
+    fileButton.title = `在激励页打开顶层 ${original.top}`;
+    fileButton.onclick = () => { void openChecksOverviewStimulus(original); };
+    head.append(fileButton);
+    head.append(el('span', 'checks-top', `顶层 ${original.top}`));
+    head.append(el('span', 'checks-stop', `结束 ${formatNs(original.stopTime)} ns`));
+    head.append(el('span', 'checks-counts', `期望 ${original.expect.length} · 检查点 ${original.checks.length} · 断言 ${original.assertions.length}`));
+    const openButton = el('button', 'regression-open checks-open', '在激励页打开') as HTMLButtonElement;
+    openButton.type = 'button';
+    openButton.title = `切换到激励页并载入顶层 ${original.top}`;
+    openButton.onclick = () => { void openChecksOverviewStimulus(original); };
+    head.append(openButton);
+    group.append(head);
+    if (summary.warnings.length) {
+      const warningBox = el('div', 'checks-warnings');
+      for (const warning of summary.warnings) warningBox.append(el('div', 'checks-warning', `⚠ ${warning}`));
+      group.append(warningBox);
+    }
+    let rowCount = 0;
+    for (const entry of summary.expect) {
+      rowCount += 1;
+      const row = el('button', 'checks-row check-expect') as HTMLButtonElement;
+      row.type = 'button';
+      row.title = `在激励页打开顶层 ${original.top} 并定位端口 ${entry.port}`;
+      row.append(el('span', 'checks-kind expect', '最终期望'));
+      row.append(el('span', 'checks-name mono', entry.port));
+      row.append(el('span', 'checks-value mono', entry.value));
+      row.onclick = () => { void openChecksOverviewStimulus(original, entry.port); };
+      group.append(row);
+    }
+    for (const entry of summary.checks) {
+      rowCount += 1;
+      const row = el('button', 'checks-row check-checkpoint') as HTMLButtonElement;
+      row.type = 'button';
+      row.title = `在激励页打开顶层 ${original.top} 并定位端口 ${entry.port}`;
+      row.append(el('span', 'checks-kind checkpoint', '检查点'));
+      row.append(el('span', 'checks-time mono', `${formatNs(entry.time)} ns`));
+      row.append(el('span', 'checks-name mono', entry.port));
+      row.append(el('span', 'checks-value mono', entry.expected));
+      row.onclick = () => { void openChecksOverviewStimulus(original, entry.port); };
+      group.append(row);
+    }
+    for (const entry of summary.assertions) {
+      rowCount += 1;
+      const row = el('button', 'checks-row check-assertion') as HTMLButtonElement;
+      row.type = 'button';
+      row.title = `在激励页打开顶层 ${original.top} 并定位信号 ${entry.signal}`;
+      row.append(el('span', 'checks-kind assertion', '断言'));
+      row.append(el('span', 'checks-time mono', `${formatNs(entry.time)} ns`));
+      row.append(el('span', 'checks-name mono', entry.signal));
+      row.append(el('span', 'checks-value mono', `${entry.op} ${entry.value}`));
+      row.onclick = () => { void openChecksOverviewStimulus(original, entry.signal); };
+      group.append(row);
+    }
+    if (!rowCount) group.append(el('div', 'checks-empty-row', '当前筛选下该文件没有匹配条目'));
+    list.append(group);
+  }
+}
+
+async function refreshChecksOverview(): Promise<void> {
+  if (!project) {
+    checksOverviews = [];
+    checksOverviewError = '请先打开项目';
+    checksOverviewLoading = false;
+    renderChecksOverview();
+    return;
+  }
+  checksOverviewLoading = true;
+  checksOverviewError = '';
+  renderChecksOverview();
+  try {
+    const result = await api.listStimulusChecks();
+    if (!result.ok) {
+      checksOverviews = [];
+      checksOverviewError = result.error ?? '读取检查与断言失败';
+    } else {
+      checksOverviews = result.summaries ?? [];
+    }
+  } catch (error) {
+    checksOverviews = [];
+    checksOverviewError = `读取检查与断言失败：${errorText(error)}`;
+  } finally {
+    checksOverviewLoading = false;
+    renderChecksOverview();
+  }
+}
+
+function openChecksOverviewDialog(): void {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  checksOverviewCategory = 'all';
+  checksOverviewQuery = '';
+  const input = document.getElementById('checks-search') as HTMLInputElement | null;
+  if (input) input.value = '';
+  const dialog = $dialog('checks-overview-dialog');
+  if (!dialog.open) dialog.showModal();
+  void refreshChecksOverview();
+}
+
+async function openChecksOverviewStimulus(summary: StimulusFileSummary, focusName?: string): Promise<void> {
+  if (!project) return;
+  if (!project.modules.includes(summary.top)) {
+    showToast(`顶层模块 ${summary.top} 不在当前项目中，无法在激励页打开`, 'error');
+    return;
+  }
+  const dialog = $dialog('checks-overview-dialog');
+  if (dialog.open) dialog.close();
+  const select = $select('stim-top');
+  if (![...select.options].some(opt => opt.value === summary.top)) syncStimTopOptions();
+  const sameTop = select.value === summary.top;
+  stimPendingFocus = focusName ?? null;
+  if (!sameTop) {
+    select.value = summary.top;
+    select.dispatchEvent(new Event('change'));
+  }
+  setActivePanel('stimulus');
+  // Selecting the top or showing the stimulus panel may already have started
+  // an async port load; keep stimPendingFocus so that load can consume it.
+  if (stimBusy) return;
+  if (stimLoadedTop !== summary.top || !stimModel || !stimPorts.length) {
+    await loadStimulusPorts();
+  } else if (focusName) {
+    if (stimPorts.some(port => port.name === focusName)) {
+      stimSelected = focusName;
+      renderStimSignals();
+      renderStimEditor();
+    }
+    stimPendingFocus = null;
+  }
+}
+
+function bindChecksOverviewDialog(): void {
+  const dialog = $dialog('checks-overview-dialog');
+  const close = () => dialog.close();
+  $('checks-overview-close').addEventListener('click', close);
+  $('checks-overview-ok').addEventListener('click', close);
+  $('checks-refresh').addEventListener('click', () => { void refreshChecksOverview(); });
+  const search = document.getElementById('checks-search') as HTMLInputElement | null;
+  search?.addEventListener('input', () => {
+    checksOverviewQuery = search.value;
+    renderChecksOverview();
+  });
+  $('checks-tabs').addEventListener('click', event => {
+    const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.checks-tab');
+    if (!target) return;
+    const category = target.dataset.checksCat;
+    if (category !== 'all' && category !== 'expect' && category !== 'checkpoint' && category !== 'assertion') return;
+    checksOverviewCategory = category;
+    renderChecksOverview();
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Module documentation (Markdown + header comment)                    */
+/* ------------------------------------------------------------------ */
+
+function moduleAtEditorForDocs(): ModuleInfo | null {
+  if (!activePath || !editor?.getModel() || !docs.has(activePath)) return null;
+  rebuildIndexNow();
+  const modules = [...verilogIndex.modules.values()]
+    .filter(mod => mod.file === activePath)
+    .sort((a, b) => a.line - b.line);
+  if (!modules.length) return null;
+  const position = editor.getPosition();
+  if (position) {
+    const hit = moduleAtPosition(verilogIndex, activePath, position.lineNumber);
+    if (hit) return hit;
+    const next = modules.find(mod => mod.line >= position.lineNumber);
+    if (next) return next;
+  }
+  return modules[0] ?? null;
+}
+
+async function ensureProjectIndexForDocs(): Promise<void> {
+  if (project && project.verilogFiles.length && indexTexts.size === 0) {
+    await refreshProjectIndex();
+  }
+  rebuildIndexNow();
+}
+
+function showModuleDocsDialog(title: string, text: string, note: string): void {
+  $('module-docs-title').textContent = title;
+  $('module-docs-note').textContent = note;
+  const textarea = $textarea('module-docs-text');
+  textarea.value = text;
+  const dialog = $dialog('module-docs-dialog');
+  if (!dialog.open) dialog.showModal();
+  textarea.focus();
+  textarea.setSelectionRange(0, 0);
+  textarea.scrollTop = 0;
+}
+
+async function copyCurrentModuleDocumentation(): Promise<void> {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  if (!activePath || !editor?.getModel()) {
+    showToast('请先打开一个 Verilog 源文件', 'info');
+    return;
+  }
+  await ensureProjectIndexForDocs();
+  const mod = moduleAtEditorForDocs();
+  if (!mod) {
+    showToast('当前文件中没有已索引的模块', 'error');
+    return;
+  }
+  const doc = collectModuleDoc(verilogIndex, mod.name);
+  if (!doc) {
+    showToast(`未能在索引中找到模块 ${mod.name}`, 'error');
+    return;
+  }
+  const ok = await copyToClipboard(renderModuleMarkdown(doc));
+  showToast(ok ? `已复制模块 ${mod.name} 的 Markdown 文档` : '复制失败：无法访问剪贴板', ok ? 'success' : 'error');
+}
+
+async function openProjectModuleDocsDialog(): Promise<void> {
+  if (!project) {
+    showToast('请先打开项目', 'error');
+    return;
+  }
+  await ensureProjectIndexForDocs();
+  const count = verilogIndex.modules.size;
+  if (!count) {
+    showToast('项目中没有已索引的模块', 'info');
+    return;
+  }
+  const markdown = renderProjectMarkdown(verilogIndex);
+  showModuleDocsDialog(
+    '项目模块文档',
+    markdown,
+    `已根据项目索引生成 ${count} 个模块的 Markdown 文档（端口、参数与实例）。可直接编辑、复制或导出。`,
+  );
+}
+
+async function insertModuleHeaderCommentAction(): Promise<void> {
+  if (!activePath || !editor?.getModel()) {
+    showToast('请先打开一个 Verilog 源文件', 'info');
+    return;
+  }
+  await ensureProjectIndexForDocs();
+  const mod = moduleAtEditorForDocs();
+  if (!mod) {
+    showToast('光标所在文件中没有已索引的模块', 'error');
+    return;
+  }
+  const doc = collectModuleDoc(verilogIndex, mod.name);
+  const model = editor.getModel();
+  if (!doc || !model) return;
+  const header = generateModuleHeaderComment(doc);
+  const lineNumber = clamp(mod.line, 1, model.getLineCount());
+  editor.pushUndoStop();
+  editor.executeEdits('ivstudio.insertModuleHeaderComment', [{
+    range: new monaco.Range(lineNumber, 1, lineNumber, 1),
+    text: header + '\n',
+    forceMoveMarkers: true,
+  }]);
+  editor.pushUndoStop();
+  const insertedLines = header.split('\n').length;
+  editor.setPosition({ lineNumber: Math.min(model.getLineCount(), lineNumber + insertedLines), column: 1 });
+  showToast(`已在模块 ${mod.name} 前插入头注释`, 'success');
+}
+
+function bindModuleDocsDialog(): void {
+  const dialog = $dialog('module-docs-dialog');
+  const close = () => dialog.close();
+  $('module-docs-close').addEventListener('click', close);
+  $('module-docs-ok').addEventListener('click', close);
+  $('module-docs-copy').addEventListener('click', () => {
+    const text = $textarea('module-docs-text').value;
+    if (!text.trim()) {
+      showToast('没有可复制的文档内容', 'info');
+      return;
+    }
+    void copyToClipboard(text).then(ok => {
+      showToast(ok ? '已复制模块文档 Markdown' : '复制失败：无法访问剪贴板', ok ? 'success' : 'error');
+    });
+  });
+  $('module-docs-save-as').addEventListener('click', () => {
+    const text = $textarea('module-docs-text').value;
+    if (!text.trim()) {
+      showToast('没有可导出的文档内容', 'info');
+      return;
+    }
+    void api.saveFile({
+      title: '导出模块文档',
+      defaultPath: 'modules.md',
+      filters: [{ name: 'Markdown 文件', extensions: ['md'] }],
+      text,
+    }).then(saved => {
+      if (saved) showToast(`已导出模块文档：${saved}`, 'success');
+    }).catch(error => {
+      showToast(`导出模块文档失败：${errorText(error)}`, 'error');
+    });
+  });
+  $('module-docs-export-project').addEventListener('click', () => {
+    if (!project) {
+      showToast('请先打开项目', 'error');
+      return;
+    }
+    const text = $textarea('module-docs-text').value;
+    if (!text.trim()) {
+      showToast('没有可导出的文档内容', 'info');
+      return;
+    }
+    if (!window.confirm('将模块文档写入项目文件 docs/modules.md？\n若文件已存在将被覆盖。')) return;
+    const payload = text.endsWith('\n') ? text : text + '\n';
+    void api.writeFile('docs/modules.md', payload).then(() => {
+      showToast('已写入项目文件 docs/modules.md', 'success');
+    }).catch(error => {
+      showToast(`写入 docs/modules.md 失败：${errorText(error)}`, 'error');
+    });
   });
 }
 
@@ -4695,6 +5106,14 @@ function bindEditor(): void {
     precondition: 'editorTextFocus',
     run: () => { openModuleInstanceDialog(); },
   });
+  editor.addAction({
+    id: 'ivstudio.insertModuleHeaderComment',
+    label: '插入模块头注释',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.3,
+    precondition: 'editorTextFocus',
+    run: () => { insertModuleHeaderCommentAction(); },
+  });
   editor.onDidChangeCursorPosition(() => updateCursorStatus());
   editor.onMouseDown(event => {
     const type = event.target.type;
@@ -5125,6 +5544,7 @@ function resetStimulusState(): void {
   stimSelected = null;
   stimLoadedTop = '';
   stimBusy = false;
+  stimPendingFocus = null;
   $input('stim-stop').value = '100';
   setStimulusStatus('');
   const signals = $('stim-signals');
@@ -5149,6 +5569,7 @@ function updateStimControls(): void {
   $button('stim-params').disabled = !ready || busy;
   $button('stim-checkpoints').disabled = !ready || busy;
   $button('stim-assertions').disabled = !ready || busy;
+  $button('stim-checks-overview').disabled = !hasProject || busy;
   const paramCount = Object.keys(stimModel?.params ?? {}).filter(name => (stimModel?.params?.[name] ?? '').trim()).length;
   $button('stim-params').textContent = paramCount ? `参数(${paramCount})…` : '参数…';
   const checkpointCount = stimModel?.checks?.length ?? 0;
@@ -5203,6 +5624,10 @@ async function loadStimulusPorts(): Promise<void> {
       ?? ports.find(p => p.direction === 'input')?.name
       ?? ports[0]?.name
       ?? null;
+    if (stimPendingFocus) {
+      if (ports.some(p => p.name === stimPendingFocus)) stimSelected = stimPendingFocus;
+      stimPendingFocus = null;
+    }
     $input('stim-stop').value = String(stimModel.stopTime);
     renderStimSignals();
     renderStimEditor();
@@ -5213,6 +5638,7 @@ async function loadStimulusPorts(): Promise<void> {
     stimModel = null;
     stimLoadedTop = '';
     stimSelected = null;
+    stimPendingFocus = null;
     renderStimSignals();
     renderStimEditor();
     setStimulusStatus('读取端口失败', 'error');
@@ -6974,6 +7400,7 @@ function bindStimulusPanel(): void {
   $button('stim-params').onclick = openStimParamsDialog;
   $button('stim-checkpoints').onclick = openStimCheckpointsDialog;
   $button('stim-assertions').onclick = openStimAssertionsDialog;
+  $button('stim-checks-overview').onclick = openChecksOverviewDialog;
   $button('stim-regression').onclick = () => { void runRegressionSuite(); };
   $button('regression-rerun-failed').onclick = () => {
     if (!regressionResult || regressionBusy) return;
@@ -7567,6 +7994,8 @@ async function init(): Promise<void> {
   bindToolbar();
   bindDialogs();
   bindCommandPalette();
+  bindChecksOverviewDialog();
+  bindModuleDocsDialog();
   bindModuleInstanceDialog();
   bindSidebarTree();
   bindKeyboard();

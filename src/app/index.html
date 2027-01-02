@@ -161,6 +161,7 @@
             <button id="stim-params" class="btn small" title="覆盖顶层模块的 parameter 参数" disabled>参数…</button>
             <button id="stim-checkpoints" class="btn small" title="在指定仿真时刻检查多个输出端口的期望值" disabled>检查点…</button>
             <button id="stim-assertions" class="btn small" title="在指定仿真时刻对顶层输入/输出信号做 == / != 断言" disabled>断言…</button>
+            <button id="stim-checks-overview" class="btn small" title="汇总项目 stimulus/*.ivstim 中的最终期望、检查点与断言" disabled>检查总览…</button>
             <button id="stim-regression" class="btn small" title="批量运行 stimulus/*.ivstim 并汇总输出比较结果" disabled>批量回归</button>
             <span class="stim-sep"></span>
             <label for="stim-stop">结束时间</label>
@@ -451,6 +452,54 @@
         <button type="submit" class="btn primary">保存断言</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="checks-overview-dialog" class="dialog checks-overview-dialog">
+    <div class="dialog-form">
+      <div class="dialog-header">
+        <h2>检查与断言总览</h2>
+        <button type="button" class="icon-btn" id="checks-overview-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="checks-toolbar">
+          <input id="checks-search" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="按顶层/文件/端口/信号筛选…">
+          <div class="checks-tabs" id="checks-tabs" role="tablist" aria-label="检查类别">
+            <button type="button" class="checks-tab active" data-checks-cat="all">全部</button>
+            <button type="button" class="checks-tab" data-checks-cat="expect">最终期望</button>
+            <button type="button" class="checks-tab" data-checks-cat="checkpoint">检查点</button>
+            <button type="button" class="checks-tab" data-checks-cat="assertion">断言</button>
+          </div>
+          <button type="button" class="btn small" id="checks-refresh">刷新</button>
+        </div>
+        <div id="checks-overview-summary" class="ref-summary"></div>
+        <div id="checks-overview-list" class="checks-list"></div>
+        <div class="dialog-note">汇总项目 stimulus/*.ivstim 中的最终输出期望值、多时间检查点与激励断言（只读解析，不会修改激励文件）。点击单个条目或「在激励页打开」可切换到对应顶层模块。</div>
+      </div>
+      <div class="dialog-footer">
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn primary" id="checks-overview-ok">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="module-docs-dialog" class="dialog module-docs-dialog">
+    <div class="dialog-form">
+      <div class="dialog-header">
+        <h2 id="module-docs-title">模块文档</h2>
+        <button type="button" class="icon-btn" id="module-docs-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="module-docs-note" class="dialog-note"></div>
+        <textarea id="module-docs-text" class="text-input mono module-docs-text" rows="24" spellcheck="false"></textarea>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="module-docs-copy">复制 Markdown</button>
+        <button type="button" class="btn" id="module-docs-save-as">导出为文件…</button>
+        <button type="button" class="btn" id="module-docs-export-project" title="写入项目 docs/modules.md（覆盖前确认）">写入项目 docs/modules.md</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn primary" id="module-docs-ok">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="regression-dialog" class="dialog regression-dialog">

@@ -42,6 +42,7 @@ const api: IpcApi = {
   runLint: (buffers) => ipcRenderer.invoke('lint:run', buffers),
   extractPorts: (req) => ipcRenderer.invoke('stimulus:ports', req),
   runStimulusRegression: (files) => ipcRenderer.invoke('stimulus:regression', files ?? []),
+  listStimulusChecks: () => ipcRenderer.invoke('stimulus:listChecks'),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
   openTextFile: (req) => ipcRenderer.invoke('dialog:openTextFile', req),
   openReferenceVcd: () => ipcRenderer.invoke('dialog:openReferenceVcd'),

@@ -65,6 +65,14 @@ import {
   generateModuleInstance, moduleAtPosition, moduleSignalNames, moduleSignatureFromIndex,
 } from '../src/app/module-instance';
 import { computeVerilogFoldingRanges } from '../src/app/verilog-folding';
+import {
+  checksOverviewCounts, filterStimulusSummaries, summarizeStimulusReadResults, summarizeStimulusText,
+} from '../src/app/checks-overview';
+import { listStimulusChecks } from '../src/app/checks-files';
+import {
+  collectModuleDoc, generateModuleHeaderComment, insertCommentBeforeLine, rangeWidthFromText,
+  renderModuleMarkdown, renderProjectMarkdown,
+} from '../src/app/module-docs';
 
 let passed = 0;
 const failures: string[] = [];
@@ -1607,6 +1615,223 @@ endmodule
     for (const line of [1, 2, 3, 4, 10, 11]) {
       assert.equal(ranges.some(r => r.start === line), false, `line ${line}`);
     }
+  });
+
+  await test('checks overview scanner: tolerant parsing, counts, filters and directory scan', async () => {
+    const good = summarizeStimulusText('stimulus/adder.ivstim', JSON.stringify({
+      version: 1,
+      top: 'adder',
+      stopTime: 250.12345,
+      expect: { sum: '0x1f', bad: 4, empty: '  ' },
+      checks: [
+        { time: 10, expect: { sum: '0b1?', skip: '' } },
+        { time: 'oops', expect: { sum: '1' } },
+        { time: 20, expect: { sum: 5 } },
+      ],
+      assertions: [
+        { time: 5, signal: 'a', op: '==', value: '0b001? ' },
+        { time: 6, signal: 'a', op: '===', value: '1' },
+        { time: -1, signal: 'a', op: '!=', value: '1' },
+        { time: 7, signal: ' ', op: '==', value: '1' },
+        { time: 8, signal: 'y', op: '!=', value: ' ' },
+      ],
+    }));
+    assert.equal(good.top, 'adder');
+    assert.equal(good.stopTime, 250.123);
+    assert.deepEqual(good.expect, [{ port: 'sum', value: '0x1f' }]);
+    assert.deepEqual(good.checks, [{ time: 10, port: 'sum', expected: '0b1?' }]);
+    assert.deepEqual(good.assertions, [{ time: 5, signal: 'a', op: '==', value: '0b001?' }]);
+    assert.ok(good.warnings.some(w => w.includes('最终期望 bad')));
+    assert.ok(good.warnings.some(w => w.includes('检查点 #2')));
+    assert.ok(good.warnings.some(w => w.includes('检查点 #3')));
+    assert.ok(good.warnings.some(w => w.includes('断言 #2')));
+    assert.ok(good.warnings.some(w => w.includes('断言 #3')));
+    assert.ok(good.warnings.some(w => w.includes('断言 #4')));
+    assert.ok(good.warnings.some(w => w.includes('断言 #5')));
+
+    const broken = summarizeStimulusText('stimulus/broken.ivstim', '{ not json');
+    assert.equal(broken.top, 'broken');
+    assert.equal(broken.stopTime, 100);
+    assert.deepEqual(broken.expect, []);
+    assert.deepEqual(broken.checks, []);
+    assert.deepEqual(broken.assertions, []);
+    assert.equal(broken.warnings.length, 1);
+    assert.match(broken.warnings[0], /JSON 解析失败/);
+
+    const nonObject = summarizeStimulusText('stimulus/list.ivstim', '[]');
+    assert.equal(nonObject.top, 'list');
+    assert.match(nonObject.warnings[0], /根节点必须是 JSON 对象/);
+
+    const badTypes = summarizeStimulusText('stimulus/types.ivstim', JSON.stringify({
+      top: 123,
+      stopTime: -1,
+      expect: [],
+      checks: 'x',
+      assertions: [{ time: 1, signal: 's', op: '==', value: '1' }, null],
+    }));
+    assert.equal(badTypes.top, 'types');
+    assert.equal(badTypes.stopTime, 100);
+    assert.equal(badTypes.assertions.length, 1);
+    assert.ok(badTypes.warnings.some(w => w.includes('top 字段无效')));
+    assert.ok(badTypes.warnings.some(w => w.includes('stopTime 无效')));
+    assert.ok(badTypes.warnings.some(w => w.includes('expect 字段必须是对象')));
+    assert.ok(badTypes.warnings.some(w => w.includes('checks 字段必须是数组')));
+    assert.ok(badTypes.warnings.some(w => w.includes('断言 #2 不是对象')));
+
+    const readErrors = summarizeStimulusReadResults([
+      { file: 'stimulus/ok.ivstim', text: JSON.stringify({ top: 'ok', stopTime: 50 }) },
+      { file: 'stimulus/missing.ivstim', error: 'EACCES' },
+    ]);
+    assert.equal(readErrors.length, 2);
+    assert.equal(readErrors[1].top, 'missing');
+    assert.deepEqual(readErrors[1].warnings, ['读取文件失败：EACCES']);
+
+    const counts = checksOverviewCounts([good, broken]);
+    assert.deepEqual(counts, {
+      files: 2, tops: 2, expect: 1, checkpoints: 1, assertions: 1,
+      warnings: good.warnings.length + 1,
+    });
+    const byPort = filterStimulusSummaries([good, broken], { query: 'sum' });
+    assert.equal(byPort.length, 1);
+    assert.equal(byPort[0].file, 'stimulus/adder.ivstim');
+    assert.equal(byPort[0].expect.length, 1);
+    assert.equal(byPort[0].checks.length, 1);
+    assert.equal(byPort[0].assertions.length, 0);
+    const byMeta = filterStimulusSummaries([good, broken], { query: 'adder' });
+    assert.equal(byMeta[0].assertions.length, 1);
+    const checkpointOnly = filterStimulusSummaries([good, broken], { category: 'checkpoint' });
+    assert.deepEqual(checkpointOnly.map(s => s.file), ['stimulus/adder.ivstim']);
+    assert.equal(checkpointOnly[0].expect.length, 0);
+    assert.equal(checkpointOnly[0].checks.length, 1);
+    assert.equal(checkpointOnly[0].assertions.length, 0);
+    assert.equal(filterStimulusSummaries([good, broken], { category: 'checkpoint', query: 'zzz' }).length, 0);
+    // Malformed files without entries still appear in the unfiltered overview.
+    assert.equal(filterStimulusSummaries([good, broken], {}).length, 2);
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-checks-'));
+    try {
+      assert.deepEqual(await listStimulusChecks(dir), { ok: true, summaries: [] });
+      await mkdir(path.join(dir, 'stimulus'));
+      assert.deepEqual(await listStimulusChecks(dir), { ok: true, summaries: [] });
+      await writeFile(path.join(dir, 'stimulus', 'b_bad.ivstim'), '{ broken');
+      await writeFile(path.join(dir, 'stimulus', 'a_good.ivstim'), JSON.stringify({
+        top: 'adder', stopTime: 20, expect: { sum: '1' },
+        checks: [{ time: 10, expect: { sum: '0' } }],
+        assertions: [{ time: 5, signal: 'a', op: '==', value: '1' }],
+      }));
+      await writeFile(path.join(dir, 'stimulus', 'ignore.txt'), 'not a stimulus');
+      const res = await listStimulusChecks(dir);
+      assert.equal(res.ok, true);
+      assert.deepEqual(res.summaries.map(s => s.file), ['stimulus/a_good.ivstim', 'stimulus/b_bad.ivstim']);
+      assert.equal(res.summaries[0].top, 'adder');
+      assert.equal(res.summaries[0].expect[0].port, 'sum');
+      assert.equal(res.summaries[1].top, 'b_bad');
+      assert.match(res.summaries[1].warnings[0], /JSON 解析失败/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('module docs: Markdown generation, project docs, header comment and escaping', () => {
+    const source = `module leaf (
+  input wire [3:0] a,
+  output wire y
+);
+  assign y = ~^a;
+endmodule
+module fifo #(
+  parameter WIDTH = 8,
+  parameter DEPTH = 16
+) (
+  input wire clk,
+  input wire rst_n,
+  input wire [WIDTH-1:0] din,
+  output wire [WIDTH-1:0] dout
+);
+  localparam PTR_W = 4;
+  wire empty;
+  leaf u_leaf (.a(din[3:0]), .y(empty));
+  assign dout = din;
+endmodule
+`;
+    const index = buildProjectIndex([{ path: 'design.v', text: source }]);
+    assert.equal(rangeWidthFromText('[7:0]'), 8);
+    assert.equal(rangeWidthFromText('[3:0]'), 4);
+    assert.equal(rangeWidthFromText('[WIDTH-1:0]'), undefined);
+    assert.equal(rangeWidthFromText(undefined), undefined);
+
+    const leaf = collectModuleDoc(index, 'leaf');
+    assert.ok(leaf);
+    assert.equal(leaf!.name, 'leaf');
+    assert.equal(leaf!.file, 'design.v');
+    assert.equal(leaf!.line, 1);
+    assert.deepEqual(leaf!.ports.map(p => [p.name, p.direction, p.rangeText ?? '', p.width]), [
+      ['a', 'input', '[3:0]', 4],
+      ['y', 'output', '', undefined],
+    ]);
+    assert.match(leaf!.ports[0].type, /wire/);
+    assert.equal(leaf!.ports[0].description, '待补充');
+
+    const fifo = collectModuleDoc(index, 'fifo', { description: 'FIFO */ buffer\nnext', portDescriptions: { clk: '主时钟 */' } });
+    assert.ok(fifo);
+    assert.equal(fifo!.line, 7);
+    assert.deepEqual(fifo!.parameters.map(p => [p.name, p.kind, p.defaultValue]), [
+      ['WIDTH', 'parameter', '8'],
+      ['DEPTH', 'parameter', '16'],
+    ]);
+    assert.deepEqual(fifo!.localparams.map(p => [p.name, p.kind, p.defaultValue]), [['PTR_W', 'localparam', '4']]);
+    assert.deepEqual(fifo!.ports.map(p => [p.name, p.direction, p.rangeText ?? '']), [
+      ['clk', 'input', ''],
+      ['rst_n', 'input', ''],
+      ['din', 'input', '[WIDTH-1:0]'],
+      ['dout', 'output', '[WIDTH-1:0]'],
+    ]);
+    assert.deepEqual(fifo!.instances, [{ name: 'u_leaf', moduleType: 'leaf' }]);
+    assert.equal(fifo!.description, 'FIFO */ buffer\nnext');
+    assert.equal(fifo!.ports[0].description, '主时钟 */');
+
+    const md = renderModuleMarkdown(fifo!);
+    assert.match(md, /^# 模块 `fifo`/);
+    assert.match(md, /- 文件：`design\.v:7`/);
+    assert.match(md, /\| `WIDTH` \| parameter \| — \| `8` \| 待补充 \|/);
+    assert.match(md, /\| `PTR_W` \| localparam \| — \| `4` \| 待补充 \|/);
+    assert.match(md, /\| `din` \| input \| \[WIDTH-1:0\] \| wire \| 待补充 \|/);
+    assert.match(md, /\| `clk` \| input \| 1 位 \| wire \| 主时钟 \*\/ \|/);
+    assert.match(md, /\| `u_leaf` \| `leaf` \|/);
+    assert.match(md, /## 说明\n\nFIFO \*\/ buffer next/);
+    const leafMd = renderModuleMarkdown(leaf!);
+    assert.match(leafMd, /\[3:0\]（4 位）/);
+
+    const projectMd = renderProjectMarkdown(index);
+    assert.match(projectMd, /^# 项目模块文档/);
+    assert.match(projectMd, /共 2 个模块/);
+    assert.match(projectMd, /- `leaf` — `design\.v:1`/);
+    assert.match(projectMd, /- `fifo` — `design\.v:7`/);
+    assert.ok(projectMd.indexOf('# 模块 `leaf`') < projectMd.indexOf('# 模块 `fifo`'));
+    assert.equal(collectModuleDoc(index, 'missing'), null);
+    assert.match(renderProjectMarkdown(buildProjectIndex([])), /> 暂无模块。/);
+
+    const header = generateModuleHeaderComment(fifo!);
+    assert.ok(header.startsWith('/*\n'));
+    assert.ok(header.endsWith(' */'));
+    assert.equal(header.indexOf('*/'), header.length - 2);
+    assert.ok(!header.slice(2, -2).includes('*/'));
+    assert.match(header, /\* 模块：fifo/);
+    assert.match(header, /\* 文件：design\.v:7/);
+    assert.match(header, /\* FIFO \* \/ buffer next/);
+    assert.match(header, /\*   - input wire clk/);
+    assert.match(header, /\*   - WIDTH \(parameter\) = 8/);
+    assert.match(header, /\*   - input wire \[WIDTH-1:0\] din/);
+    assert.match(header, /\*   - leaf u_leaf/);
+    assert.match(generateModuleHeaderComment(leaf!), /\*   - input wire \[3:0\] a/);
+
+    const sourceText = 'module leaf;\nendmodule\n';
+    assert.equal(
+      insertCommentBeforeLine(sourceText, 1, header),
+      `${header}\nmodule leaf;\nendmodule\n`,
+    );
+    const crlf = 'module x;\r\nendmodule\r\n';
+    assert.equal(insertCommentBeforeLine(crlf, 1, '/* a */'), '/* a */\r\nmodule x;\r\nendmodule\r\n');
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

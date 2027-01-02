@@ -2,6 +2,7 @@
  * Shared types between the Electron main process, preload bridge and renderer.
  * Keep this file free of Node/DOM specific imports.
  */
+import type { StimulusChecksResult } from './checks-overview';
 
 export type Standard = '2001' | '2005';
 
@@ -400,6 +401,7 @@ export interface IpcApi {
     parameterOverrides?: Record<string, string>;
   }): Promise<PortInfo[]>;
   runStimulusRegression(files?: string[]): Promise<RegressionResult>;
+  listStimulusChecks(): Promise<StimulusChecksResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
   openTextFile(req?: OpenTextFileRequest): Promise<TextFile | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;

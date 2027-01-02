@@ -25,6 +25,7 @@ import { runSynthesis } from './synthesis-run';
 import { runSlangLint } from './lint';
 import { extractTopPorts } from './ports';
 import { runStimulusRegression } from './regression';
+import { listStimulusChecks } from './checks-files';
 import { applyToolchainEnv, resolveToolchain } from './toolchain';
 import { SimSession } from './sim-session';
 
@@ -480,6 +481,11 @@ function registerIpc(): void {
     if (!tc.patched) throw new Error('需要带调试补丁的 vvp 才能运行激励回归，请先运行 npm run ivdbg:build');
     const files = Array.isArray(req) ? req : req?.files;
     return runStimulusRegression(project, tc.iverilog, tc.vvp, files);
+  });
+
+  handle('stimulus:listChecks', async () => {
+    const project = ensureProject();
+    return listStimulusChecks(project.root);
   });
 
   handle('lint:run', async (event, buffers: BufferInput[]): Promise<LintResult> => {
