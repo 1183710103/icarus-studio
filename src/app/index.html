@@ -20,6 +20,8 @@
       <button id="btn-new-project" class="btn" title="从模板新建项目并打开">新建项目</button>
       <button id="btn-open-recent" class="icon-btn" title="最近打开的项目" aria-label="最近打开的项目" disabled>▾</button>
       <button id="btn-settings" class="btn" title="项目设置" disabled>项目设置</button>
+      <button id="btn-nav-back" class="icon-btn history-btn" title="后退 (Alt+Left)" aria-label="后退" disabled>←</button>
+      <button id="btn-nav-forward" class="icon-btn history-btn" title="前进 (Alt+Right)" aria-label="前进" disabled>→</button>
       <button id="btn-save" class="btn" title="保存当前文件 (Ctrl+S)" disabled>保存</button>
       <button id="btn-check" class="btn" title="使用 Icarus Verilog 编译检查" disabled>编译检查</button>
       <button id="btn-search" class="btn" title="项目内搜索与替换 (Ctrl+Shift+F)" disabled>搜索</button>
@@ -880,6 +882,68 @@
       <div class="dialog-body">
         <input id="wave-add-search" class="text-input" placeholder="搜索信号名…" autocomplete="off" spellcheck="false">
         <div id="wave-add-list" class="wave-add-list"></div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cmd-dialog" class="dialog command-dialog">
+    <div class="dialog-form">
+      <div class="command-head">
+        <span id="cmd-title" class="command-title">命令面板</span>
+        <span id="cmd-mode-hint" class="command-mode"></span>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="icon-btn" id="cmd-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="command-input-row">
+        <span class="command-prompt">›</span>
+        <input id="cmd-input" class="text-input command-input" autocomplete="off" spellcheck="false" placeholder="输入命令名称（中文/English）…">
+      </div>
+      <div id="cmd-list" class="command-list" role="listbox" aria-label="候选项"></div>
+      <div class="command-footer">
+        <span id="cmd-status" class="command-status"></span>
+        <span class="command-keys">↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="module-inst-dialog" class="dialog module-inst-dialog">
+    <form id="module-inst-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>插入模块实例</h2>
+        <button type="button" class="icon-btn" id="module-inst-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">目标模块</span>
+            <select id="inst-module" class="select"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">实例名</span>
+            <input id="inst-name" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="u_module">
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">端口连接方式</span>
+          <select id="inst-style" class="select">
+            <option value="named">命名端口（信号留空占位 .port()）</option>
+            <option value="auto">命名端口（自动匹配当前模块同名信号）</option>
+          </select>
+        </label>
+        <div id="inst-context" class="dialog-note"></div>
+        <div class="field">
+          <span class="field-label">参数覆盖（显示索引中的默认值；填写后才写入 #(...)）</span>
+          <div id="inst-params" class="inst-params"></div>
+        </div>
+        <div class="field">
+          <span class="field-label">预览</span>
+          <pre id="inst-preview" class="inst-preview mono"></pre>
+        </div>
+        <div id="inst-error" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="module-inst-cancel">取消</button>
+        <button type="submit" class="btn primary" id="module-inst-insert">插入实例</button>
       </div>
     </form>
   </dialog>

@@ -262,14 +262,7 @@ export class WaveformView {
     this.widthBtn = button('定宽 HEX', 'wave-btn', toolbar);
     this.widthBtn.title = '十六进制值按端口位宽补前导零，便于对比定宽总线';
     this.widthBtn.setAttribute('aria-pressed', 'false');
-    this.widthBtn.onclick = () => {
-      this.fullWidth = !this.fullWidth;
-      for (const sig of this.signals) sig.fullWidth = this.fullWidth;
-      this.syncFullWidthButton();
-      this.updateValues();
-      this.updateStats();
-      this.paint();
-    };
+    this.widthBtn.onclick = () => { this.toggleFullWidth(); };
     const refBtn = button('参考 VCD', 'wave-btn', toolbar);
     refBtn.title = '选择参考/黄金 VCD，与当前添加的信号按时间对比';
     refBtn.onclick = () => this.options.onCompareReference?.();
@@ -2052,6 +2045,40 @@ export class WaveformView {
     if (dash) ctx.setLineDash([3, 3]);
     ctx.stroke();
     ctx.setLineDash([]);
+  }
+
+  /** Public command-palette actions mapped to the waveform toolbar. */
+  fitView(): void {
+    this.fit();
+  }
+
+  zoomIn(): void {
+    this.zoomBy(1 / 1.4);
+  }
+
+  zoomOut(): void {
+    this.zoomBy(1.4);
+  }
+
+  jumpPrevTransition(): void {
+    this.jumpTransition(-1);
+  }
+
+  jumpNextTransition(): void {
+    this.jumpTransition(1);
+  }
+
+  toggleFullWidth(): void {
+    this.fullWidth = !this.fullWidth;
+    for (const sig of this.signals) sig.fullWidth = this.fullWidth;
+    this.syncFullWidthButton();
+    this.updateValues();
+    this.updateStats();
+    this.paint();
+  }
+
+  clearAllMarkers(): void {
+    this.clearMarkers();
   }
 
   /** Format simulation ticks using the VCD timescale once the header is known. */
