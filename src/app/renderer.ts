@@ -11,7 +11,7 @@ import type {
 import { WaveformView } from './waveform';
 import { evaluateBreakpointCondition } from './breakpoints';
 import { buildModuleHierarchy, type ModuleTreeNode } from './module-hierarchy';
-import { replaceText, searchFiles, searchText, type SearchMatch, type SearchOptions } from './search';
+import { buildReplacePreview, replaceText, searchFiles, searchText, type ReplacePreview, type SearchMatch, type SearchOptions } from './search';
 import { formatTimePs, formatValue, type VcdData } from './vcd';
 import {
   compareWaveforms, comparisonReportText, formatCompareValue, parseVcdText, selectComparisonVars,
@@ -28,8 +28,9 @@ import {
   generateTestbench, parseExpectedSpec, parseStimulusBits, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from './stimulus';
 import {
-  buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
-  modulePortsInOrder, occurrencesForTarget, type ModuleInfo, type ProjectIndex, type SymbolInfo, type SymbolKind,
+  INDEX_WORKER_PROTOCOL_VERSION, buildProjectIndex, definitionForTarget, deserializeProjectIndex, findOccurrenceAt,
+  isValidIdentifier, modulePortsInOrder, occurrencesForTarget, type BuildIndexOptions,
+  type IndexWorkerRequest, type IndexWorkerResponse, type ModuleInfo, type ProjectIndex, type SymbolInfo, type SymbolKind,
 } from './verilog-index';
 
 Object.assign(globalThis, { MonacoEnvironment: { getWorker: () => new Worker('./editor-worker.js') } });
@@ -348,6 +349,10 @@ let verilogIndex: ProjectIndex = buildProjectIndex([]);
 let indexTexts = new Map<string, string>();
 let indexBuildSeq = 0;
 let indexTimer: ReturnType<typeof setTimeout> | undefined;
+let indexWorker: Worker | null = null;
+let indexWorkerDisabled = false;
+let indexWorkerRequestSeq = 0;
+const pendingIndexRequests = new Map<number, { resolve: (index: ProjectIndex) => void; fallback: () => ProjectIndex }>();
 let lastSimTime: number | undefined;
 let vcdGeneration = 0;
 let vcdOffset = 0;
@@ -1250,18 +1255,33 @@ function renderSearchResults(result: { matches: SearchMatch[]; totalMatches: num
     const row = el('button', 'search-hit') as HTMLButtonElement;
     row.type = 'button';
     row.title = '点击跳转到匹配位置';
-    const loc = el('span', 'search-hit-loc', `${match.file}:${match.line}:${match.column}`);
+    const multiLine = match.endLine !== undefined && match.endLine !== match.line;
+    const loc = el('span', 'search-hit-loc', multiLine
+      ? `${match.file}:${match.line}:${match.column} → ${match.endLine}:${match.endColumn}`
+      : `${match.file}:${match.line}:${match.column}`);
     const text = el('span', 'search-hit-text');
-    const start = Math.max(0, match.column - 1);
-    const end = Math.min(match.lineText.length, start + match.matchText.length);
-    if (start <= match.lineText.length && end >= start) {
+    if (multiLine) {
+      const firstLine = match.matchText.split(/\r?\n/, 1)[0];
+      const start = Math.max(0, match.column - 1);
+      const end = Math.min(match.lineText.length, start + firstLine.length);
       text.append(
         match.lineText.slice(0, start),
-        el('mark', '', match.lineText.slice(start, end) || match.matchText),
+        el('mark', '', match.lineText.slice(start, end) || firstLine),
         match.lineText.slice(end),
+        el('span', 'search-hit-multiline', ` …（跨 ${match.endLine! - match.line + 1} 行）`),
       );
     } else {
-      text.textContent = match.lineText;
+      const start = Math.max(0, match.column - 1);
+      const end = Math.min(match.lineText.length, start + match.matchText.length);
+      if (start <= match.lineText.length && end >= start) {
+        text.append(
+          match.lineText.slice(0, start),
+          el('mark', '', match.lineText.slice(start, end) || match.matchText),
+          match.lineText.slice(end),
+        );
+      } else {
+        text.textContent = match.lineText;
+      }
     }
     row.append(loc, text);
     row.onclick = () => {
@@ -1277,10 +1297,12 @@ async function revealSearchMatch(match: SearchMatch): Promise<void> {
   const doc = docs.get(match.file);
   if (!doc) return;
   const line = clamp(match.line, 1, doc.model.getLineCount());
+  const endLine = clamp(match.endLine ?? line, line, doc.model.getLineCount());
   const lineLength = doc.model.getLineContent(line).length;
+  const endLineLength = doc.model.getLineContent(endLine).length;
   const start = clamp(match.column, 1, lineLength + 1);
-  const end = clamp(match.endColumn, start, lineLength + 1);
-  editor.setSelection(new monaco.Range(line, start, line, end));
+  const end = clamp(match.endColumn, 1, endLineLength + 1);
+  editor.setSelection(new monaco.Range(line, start, endLine, end));
   editor.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Smooth);
   editor.focus();
 }
@@ -1301,7 +1323,7 @@ async function runProjectSearch(): Promise<void> {
   }
 }
 
-async function replaceAllInProject(): Promise<void> {
+async function replaceAllInProject(skipConfirm = false): Promise<void> {
   if (!project) return;
   if (projectMutationBlocked()) return;
   const query = $input('search-query').value;
@@ -1319,7 +1341,7 @@ async function replaceAllInProject(): Promise<void> {
       setSearchStatus('未找到可替换的匹配项。');
       return;
     }
-    if (!window.confirm(`确定在 ${affected.length} 个文件中替换 ${total} 处匹配吗？`)) return;
+    if (!skipConfirm && !window.confirm(`确定在 ${affected.length} 个文件中替换 ${total} 处匹配吗？`)) return;
     let changedFiles = 0;
     let changedMatches = 0;
     for (const item of affected) {
@@ -1333,9 +1355,75 @@ async function replaceAllInProject(): Promise<void> {
       changedMatches += result.count;
     }
     showToast(`已替换 ${changedMatches} 处匹配（${changedFiles} 个文件）`, 'success');
+    clearReplacePreview();
     void refreshProjectIndex();
     await runProjectSearch();
   } catch (error) {
+    setSearchStatus(errorText(error), true);
+  }
+}
+
+function clearReplacePreview(): void {
+  const panel = document.getElementById('search-preview');
+  if (!panel) return;
+  panel.hidden = true;
+  const summary = document.getElementById('search-preview-summary');
+  if (summary) summary.textContent = '';
+  const list = document.getElementById('search-preview-list');
+  if (list) list.replaceChildren();
+}
+
+function renderReplacePreview(preview: ReplacePreview): void {
+  const panel = $('search-preview');
+  const summary = $('search-preview-summary');
+  const list = $('search-preview-list');
+  list.replaceChildren();
+  if (!preview.totalMatches) {
+    summary.textContent = '未找到可替换的匹配项。';
+    panel.hidden = false;
+    return;
+  }
+  summary.textContent = `替换预览：${preview.changedFiles} 个文件共 ${preview.totalMatches} 处匹配`;
+  panel.hidden = false;
+  for (const file of preview.files) {
+    const group = el('div', 'search-preview-file');
+    const head = el('div', 'search-preview-file-head', `${file.file}（${file.matches} 处）`);
+    group.append(head);
+    for (const change of file.changes) {
+      const row = el('div', 'search-preview-change');
+      const loc = el('div', 'search-preview-loc',
+        change.endLine !== undefined && change.endLine !== change.line
+          ? `${file.file}:${change.line}-${change.endLine}`
+          : `${file.file}:${change.line}`);
+      const before = el('pre', 'search-preview-before');
+      before.append(el('span', 'search-preview-tag', '原'), document.createTextNode(change.before));
+      const after = el('pre', 'search-preview-after');
+      after.append(el('span', 'search-preview-tag', '新'), document.createTextNode(change.after));
+      row.append(loc, before, after);
+      group.append(row);
+    }
+    list.append(group);
+  }
+}
+
+async function previewReplaceInProject(): Promise<void> {
+  if (!project) return;
+  const query = $input('search-query').value;
+  const replacement = $input('search-replace').value;
+  const options = searchOptionsFromUi();
+  try {
+    const files = await collectSearchFiles();
+    // Validate the expression even when no match exists.
+    searchFiles(files, query, options);
+    const preview = buildReplacePreview(files, query, options, replacement);
+    renderReplacePreview(preview);
+    if (preview.totalMatches) {
+      setSearchStatus(`预览完成：${preview.changedFiles} 个文件共 ${preview.totalMatches} 处将被替换。`);
+    } else {
+      setSearchStatus('未找到可替换的匹配项。');
+    }
+  } catch (error) {
+    clearReplacePreview();
     setSearchStatus(errorText(error), true);
   }
 }
@@ -1436,6 +1524,7 @@ function applyProject(next: ProjectData): void {
   if (searchResultsEl) searchResultsEl.replaceChildren();
   const searchStatusEl = document.getElementById('search-status');
   if (searchStatusEl) searchStatusEl.textContent = '输入查找内容后点击「搜索」或按回车。';
+  clearReplacePreview();
   watchNames = [...(next.config.debug?.watches ?? [])];
   collapsedDirs.clear();
   $('welcome').hidden = false;
@@ -2776,6 +2865,9 @@ function bindDialogs(): void {
   $('search-cancel').addEventListener('click', () => $dialog('search-dialog').close());
   $('search-run').addEventListener('click', () => { void runProjectSearch(); });
   $('search-replace-all').addEventListener('click', () => { void replaceAllInProject(); });
+  $('search-preview-btn').addEventListener('click', () => { void previewReplaceInProject(); });
+  $('search-preview-apply').addEventListener('click', () => { void replaceAllInProject(true); });
+  $('search-preview-clear').addEventListener('click', () => { clearReplacePreview(); });
   $('search-query').addEventListener('keydown', event => {
     if (event.key === 'Enter') { event.preventDefault(); void runProjectSearch(); }
   });
@@ -4288,25 +4380,127 @@ function scheduleIndexRebuild(): void {
   if (indexTimer) clearTimeout(indexTimer);
   indexTimer = setTimeout(() => {
     indexTimer = undefined;
-    rebuildIndexNow();
+    void rebuildIndexAsync();
   }, 280);
 }
 
+function indexOptions(): BuildIndexOptions {
+  return {
+    defines: project?.config.defines ?? [],
+    includeDirs: project?.config.includes ?? [],
+  };
+}
+
+function applyProjectIndex(next: ProjectIndex): void {
+  verilogIndex = next;
+  if (sidebarMode === 'modules') renderModuleTree();
+}
+
+function disableIndexWorker(): void {
+  indexWorkerDisabled = true;
+  if (indexWorker) {
+    try { indexWorker.terminate(); } catch { /* ignore */ }
+    indexWorker = null;
+  }
+  for (const [requestId, pending] of pendingIndexRequests) {
+    pendingIndexRequests.delete(requestId);
+    pending.resolve(pending.fallback());
+  }
+}
+
+function ensureIndexWorker(): Worker | null {
+  if (indexWorkerDisabled) return null;
+  if (indexWorker) return indexWorker;
+  if (typeof Worker === 'undefined') {
+    indexWorkerDisabled = true;
+    return null;
+  }
+  try {
+    const worker = new Worker('./index-worker.js');
+    worker.onmessage = (event: MessageEvent<IndexWorkerResponse>) => {
+      const response = event.data;
+      if (!response || response.version !== INDEX_WORKER_PROTOCOL_VERSION || typeof response.requestId !== 'number') {
+        // Invalid or incompatible response: disable the worker and fall back synchronously.
+        disableIndexWorker();
+        return;
+      }
+      const pending = pendingIndexRequests.get(response.requestId);
+      if (!pending) return;
+      pendingIndexRequests.delete(response.requestId);
+      if (response.type === 'result' && response.index) {
+        try {
+          pending.resolve(deserializeProjectIndex(response.index));
+          return;
+        } catch {
+          pending.resolve(pending.fallback());
+          return;
+        }
+      }
+      pending.resolve(pending.fallback());
+    };
+    worker.onerror = () => { disableIndexWorker(); };
+    worker.onmessageerror = () => { disableIndexWorker(); };
+    indexWorker = worker;
+    return worker;
+  } catch {
+    indexWorkerDisabled = true;
+    return null;
+  }
+}
+
+function buildIndexOffThread(files: { path: string; text: string }[], options: BuildIndexOptions): Promise<ProjectIndex> {
+  const fallback = () => buildProjectIndex(files, options);
+  const worker = ensureIndexWorker();
+  if (!worker) return Promise.resolve(fallback());
+  const requestId = ++indexWorkerRequestSeq;
+  return new Promise(resolve => {
+    pendingIndexRequests.set(requestId, { resolve, fallback });
+    const request: IndexWorkerRequest = {
+      type: 'build', version: INDEX_WORKER_PROTOCOL_VERSION, requestId, files, options,
+    };
+    try {
+      worker.postMessage(request);
+    } catch {
+      pendingIndexRequests.delete(requestId);
+      resolve(fallback());
+    }
+  });
+}
+
+/** Synchronous fallback used by language providers that need the latest index immediately. */
 function rebuildIndexNow(): void {
   for (const doc of docs.values()) indexTexts.set(doc.relPath, doc.model.getValue());
+  const seq = ++indexBuildSeq;
   if (!indexTexts.size) {
-    verilogIndex = buildProjectIndex([]);
-    if (sidebarMode === 'modules') renderModuleTree();
+    if (seq === indexBuildSeq) applyProjectIndex(buildProjectIndex([]));
     return;
   }
-  verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })), { defines: project?.config.defines ?? [], includeDirs: project?.config.includes ?? [] });
-  if (sidebarMode === 'modules') renderModuleTree();
+  applyProjectIndex(buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })), indexOptions()));
+}
+
+async function rebuildIndexAsync(): Promise<void> {
+  for (const doc of docs.values()) indexTexts.set(doc.relPath, doc.model.getValue());
+  const seq = ++indexBuildSeq;
+  if (!indexTexts.size) {
+    if (seq === indexBuildSeq) applyProjectIndex(buildProjectIndex([]));
+    return;
+  }
+  const files = [...indexTexts].map(([path, text]) => ({ path, text }));
+  const options = indexOptions();
+  try {
+    const index = await buildIndexOffThread(files, options);
+    if (seq !== indexBuildSeq) return;
+    applyProjectIndex(index);
+  } catch {
+    if (seq !== indexBuildSeq) return;
+    applyProjectIndex(buildProjectIndex(files, options));
+  }
 }
 
 async function refreshProjectIndex(): Promise<void> {
   if (!project) {
-    verilogIndex = buildProjectIndex([]);
-    if (sidebarMode === 'modules') renderModuleTree();
+    indexBuildSeq += 1;
+    applyProjectIndex(buildProjectIndex([]));
     return;
   }
   const projectRef = project;
@@ -4326,8 +4520,16 @@ async function refreshProjectIndex(): Promise<void> {
   for (const entry of entries) if (entry) map.set(entry.path, entry.text);
   for (const doc of docs.values()) map.set(doc.relPath, doc.model.getValue());
   indexTexts = map;
-  verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })), { defines: project.config.defines, includeDirs: project.config.includes });
-  if (sidebarMode === 'modules') renderModuleTree();
+  const files = [...map].map(([path, text]) => ({ path, text }));
+  const options: BuildIndexOptions = { defines: project.config.defines, includeDirs: project.config.includes };
+  try {
+    const index = await buildIndexOffThread(files, options);
+    if (seq !== indexBuildSeq || project !== projectRef) return;
+    applyProjectIndex(index);
+  } catch {
+    if (seq !== indexBuildSeq || project !== projectRef) return;
+    applyProjectIndex(buildProjectIndex(files, options));
+  }
 }
 
 async function ensureDocLoaded(relPath: string): Promise<boolean> {

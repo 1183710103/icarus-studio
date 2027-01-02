@@ -16,6 +16,7 @@ await Promise.all([
       'editor-worker': 'node_modules/monaco-editor/esm/vs/editor/editor.worker.js',
       'sim-worker': 'src/sim-worker.ts',
       'layout-worker': 'src/layout-worker.ts',
+      'index-worker': 'src/app/index-worker.ts',
     },
     bundle: true, platform: 'browser', target: 'chrome130', format: 'iife', outdir: 'dist',
     loader: { '.ttf': 'file', '.png': 'file' }, legalComments: 'linked',

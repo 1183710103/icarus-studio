@@ -1436,6 +1436,20 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .search-hit-loc { color: var(--accent-2); font-family: var(--font-mono); font-size: 10.5px; }
 .search-hit-text { font-family: var(--font-mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: #cfdaea; }
 .search-hit-text mark { background: rgba(243, 185, 102, 0.3); color: #ffe2b3; border-radius: 2px; padding: 0 1px; }
+.search-hit-multiline { color: var(--muted); font-size: 10.5px; }
+.search-preview { border: 1px solid var(--border-soft); border-radius: 5px; background: #0f1620; margin-top: 6px; max-height: 240px; display: flex; flex-direction: column; overflow: hidden; }
+.search-preview[hidden] { display: none; }
+.search-preview-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--border-soft); color: var(--muted); font-size: 11.5px; flex: none; }
+.search-preview-head .btn { height: 24px; min-width: 0; padding: 0 8px; font-size: 11px; }
+.search-preview-list { overflow: auto; padding: 4px 8px 8px; }
+.search-preview-file { margin-top: 6px; }
+.search-preview-file-head { color: var(--accent-2); font-family: var(--font-mono); font-size: 11px; margin-bottom: 3px; }
+.search-preview-change { margin: 3px 0 6px; }
+.search-preview-loc { color: var(--muted-2); font-family: var(--font-mono); font-size: 10.5px; margin-bottom: 2px; }
+.search-preview-before, .search-preview-after { margin: 1px 0; padding: 2px 5px; border-radius: 3px; font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap; word-break: break-word; }
+.search-preview-before { background: rgba(255, 107, 129, 0.1); color: #ffc2ca; }
+.search-preview-after { background: rgba(47, 191, 160, 0.12); color: #b8f5e5; }
+.search-preview-tag { display: inline-block; min-width: 1.4em; margin-right: 5px; color: var(--muted); font-family: var(--font-sans, sans-serif); font-size: 10px; user-select: none; }
 
 /* ---------- stimulus regression dialog ---------- */
 
