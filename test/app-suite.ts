@@ -24,7 +24,7 @@ import {
 import {
   computeRangeStats, countChangesInRange, normalizeWaveGroupEntries, normalizeWaveGroups, reorderByInsertion,
 } from '../src/app/waveform-analysis';
-import { replaceText, searchFiles, searchText } from '../src/app/search';
+import { buildReplacePreview, replaceText, searchFiles, searchText } from '../src/app/search';
 
 let passed = 0;
 const failures: string[] = [];
@@ -650,6 +650,63 @@ b11111111 "
     assert.equal(capped.totalMatches, 2100);
     assert.equal(capped.matches.length, 2000);
     assert.equal(capped.truncated, true);
+  });
+
+  await test('project search: multi-line regex mapping and replace preview', () => {
+    const text = 'line one\nline two\nline three\n';
+    const multi = searchText('m.v', text, 'line one\\nline two', { regex: true });
+    assert.equal(multi.length, 1);
+    assert.equal(multi[0].line, 1);
+    assert.equal(multi[0].column, 1);
+    assert.equal(multi[0].endLine, 2);
+    assert.equal(multi[0].endColumn, 9);
+    assert.equal(multi[0].matchText, 'line one\nline two');
+    assert.equal(multi[0].lineText, 'line one');
+    // Regex ^/$ stay line-anchored with the m flag.
+    const anchored = searchText('m.v', text, '^line (one|three)', { regex: true });
+    assert.deepEqual(anchored.map(m => m.line), [1, 3]);
+    // Non-regex literal searches remain line-based.
+    const literal = searchText('m.v', text, 'line two');
+    assert.equal(literal[0].line, 2);
+    assert.equal(literal[0].endLine, undefined);
+
+    const crossReplace = replaceText(text, '(line one)\\n(line two)', { regex: true }, '$2 / $1');
+    assert.equal(crossReplace.count, 1);
+    assert.equal(crossReplace.text, 'line two / line one\nline three\n');
+
+    const files = [
+      {
+        path: 'a.v',
+        text: 'module a;\n  wire x = 1;\n  wire y = 2;\nendmodule\n',
+      },
+      {
+        path: 'b.v',
+        text: 'start\nA\nB\nend\n',
+      },
+    ];
+    const singlePreview = buildReplacePreview(files, 'wire (\\w+)', { regex: true }, 'logic $1');
+    assert.equal(singlePreview.totalMatches, 2);
+    assert.equal(singlePreview.changedFiles, 1);
+    assert.equal(singlePreview.files[0].file, 'a.v');
+    assert.deepEqual(singlePreview.files[0].changes, [
+      { line: 2, before: '  wire x = 1;', after: '  logic x = 1;' },
+      { line: 3, before: '  wire y = 2;', after: '  logic y = 2;' },
+    ]);
+    // Multiple matches on one line are combined into a single changed line preview.
+    const sameLine = buildReplacePreview(
+      [{ path: 'c.v', text: 'a + a\n' }], 'a', {}, 'b',
+    );
+    assert.equal(sameLine.files[0].changes.length, 1);
+    assert.equal(sameLine.files[0].changes[0].after, 'b + b');
+
+    const multiPreview = buildReplacePreview(files, 'A\\nB', { regex: true }, 'AB');
+    assert.equal(multiPreview.totalMatches, 1);
+    assert.equal(multiPreview.changedFiles, 1);
+    assert.equal(multiPreview.files[0].file, 'b.v');
+    assert.deepEqual(multiPreview.files[0].changes, [
+      { line: 2, endLine: 3, before: 'A\nB', after: 'AB' },
+    ]);
+    assert.throws(() => buildReplacePreview(files, '(', { regex: true }, 'x'), /正则表达式无效/);
   });
 
   await test('module hierarchy separates testbenches, auto-detects top and expands instances', () => {

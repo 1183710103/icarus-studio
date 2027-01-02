@@ -7,8 +7,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  buildProjectIndex, definitionForTarget, findOccurrenceAt, isValidIdentifier,
-  modulePortsInOrder, occurrencesForTarget, preprocessVerilog, type SymbolKind,
+  buildProjectIndex, definitionForTarget, deserializeProjectIndex, findOccurrenceAt, isValidIdentifier,
+  modulePortsInOrder, occurrencesForTarget, preprocessVerilog, serializeProjectIndex, type SymbolKind,
 } from '../src/app/verilog-index';
 import { runSlangLint } from '../src/app/lint';
 import { loadProject } from '../src/app/project';
@@ -479,6 +479,179 @@ module inc_missing; endmodule
     assert.equal(occ?.targetKey, 'file:inc/defs.vh');
     // Included files still index normally as project files.
     assert.ok(idx.modules.has('inc_user'));
+  });
+
+  await test('index: include-aware preprocessing activates header defines, resolves cycles and ignores inactive includes', () => {
+    const topText = `\`include "defs.vh"
+\`include "sub/nested.vh"
+module inc_top(input wire clk, output wire y);
+\`ifdef HEADER_FLAG
+  wire from_header;
+\`else
+  wire no_header;
+\`endif
+\`ifdef NESTED_FLAG
+  wire nested_on;
+\`endif
+\`ifdef TEMP_DEF
+  wire temp_still_defined;
+\`endif
+\`ifdef AFTER_UNDEF
+  wire after_undef;
+\`endif
+  assign y = \`HEADER_WIDTH;
+endmodule
+`;
+    const defsText = `\`ifndef DEFS_VH
+\`define DEFS_VH
+\`define HEADER_FLAG 1
+\`define HEADER_WIDTH 8
+\`define TEMP_DEF 1
+\`include "sub/nested.vh"
+\`undef TEMP_DEF
+\`endif
+`;
+    const nestedText = `\`define NESTED_FLAG 1
+\`include "defs.vh"
+\`define AFTER_UNDEF 1
+`;
+    const otherText = `\`include "defs.vh"
+module inc_other;
+\`ifdef HEADER_FLAG
+  wire other_header;
+\`endif
+endmodule
+`;
+    const disabledText = `\`ifdef NEVER_ENABLED
+\`include "defs.vh"
+\`endif
+module inc_disabled;
+\`ifdef HEADER_FLAG
+  wire disabled_bad;
+\`else
+  wire disabled_good;
+\`endif
+endmodule
+`;
+    const idx = buildProjectIndex([
+      { path: 'rtl/top.v', text: topText },
+      { path: 'rtl/defs.vh', text: defsText },
+      { path: 'rtl/sub/nested.vh', text: nestedText },
+      { path: 'rtl/other.v', text: otherText },
+      { path: 'rtl/disabled.v', text: disabledText },
+    ]);
+    const names = new Set([...idx.symbols.values()].map(symbol => symbol.name));
+    assert.ok(names.has('from_header'));
+    assert.ok(!names.has('no_header'));
+    assert.ok(names.has('nested_on'));
+    assert.ok(!names.has('temp_still_defined'));
+    assert.ok(names.has('after_undef'));
+    assert.ok(names.has('other_header'));
+    assert.ok(names.has('disabled_good'));
+    assert.ok(!names.has('disabled_bad'));
+
+    // Header macros are indexed once at their definition file and resolve from users.
+    const headerMacro = idx.symbols.get('macro:HEADER_FLAG')!;
+    assert.equal(headerMacro.kind, 'macro');
+    assert.equal(headerMacro.file, 'rtl/defs.vh');
+    const headerDecls = occurrencesForTarget(idx, 'macro:HEADER_FLAG').filter(o => o.role === 'decl');
+    assert.equal(headerDecls.length, 1);
+    assert.equal(headerDecls[0].file, 'rtl/defs.vh');
+    const topRefs = occurrencesForTarget(idx, 'macro:HEADER_FLAG').filter(o => o.file === 'rtl/top.v');
+    assert.ok(topRefs.some(o => o.role === 'ref'));
+    const widthUse = idx.occurrences.find(o => o.file === 'rtl/top.v' && o.name === 'HEADER_WIDTH' && o.role === 'ref');
+    assert.equal(widthUse?.targetKey, 'macro:HEADER_WIDTH');
+    assert.equal(definitionForTarget(idx, 'macro:HEADER_WIDTH')?.file, 'rtl/defs.vh');
+
+    // `include navigation still resolves inside cyclic/nested headers.
+    const includeRefs = idx.occurrences.filter(o => o.role === 'include' && o.file === 'rtl/defs.vh');
+    assert.ok(includeRefs.some(o => o.name === 'sub/nested.vh' && o.targetKey === 'file:rtl/sub/nested.vh'));
+
+    // Worker transport round-trip keeps maps and occurrences intact.
+    const roundTrip = deserializeProjectIndex(serializeProjectIndex(idx));
+    assert.deepEqual([...roundTrip.modules.keys()].sort(), [...idx.modules.keys()].sort());
+    assert.equal(roundTrip.symbols.get('macro:HEADER_FLAG')?.file, 'rtl/defs.vh');
+    assert.equal(roundTrip.occurrences.length, idx.occurrences.length);
+    assert.equal(findOccurrenceAt(roundTrip, 'rtl/top.v', 5, 14)?.targetKey, 'sym:inc_top#from_header');
+  });
+
+  await test('index: generate-if constant pruning and generate-for named block scopes', () => {
+    const text = `module gen_scope #(parameter USE_A = 1, parameter WIDTH = 4) (
+  input wire clk,
+  output wire y
+);
+  localparam ZERO = 0;
+  generate
+    if (USE_A) begin : gen_a
+      wire a_wire;
+      sub u_a(.clk(clk));
+      assign y = a_wire;
+    end else begin : gen_b
+      wire b_wire;
+      sub u_b(.clk(clk));
+      assign y = b_wire;
+    end
+    if (ZERO) begin : gen_dead
+      wire dead_wire;
+      sub u_dead(.clk(clk));
+    end
+    if (WIDTH == 4 && USE_A) begin : gen_expr
+      wire expr_wire;
+    end
+    genvar i;
+    for (i = 0; i < 2; i = i + 1) begin : gen_loop
+      wire loop_wire;
+      sub u_loop(.clk(clk));
+    end
+  endgenerate
+  sub u_top(.clk(clk));
+endmodule
+`;
+    const enabled = buildProjectIndex([{ path: 'gen.v', text }], { defines: [] });
+    const enabledNames = new Set([...enabled.symbols.values()].map(symbol => symbol.name));
+    assert.ok(enabledNames.has('a_wire'));
+    assert.ok(!enabledNames.has('b_wire'));
+    assert.ok(!enabledNames.has('dead_wire'));
+    assert.ok(enabledNames.has('expr_wire'));
+    assert.ok(enabledNames.has('loop_wire'));
+    assert.ok(enabledNames.has('u_a'));
+    assert.ok(!enabledNames.has('u_b'));
+    assert.ok(!enabledNames.has('u_dead'));
+    assert.ok(enabledNames.has('u_loop'));
+    assert.ok(enabledNames.has('u_top'));
+    assert.equal(enabled.symbols.get('sym:gen_scope#u_a')?.kind, 'instance');
+    assert.equal(enabled.symbols.get('sym:gen_scope#u_a')?.detail, 'sub');
+
+    // Named generate block declarations stay scoped; active instance hierarchy remains visible.
+    const genA = [...enabled.symbols.values()].find(symbol => symbol.name === 'a_wire');
+    assert.ok(genA?.key.includes('::block:gen_a:'));
+    const loopWire = [...enabled.symbols.values()].find(symbol => symbol.name === 'loop_wire');
+    assert.ok(loopWire?.key.includes('::block:gen_loop:'));
+    const aRef = enabled.occurrences.find(o => o.name === 'a_wire' && o.role === 'ref');
+    assert.ok(aRef?.targetKey?.includes('::block:gen_a:'));
+    assert.equal(enabled.occurrences.some(o => o.file === 'gen.v' && o.name === 'u_b'), false);
+    assert.equal(enabled.occurrences.some(o => o.file === 'gen.v' && o.name === 'dead_wire'), false);
+    assert.ok(enabled.occurrences.some(o => o.name === 'gen_a' || o.name === 'a_wire'));
+
+    // Flipping the parameter prunes the other branch and nested expression.
+    const disabledText = text.replace('parameter USE_A = 1', 'parameter USE_A = 0');
+    const disabled = buildProjectIndex([{ path: 'gen.v', text: disabledText }]);
+    const disabledNames = new Set([...disabled.symbols.values()].map(symbol => symbol.name));
+    assert.ok(disabledNames.has('b_wire'));
+    assert.ok(!disabledNames.has('a_wire'));
+    assert.ok(disabledNames.has('u_b'));
+    assert.ok(!disabledNames.has('u_a'));
+    assert.ok(!disabledNames.has('expr_wire'));
+    assert.ok(!disabledNames.has('dead_wire'));
+    assert.ok(disabledNames.has('loop_wire'));
+    assert.equal(disabled.symbols.get('sym:gen_scope#u_b')?.kind, 'instance');
+
+    // Unknown conditions include both branches rather than pruning unsafely.
+    const unknownText = text.replace('if (USE_A) begin : gen_a', 'if (UNKNOWN_PARAM) begin : gen_a');
+    const unknown = buildProjectIndex([{ path: 'gen.v', text: unknownText }]);
+    const unknownNames = new Set([...unknown.symbols.values()].map(symbol => symbol.name));
+    assert.ok(unknownNames.has('a_wire'));
+    assert.ok(unknownNames.has('b_wire'));
   });
 
   await test('index tolerates incomplete/editing code without throwing', () => {

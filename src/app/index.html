@@ -381,11 +381,12 @@
       </div>
       <div class="dialog-body">
         <div class="search-row">
-          <input id="search-query" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="查找内容…（支持普通文本或正则）">
+          <input id="search-query" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="查找内容…（正则模式支持跨行匹配，如 module\s+\w+[\s\S]*?endmodule）">
           <button type="button" class="btn primary" id="search-run">搜索</button>
         </div>
         <div class="search-row">
           <input id="search-replace" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="替换为…（正则模式支持 $1 捕获组）">
+          <button type="button" class="btn" id="search-preview-btn">预览替换</button>
           <button type="button" class="btn" id="search-replace-all">全部替换</button>
         </div>
         <div class="search-options">
@@ -395,6 +396,15 @@
           <span class="search-shortcut">Ctrl+Shift+F 打开</span>
         </div>
         <div id="search-status" class="search-status">输入查找内容后点击「搜索」或按回车。</div>
+        <div id="search-preview" class="search-preview" hidden>
+          <div class="search-preview-head">
+            <span id="search-preview-summary"></span>
+            <span class="dialog-spacer"></span>
+            <button type="button" class="btn" id="search-preview-apply">应用替换</button>
+            <button type="button" class="btn" id="search-preview-clear">收起预览</button>
+          </div>
+          <div id="search-preview-list" class="search-preview-list"></div>
+        </div>
         <div id="search-results" class="search-results"></div>
       </div>
       <div class="dialog-footer">

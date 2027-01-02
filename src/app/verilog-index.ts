@@ -372,12 +372,59 @@ export interface PreprocessedVerilog {
   includeRefs: IncludeRefInfo[];
 }
 
+export interface PreprocessOptions {
+  /** Project-relative path of the file being preprocessed (enables include expansion). */
+  filePath?: string;
+  /** Project files available for resolving `include directives. */
+  fileTexts?: ReadonlyMap<string, string>;
+  /** Project-relative include search directories. */
+  includeDirs?: string[];
+  /** Internal cycle guard; callers normally omit this. */
+  includeStack?: Set<string>;
+}
+
+function normalizeProjectPath(input: string): string {
+  const parts: string[] = [];
+  for (const part of input.replace(/\\/g, '/').split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') { parts.pop(); continue; }
+    parts.push(part);
+  }
+  return parts.join('/');
+}
+
+/** Resolve an `include path relative to the including file, then project include directories. */
+export function resolveProjectInclude(
+  fromFile: string,
+  includePath: string,
+  files: { has(path: string): boolean },
+  includeDirs: string[] = [],
+): string | undefined {
+  const fromDir = fromFile.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+  const cleanPath = includePath.replace(/\\/g, '/');
+  const candidates = [fromDir ? `${fromDir}/${cleanPath}` : cleanPath];
+  for (const dir of includeDirs) {
+    const base = dir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    candidates.push(base ? `${base}/${cleanPath}` : cleanPath);
+  }
+  for (const candidate of candidates) {
+    const normalized = normalizeProjectPath(candidate);
+    if (normalized && files.has(normalized)) return normalized;
+  }
+  return undefined;
+}
+
 /**
  * Preprocess `define/undef/ifdef/ifndef/elsif/else/endif while preserving
  * offsets, and collect active macro definitions plus conditional/undef
  * directive references for language services.
+ *
+ * When `options.filePath` and `options.fileTexts` are provided, active
+ * `include directives recursively preprocess project files using the same
+ * macro state (so header `define`s affect following conditionals) with a
+ * stack-based cycle guard. Inactive branch includes are ignored.
  */
-export function preprocessVerilogDetailed(text: string, defines: Set<string>): PreprocessedVerilog {
+export function preprocessVerilogDetailed(text: string, defines: Set<string>, options: PreprocessOptions = {}): PreprocessedVerilog {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const stack: { parentActive: boolean; branchTaken: boolean }[] = [];
   let active: boolean = true;
@@ -387,6 +434,7 @@ export function preprocessVerilogDetailed(text: string, defines: Set<string>): P
   const definitions: MacroDefinitionInfo[] = [];
   const directiveRefs: MacroDirectiveRefInfo[] = [];
   const includeRefs: IncludeRefInfo[] = [];
+  const includeStack = options.includeStack ?? new Set<string>();
   const blank = (line: string) => line.replace(/[^\r\n]/g, ' ');
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li];
@@ -402,6 +450,25 @@ export function preprocessVerilogDetailed(text: string, defines: Set<string>): P
           path: inc[1], line: li + 1, column, endColumn: column + inc[1].length,
           start: lineStart + pathStart, end: lineStart + pathStart + inc[1].length,
         });
+        if (options.filePath && options.fileTexts) {
+          const resolved = resolveProjectInclude(options.filePath, inc[1], options.fileTexts, options.includeDirs ?? []);
+          if (resolved && !includeStack.has(resolved) && includeStack.size < 64) {
+            const includedText = options.fileTexts.get(resolved);
+            if (includedText !== undefined) {
+              includeStack.add(resolved);
+              try {
+                // Recursively evaluate conditionals in the header with the same
+                // mutable defines set; its own definitions are recorded when the
+                // header itself is indexed, avoiding duplicate macro symbols.
+                preprocessVerilogDetailed(includedText, defines, {
+                  ...options, filePath: resolved, includeStack,
+                });
+              } finally {
+                includeStack.delete(resolved);
+              }
+            }
+          }
+        }
       }
     }
     const match = !blockComment ? /^\s*`(ifdef|ifndef|elsif|else|endif|define|undef)\b(.*)$/.exec(raw) : null;
@@ -529,6 +596,292 @@ export function preprocessVerilog(text: string, defines: Set<string>): string {
   return preprocessVerilogDetailed(text, defines).text;
 }
 
+/* ------------------------------------------------------------------ */
+/* Simple constant evaluation and generate structure helpers           */
+/* ------------------------------------------------------------------ */
+
+function parseVerilogNumber(text: string): number | undefined {
+  const clean = text.replace(/_/g, '');
+  const based = /^(\d+)?'([sS]?)([bBoOdDhH])([0-9a-fA-FxXzZ?]+)$/.exec(clean);
+  if (based) {
+    const digits = based[4];
+    if (/[xXzZ?]/.test(digits)) return undefined;
+    const radix = based[3].toLowerCase() === 'b' ? 2
+      : based[3].toLowerCase() === 'o' ? 8
+      : based[3].toLowerCase() === 'd' ? 10 : 16;
+    const value = Number.parseInt(digits, radix);
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (/^\d+$/.test(clean)) return Number.parseInt(clean, 10);
+  return undefined;
+}
+
+/** Evaluate a small constant integer expression (parameters, literals, arithmetic/comparison/logic). */
+function evaluateConstantExpression(tokens: Token[], start: number, end: number, env: Map<string, number>): number | undefined {
+  let pos = start;
+  const peek = () => pos < end ? tokens[pos] : undefined;
+  const peekText = () => pos < end ? tokens[pos].text : '';
+  const take = (text: string) => {
+    if (pos < end && tokens[pos].text === text) { pos += 1; return true; }
+    return false;
+  };
+  const matchesOp = (op: string): boolean => {
+    for (let i = 0; i < op.length; i += 1) {
+      const token = tokens[pos + i];
+      if (!token || token.kind !== 'symbol' || token.text !== op[i]) return false;
+    }
+    return true;
+  };
+  const matchBinaryOp = (ops: string[]): string | undefined => {
+    const sorted = [...ops].sort((a, b) => b.length - a.length);
+    for (const op of sorted) {
+      if (!matchesOp(op)) continue;
+      // The lexer emits multi-character operators as separate symbol tokens;
+      // do not consume the first half of && or || as bitwise & / |.
+      if ((op === '&' && tokens[pos + 1]?.text === '&') || (op === '|' && tokens[pos + 1]?.text === '|')) continue;
+      return op;
+    }
+    return undefined;
+  };
+  const parsePrimary = (): number | undefined => {
+    const t = peek();
+    if (!t) return undefined;
+    if (t.text === '(') {
+      pos += 1;
+      const value = parseTernary();
+      if (!take(')')) return undefined;
+      return value;
+    }
+    if (t.kind === 'number') {
+      pos += 1;
+      return parseVerilogNumber(t.text);
+    }
+    if (t.kind === 'ident') {
+      pos += 1;
+      return env.get(t.text);
+    }
+    if (t.kind === 'system') {
+      const name = t.text.toLowerCase();
+      pos += 1;
+      if (!take('(')) return undefined;
+      const arg = parseTernary();
+      if (!take(')')) return undefined;
+      if (arg === undefined) return undefined;
+      if (name === '$clog2') return arg <= 1 ? 0 : Math.ceil(Math.log2(arg));
+      if (name === '$signed' || name === '$unsigned') return arg;
+      return undefined;
+    }
+    return undefined;
+  };
+  const parseUnary = (): number | undefined => {
+    const t = peekText();
+    if (t === '+' || t === '-' || t === '!' || t === '~') {
+      pos += 1;
+      const value = parseUnary();
+      if (value === undefined) return undefined;
+      if (t === '+') return value;
+      if (t === '-') return -value;
+      if (t === '!') return value === 0 ? 1 : 0;
+      return ~value;
+    }
+    return parsePrimary();
+  };
+  const parseBinary = (next: () => number | undefined, ops: string[]): number | undefined => {
+    let left = next();
+    if (left === undefined) return undefined;
+    for (let op = matchBinaryOp(ops); op !== undefined; op = matchBinaryOp(ops)) {
+      pos += op.length;
+      const right = next();
+      if (right === undefined) return undefined;
+      switch (op) {
+        case '**': left = Math.pow(left, right); break;
+        case '*': left *= right; break;
+        case '/': if (right === 0) return undefined; left = Math.trunc(left / right); break;
+        case '%': if (right === 0) return undefined; left = left % right; break;
+        case '+': left += right; break;
+        case '-': left -= right; break;
+        case '<<': left = left << right; break;
+        case '>>': left = left >> right; break;
+        case '<<<': left = left << right; break;
+        case '>>>': left = left >>> right; break;
+        case '<': left = left < right ? 1 : 0; break;
+        case '<=': left = left <= right ? 1 : 0; break;
+        case '>': left = left > right ? 1 : 0; break;
+        case '>=': left = left >= right ? 1 : 0; break;
+        case '==': case '===': left = left === right ? 1 : 0; break;
+        case '!=': case '!==': left = left !== right ? 1 : 0; break;
+        case '&': left = left & right; break;
+        case '|': left = left | right; break;
+        case '^': left = left ^ right; break;
+        case '~^': case '^~': left = ~(left ^ right); break;
+        case '&&': left = left !== 0 && right !== 0 ? 1 : 0; break;
+        case '||': left = left !== 0 || right !== 0 ? 1 : 0; break;
+        default: return undefined;
+      }
+    }
+    return left;
+  };
+  const parseMul = () => parseBinary(parseUnary, ['**', '*', '/', '%']);
+  const parseAdd = () => parseBinary(parseMul, ['+', '-']);
+  const parseShift = () => parseBinary(parseAdd, ['<<', '>>', '<<<', '>>>']);
+  const parseRel = () => parseBinary(parseShift, ['<', '<=', '>', '>=']);
+  const parseEq = () => parseBinary(parseRel, ['==', '!=', '===', '!==']);
+  const parseBitAnd = () => parseBinary(parseEq, ['&']);
+  const parseBitXor = () => parseBinary(parseBitAnd, ['^', '~^', '^~']);
+  const parseBitOr = () => parseBinary(parseBitXor, ['|']);
+  const parseLogAnd = () => parseBinary(parseBitOr, ['&&']);
+  const parseLogOr = () => parseBinary(parseLogAnd, ['||']);
+  const parseTernary = (): number | undefined => {
+    const cond = parseLogOr();
+    if (cond === undefined) return undefined;
+    if (take('?')) {
+      const yes = parseTernary();
+      if (!take(':')) return undefined;
+      const no = parseTernary();
+      if (yes === undefined || no === undefined) return undefined;
+      return cond !== 0 ? yes : no;
+    }
+    return cond;
+  };
+  const value = parseTernary();
+  if (pos !== end) return undefined;
+  return value;
+}
+
+/** Index just after the block closed by the matching `end`/`join`, or -1 if incomplete. */
+function findBlockEnd(tokens: Token[], start: number, limit: number): number {
+  let depth = 0;
+  for (let i = start; i < limit; i += 1) {
+    const t = tokens[i];
+    if (t.kind !== 'keyword') continue;
+    if (t.text === 'begin' || t.text === 'fork') depth += 1;
+    else if (t.text === 'end' || t.text === 'join' || t.text === 'join_any' || t.text === 'join_none') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function findStatementEnd(tokens: Token[], start: number, limit: number): number {
+  if (start >= limit) return limit;
+  const t = tokens[start];
+  if (t.kind === 'keyword') {
+    if (t.text === 'begin' || t.text === 'fork') {
+      const end = findBlockEnd(tokens, start, limit);
+      return end > 0 ? end : limit;
+    }
+    if (t.text === 'case' || t.text === 'casex' || t.text === 'casez') {
+      let depth = 0;
+      for (let i = start; i < limit; i += 1) {
+        const word = tokens[i].text;
+        if (tokens[i].kind !== 'keyword') continue;
+        if (word === 'case' || word === 'casex' || word === 'casez') depth += 1;
+        else if (word === 'endcase') {
+          depth -= 1;
+          if (depth === 0) return i + 1;
+        }
+      }
+      return limit;
+    }
+    if (t.text === 'if') {
+      let j = start + 1;
+      if (tokens[j]?.text === '(') {
+        const close = findMatching(tokens, j, limit, '(', ')');
+        if (close < 0) return limit;
+        j = close + 1;
+      }
+      j = findStatementEnd(tokens, j, limit);
+      if (tokens[j]?.text === 'else') j = findStatementEnd(tokens, j + 1, limit);
+      return j;
+    }
+    if (t.text === 'for' || t.text === 'while' || t.text === 'repeat') {
+      let j = start + 1;
+      if (tokens[j]?.text === '(') {
+        const close = findMatching(tokens, j, limit, '(', ')');
+        if (close < 0) return limit;
+        j = close + 1;
+      }
+      return findStatementEnd(tokens, j, limit);
+    }
+    if (t.text === 'forever') return findStatementEnd(tokens, start + 1, limit);
+    if (t.text === 'wait') {
+      let j = start + 1;
+      if (tokens[j]?.text === '(') {
+        const close = findMatching(tokens, j, limit, '(', ')');
+        if (close < 0) return limit;
+        j = close + 1;
+        return findStatementEnd(tokens, j, limit);
+      }
+    }
+    if (t.text === 'always' || t.text === 'initial') {
+      let j = start + 1;
+      if (tokens[j]?.text === '@') {
+        j += 1;
+        if (tokens[j]?.text === '*') j += 1;
+        else if (tokens[j]?.text === '(') {
+          const close = findMatching(tokens, j, limit, '(', ')');
+          j = close >= 0 ? close + 1 : limit;
+        } else j += 1;
+      }
+      return findStatementEnd(tokens, j, limit);
+    }
+  }
+  if (t.text === '@') {
+    let j = start + 1;
+    if (tokens[j]?.text === '*') j += 1;
+    else if (tokens[j]?.text === '(') {
+      const close = findMatching(tokens, j, limit, '(', ')');
+      j = close >= 0 ? close + 1 : limit;
+    } else j += 1;
+    return findStatementEnd(tokens, j, limit);
+  }
+  // Simple statement: scan to a top-level semicolon.
+  let depth = 0;
+  for (let i = start; i < limit; i += 1) {
+    const word = tokens[i].text;
+    if (word === '(' || word === '[' || word === '{') depth += 1;
+    else if (word === ')' || word === ']' || word === '}') depth = Math.max(0, depth - 1);
+    else if (word === ';' && depth === 0) return i + 1;
+  }
+  return limit;
+}
+
+function computeProceduralMask(tokens: Token[], start: number, end: number): Uint8Array {
+  const mask = new Uint8Array(tokens.length);
+  const diff = new Int32Array(tokens.length + 1);
+  const addRange = (from: number, to: number) => {
+    const a = Math.max(start, from);
+    const b = Math.min(end, to);
+    if (a >= b) return;
+    diff[a] += 1;
+    diff[b] -= 1;
+  };
+  for (let i = start; i < end; i += 1) {
+    const t = tokens[i];
+    if (t.kind !== 'keyword') continue;
+    if (t.text === 'function' || t.text === 'task') {
+      const endKeyword = t.text === 'function' ? 'endfunction' : 'endtask';
+      let e = i + 1;
+      for (; e < end; e += 1) {
+        if (tokens[e].kind === 'keyword' && tokens[e].text === endKeyword) break;
+      }
+      addRange(i, e + 1);
+      i = e;
+    } else if (t.text === 'always' || t.text === 'initial') {
+      const e = findStatementEnd(tokens, i, end);
+      addRange(i, e);
+      i = Math.max(i, e - 1);
+    }
+  }
+  let active = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    active += diff[i];
+    if (active > 0) mask[i] = 1;
+  }
+  return mask;
+}
+
 export function buildProjectIndex(files: { path: string; text: string }[], options: BuildIndexOptions = {}): ProjectIndex {
   const index: ProjectIndex = {
     modules: new Map(),
@@ -552,8 +905,16 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
     start: tok.start, end: tok.end, moduleName, role, ...extra,
   });
 
+  const fileTexts = new Map(files.map(source => [source.path.replace(/\\/g, '/'), source.text]));
+  const fileSet = new Set(fileTexts.keys());
   const prepared = files.map(source => {
-    const result = preprocessVerilogDetailed(source.text, new Set(projectDefines));
+    const path = source.path.replace(/\\/g, '/');
+    const result = preprocessVerilogDetailed(source.text, new Set(projectDefines), {
+      filePath: path,
+      fileTexts,
+      includeDirs: options.includeDirs ?? [],
+      includeStack: new Set([path]),
+    });
     return { source, result, tokens: lexVerilog(result.text) };
   });
 
@@ -589,26 +950,8 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
         start: ref.start, end: ref.end, moduleName: '', role: 'ref', targetKey: key,
       });
     }
-    const fileSet = new Set(files.map(item => item.path.replace(/\\/g, '/')));
     for (const inc of result.includeRefs) {
-      const fromDir = file.split('/').slice(0, -1).join('/');
-      const cleanPath = inc.path.replace(/\\/g, '/');
-      const candidates = [fromDir ? `${fromDir}/${cleanPath}` : cleanPath];
-      for (const dir of options.includeDirs ?? []) {
-        const base = dir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
-        candidates.push(base ? `${base}/${cleanPath}` : cleanPath);
-      }
-      let resolved: string | undefined;
-      for (const candidate of candidates) {
-        const parts: string[] = [];
-        for (const part of candidate.split('/')) {
-          if (!part || part === '.') continue;
-          if (part === '..') { if (!parts.length) { parts.length = 0; break; } parts.pop(); }
-          else parts.push(part);
-        }
-        const normalized = parts.join('/');
-        if (normalized && fileSet.has(normalized)) { resolved = normalized; break; }
-      }
+      const resolved = resolveProjectInclude(file, inc.path, fileSet, options.includeDirs ?? []);
       addOccurrence({
         name: inc.path, file, line: inc.line, column: inc.column, endColumn: inc.endColumn,
         start: inc.start, end: inc.end, moduleName: '', role: 'include',
@@ -668,6 +1011,15 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       const blockDeclSkip = new Map<number, number>();
       const symbols = moduleInfo.symbols;
       const portNames = moduleInfo.portNames;
+      const constValues = new Map<string, number>();
+      const inactiveRanges: { start: number; end: number }[] = [];
+      const inactiveEndAt = (idx: number): number | undefined => {
+        for (const range of inactiveRanges) {
+          if (idx >= range.start && idx < range.end) return range.end;
+        }
+        return undefined;
+      };
+      const proceduralMask = computeProceduralMask(tokens, modStart + 2, modEnd);
 
       const defineSymbol = (tok: Token, kind: SymbolKind, extra: Partial<SymbolInfo> = {}, occurrenceRole: IndexedOccurrence['role'] = 'decl') => {
         excluded.add(tok.index);
@@ -836,6 +1188,10 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
             const nameTokIn = firstDeclaredIdent(tokens, prefix.next, eq >= 0 ? eq : pe);
             if (nameTokIn) {
               const parameterValue = eq >= 0 ? tokens.slice(eq + 1, pe).map(t => t.text).join(' ').trim() : undefined;
+              if (eq >= 0) {
+                const value = evaluateConstantExpression(tokens, eq + 1, pe, constValues);
+                if (value !== undefined) constValues.set(nameTokIn.text, value);
+              }
               defineSymbol(nameTokIn, inheritedKind, {
                 rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数',
                 ...(parameterValue ? { parameterValue } : {}),
@@ -919,7 +1275,35 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       // Body parsing.
       let k = headerSemi + 1;
       while (k < modEnd) {
+        const inactiveEnd = inactiveEndAt(k);
+        if (inactiveEnd !== undefined) { k = inactiveEnd; continue; }
         const tok = tokens[k];
+        // Generate-if with a statically evaluable constant condition: prune the
+        // inactive branch from symbols, instances and references.
+        if (tok.kind === 'keyword' && tok.text === 'if' && !proceduralMask[tok.index]) {
+          const open = k + 1;
+          if (tokens[open]?.text === '(') {
+            const close = findMatching(tokens, open, modEnd, '(', ')');
+            if (close > 0) {
+              const condValue = evaluateConstantExpression(tokens, open + 1, close, constValues);
+              if (condValue !== undefined) {
+                const thenStart = close + 1;
+                const thenEnd = findStatementEnd(tokens, thenStart, modEnd);
+                let elseStart = -1;
+                let elseEnd = -1;
+                if (tokens[thenEnd]?.text === 'else') {
+                  elseStart = thenEnd + 1;
+                  elseEnd = findStatementEnd(tokens, elseStart, modEnd);
+                }
+                if (condValue === 0) {
+                  if (thenStart < thenEnd) inactiveRanges.push({ start: thenStart, end: thenEnd });
+                } else if (elseStart >= 0 && elseStart < elseEnd) {
+                  inactiveRanges.push({ start: elseStart, end: elseEnd });
+                }
+              }
+            }
+          }
+        }
         const skipTo = blockDeclSkip.get(k);
         if (skipTo !== undefined) { k = skipTo + 1; continue; }
         if (tok.kind === 'keyword' && (tok.text === 'begin' || tok.text === 'fork')
@@ -992,10 +1376,16 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
             const eq = findTopLevel(tokens, ds, de, '=');
             const nt = firstDeclaredIdent(tokens, ds, eq >= 0 ? eq : de);
             const parameterValue = eq >= 0 ? tokens.slice(eq + 1, de).map(t => t.text).join(' ').trim() : undefined;
-            if (nt) defineSymbol(nt, kind, {
-              rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数',
-              ...(parameterValue ? { parameterValue } : {}),
-            });
+            if (nt) {
+              if (eq >= 0) {
+                const value = evaluateConstantExpression(tokens, eq + 1, de, constValues);
+                if (value !== undefined) constValues.set(nt.text, value);
+              }
+              defineSymbol(nt, kind, {
+                rangeText: prefix.rangeText, signed: prefix.signed, detail: '参数',
+                ...(parameterValue ? { parameterValue } : {}),
+              });
+            }
           }
           k = stmtEnd + 1;
           continue;
@@ -1170,6 +1560,7 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       // Generic identifier references in the module body/header.
       if (canDefine) {
         for (let i = modStart + 2; i < modEnd; i += 1) {
+          if (inactiveEndAt(i) !== undefined) continue;
           const t = tokens[i];
           if (t.kind !== 'ident' || excluded.has(t.index)) continue;
           if (i > 0 && tokens[i - 1].text === '.') continue;
@@ -1254,6 +1645,79 @@ function tryParseInstance(tokens: Token[], start: number, end: number, excluded:
   let semi = closeParen + 1;
   while (semi < end && tokens[semi].text !== ';') semi += 1;
   return { typeTok, instTok, portLabels, next: semi + 1 };
+}
+
+export const INDEX_WORKER_PROTOCOL_VERSION = 1;
+
+export interface SerializedModuleInfo {
+  name: string;
+  file: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  symbols: SymbolInfo[];
+  portNames: string[];
+}
+
+export interface SerializedProjectIndex {
+  modules: SerializedModuleInfo[];
+  symbols: SymbolInfo[];
+  occurrences: IndexedOccurrence[];
+}
+
+export interface IndexWorkerRequest {
+  type: 'build';
+  version: number;
+  requestId: number;
+  files: { path: string; text: string }[];
+  options: BuildIndexOptions;
+}
+
+export interface IndexWorkerResponse {
+  type: 'result' | 'error';
+  version: number;
+  requestId: number;
+  index?: SerializedProjectIndex;
+  error?: string;
+}
+
+export function serializeProjectIndex(index: ProjectIndex): SerializedProjectIndex {
+  return {
+    modules: [...index.modules.values()].map(mod => ({
+      name: mod.name, file: mod.file, line: mod.line, column: mod.column, endColumn: mod.endColumn,
+      symbols: [...mod.symbols.values()], portNames: [...mod.portNames],
+    })),
+    symbols: [...index.symbols.values()],
+    occurrences: [...index.occurrences],
+  };
+}
+
+export function deserializeProjectIndex(data: SerializedProjectIndex): ProjectIndex {
+  if (!data || !Array.isArray(data.modules) || !Array.isArray(data.symbols) || !Array.isArray(data.occurrences)) {
+    throw new Error('索引响应格式无效');
+  }
+  const index: ProjectIndex = {
+    modules: new Map(),
+    symbols: new Map(),
+    occurrences: [],
+    byFile: new Map(),
+  };
+  for (const mod of data.modules) {
+    const symbols = new Map<string, SymbolInfo>();
+    for (const symbol of mod.symbols ?? []) symbols.set(symbol.key, symbol);
+    index.modules.set(mod.name, {
+      name: mod.name, file: mod.file, line: mod.line, column: mod.column, endColumn: mod.endColumn,
+      symbols, portNames: [...(mod.portNames ?? [])],
+    });
+  }
+  for (const symbol of data.symbols) index.symbols.set(symbol.key, symbol);
+  for (const occ of data.occurrences) {
+    index.occurrences.push(occ);
+    const list = index.byFile.get(occ.file) ?? [];
+    list.push(occ);
+    index.byFile.set(occ.file, list);
+  }
+  return index;
 }
 
 export function findOccurrenceAt(index: ProjectIndex, file: string, line: number, column: number): IndexedOccurrence | undefined {
