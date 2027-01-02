@@ -571,6 +571,7 @@ export class NetlistController {
     }
     this.stopPlaying();
     this.endTicks = endTicks;
+    this.timingConfig = { ...this.timingConfig, endNs: stimulus.stopTime };
     this.cursor = 0;
     this.memoryDeposits = [];
     const timeInput = byId<HTMLInputElement>('netlist-time');

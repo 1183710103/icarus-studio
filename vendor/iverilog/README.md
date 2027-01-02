@@ -4,7 +4,7 @@
 
 ## 补丁内容
 
-`patches/0001-vvp-ide-debug-server.patch` 对上游 `vvp` 做以下最小改动：
+`patches/0001-vvp-ide-debug-server.patch` 与 `patches/0002-vvp-debug-stepping.patch` 对上游 `vvp` 做以下最小改动：
 
 - 新增 `vvp/debug.cc`、`vvp/debug.h`：内置 IDE 调试服务器，通过 `vvp -d <port>` 启用，只监听 `127.0.0.1`。提供：
   - 源码语句级断点（利用 `-pfileline=1` 生成的 `%file_line` 信息）、单步、继续、暂停、`$stop` 暂停；
@@ -18,6 +18,8 @@
 - `vvp/main.cc`：新增 `-d port` 选项。
 - `vvp/Makefile.in`：加入 `debug.o`，Windows 下链接 `-lws2_32`。
 - `vvp/file_line.cc`、`vvp/vpi_priv.h`：提供读取 `%file_line` 句柄中文件索引和行号的辅助函数。
+- `patches/0002-vvp-debug-stepping.patch`：在调试服务器中增加 `STEP`/`STEPI`（步入）、`STEPO`（步过）、
+  `STEPU`（跳出）、`STACK`（作用域调用栈）命令，并在 `vthread` 中增加线程调用深度/作用域栈辅助函数。
 
 文件/行信息由编译选项 `-pfileline=1` 产生（IDE 调用 `iverilog` 时会始终带上）。
 

@@ -96,6 +96,7 @@ export async function runStimulusRegression(
           topOverride: tb.moduleName,
         });
         if (!start.ok) {
+          finishRun({ ok: false, error: '编译失败' });
           const details = (start.diagnostics ?? [])
             .map(d => `${d.file || '（全局）'}${d.line ? ':' + d.line : ''} ${d.message}`)
             .join('；');

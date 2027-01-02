@@ -1478,3 +1478,38 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .stack-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stack-row.current { color: #eafff9; background: rgba(90, 233, 189, 0.10); }
 .stack-row.current .stack-name { color: #9adfcf; }
+
+/* ---------- responsive compact topbar/toolbar ---------- */
+
+@media (max-width: 1520px) {
+  .topbar { gap: 6px; padding: 0 8px; }
+  .brand { padding-right: 2px; }
+  .project-name { max-width: 170px; padding: 2px 6px; }
+  .toolbar-group { gap: 4px; }
+  .toolbar-sep { margin: 0 1px; }
+  .topbar .btn { padding: 0 8px; }
+  .top-select { width: 120px; }
+  .wave-toolbar { gap: 4px; padding: 4px 8px; }
+  .wave-btn { padding: 0 6px; }
+}
+
+@media (max-width: 1400px) {
+  .brand-name { display: none; }
+  .brand { gap: 4px; padding-right: 0; }
+  .wave-btn { padding: 0 5px; font-size: 11px; }
+  .wave-cursor-label, .wave-delta-label { font-size: 10.5px; }
+  .wave-toolbar { padding-right: 6px; }
+}
+
+@media (max-width: 1366px) {
+  .project-name { max-width: 118px; }
+  .topbar .btn { padding: 0 6px; font-size: 12px; }
+  .top-select { width: 108px; }
+  .top-select-label { display: none; }
+}
+
+@media (max-width: 1200px) {
+  .project-name { display: none; }
+  .topbar .btn { padding: 0 5px; }
+  .top-select { width: 96px; }
+}
