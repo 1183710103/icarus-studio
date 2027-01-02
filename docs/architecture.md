@@ -66,10 +66,13 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
 1. 主进程 `iverilog -g2005 -pfileline=1 ... -o sim.vvp` 编译。
 2. 选择空闲端口，启动 `vvp -d <port> sim.vvp`；补丁版 `vvp` 在 127.0.0.1 监听。
 3. 客户端连接后收到 `READY`，可先 `FILES`/`TREE`/`BP`；发送 `GO` 或 `STEP` 开始仿真。
-4. 命中语句标记时，补丁 `vvp` 的 `%file_line` 钩子检查断点/单步/暂停请求，发送
-   `STOP\t<reason>\t<file>\t<line>\t<time>` 并进入命令循环。
-5. 暂停期间客户端可 `GET`/`SET`/`RELEASE`/`TIME`；`CONT`/`STEP` 恢复运行。
-6. 正常结束发送 `EXIT\t<time>`。
+4. 命中语句标记时，补丁 `vvp` 的 `%file_line` 钩子检查断点/单步/暂停请求（并用指令地址 `cp`
+   合并同一源码行内顺序执行的多条语句标记），发送
+   `STOP\t<reason>\t<file>\t<line>\t<time>[\t<detail>]` 并进入命令循环。
+5. 暂停期间客户端可 `GET`/`SET`/`RELEASE`/`TIME`/`STACK`/`WATCH`/`STEPCYCLE` 等；
+   `CONT`/`STEP`/`STEPO`/`STEPU`/`STEPCYCLE` 恢复运行。观察点通过 VPI `cbValueChange` 回调记录变化，
+   在调度循环安全点暂停；条件表达式与日志点由主进程读取暂停时的信号求值，条件为假自动继续。
+6. 调用栈 `STACK` 返回每帧作用域名与源码文件/行号；正常结束发送 `EXIT\t<time>`。
 
 协议细节、限制与构建方式见 `vendor/iverilog/README.md`。
 
@@ -132,8 +135,15 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     `{信号:hex/bin/dec}` 模板输出并自动继续；右侧断点列表支持跳转、设置条件/日志、删除，`Shift+F9`
     打开编辑对话框；断点与观察列表持久化到 `ivstudio.json` 的 `debug` 配置并在打开项目时恢复；
   - 步过/步入/跳出与调用栈（已完成）：补丁 `vvp` 增加 `STEPO`/`STEPU`/`STACK` 命令与线程调用深度统计，
-    右侧「调用栈」显示当前作用域栈；F10 步过、F11 步入、Shift+F11 跳出——已完成；
-  - 未包含/后续：watchpoint、按时钟周期步进。
+    `STACK` 进一步携带每帧源码文件索引/行号（父帧为调用点、当前帧为当前语句），右侧「调用栈」显示作用域与
+    `文件:行` 并支持点击跳转；F10 步过、F11 步入、Shift+F11 跳出——已完成；
+  - 观察点与时钟周期步进（已完成，补丁 `0003`）：数据观察点 `WATCH`/`UNWATCH`/`CLEARWATCH`/`LISTWATCH`
+    通过 VPI 值变化回调暂停，右侧信号详情「添加观察点」+「观察点」列表支持删除/编辑条件表达式
+    （主进程求值，条件为假自动继续），暂停原因显示观察点并输出信号当前值；
+    `STEPCYCLE <signal> <posedge|negedge|any> [count]` 按所选 1 位时钟信号步进到下一（N 个）匹配时钟沿，
+    顶栏「周期步进」/Shift+F10/信号详情「下一时钟沿」可触发；
+  - 行级断点/单步精度（已完成，补丁 `0003`）：`%file_line` 钩子接收指令地址 `cp`，同一源码行内顺序前进的
+    多语句标记只停靠一次，循环回跳重新触发断点与单步，单行循环体每次迭代仍可命中；——已完成。
 - **M2 Yosys 网表（核心已交付，见 `docs/m2-report.md`）**：
   - 综合模板/可编辑脚本/快照内运行/日志/错误诊断（`src/app/synthesis.ts`、`synthesis-run.ts`）——已完成；
   - `write_json` 解析、参考项目 `compile()`、原理图渲染（SVG/正交布线/门符号）、子模块层次导航——已完成；
@@ -250,6 +260,8 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
 - Windows 构建与打包（MSYS2/MinGW 编译补丁版 Icarus、运行库 DLL 收集、OSS CAD Suite 子集、Electron 打包、
   打包后 iverilog/vvp/Yosys/ABC/slang 冒烟测试）已由 GitHub Actions 验证；Windows 桌面 GUI 的人工交互测试尚未进行。
 - 自动 VCD 转储：已采用“生成探针顶层模块”方案（`src/icarus-vcd.ts`，多根编译 `-s <top> -s __ivstudio_vcd_probe`），不修改用户 TB；M1 已接入并处理 TB 自身已有 `$dumpvars` 的情况（有 `$dumpfile` 时复用其文件）。
-- `step over/into/out` 与调用栈：需要评估补丁中暴露任务/函数调用帧的可行性，做不到则降级为语句/时间/时钟边沿步进。
-- 断点在同一行“延时 + 赋值”语句上可能命中两次（Icarus 以语句为单位发出 `%file_line`）；后续需结合程序计数器/基本块改进。
+- 调用栈：已通过线程父子链与各线程保存的源码位置给出作用域 + 文件:行；fork/join 并行线程与自动变量帧的显示
+  仍以 vvp 当前运行线程为准（未展示多线程列表）。
+- 行级精度：已用指令地址合并同一源码行内的顺序语句并在循环回跳时重新触发；同一时间步内观察点/时钟沿与
+  其他事件的安全点暂停顺序可能影响同刻多个事件，但仿真时间与暂停位置一致。
 - 最终发行包体积较大（随附 Yosys、slang、Icarus），M4 处理裁剪与许可证归档。

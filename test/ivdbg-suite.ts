@@ -188,6 +188,51 @@ module tb;
 endmodule
 `;
 
+const LOOP_TB = `\`timescale 1ns/1ps
+module tb;
+  integer i, x;
+  initial begin
+    x = 0;
+    for (i = 0; i < 3; i = i + 1) x = x + 1;
+    $finish;
+  end
+endmodule
+`;
+
+const MULTI_TB = `\`timescale 1ns/1ps
+module tb;
+  integer a, b, c;
+  initial begin
+    a = 1; b = 2; c = 3;
+    $finish;
+  end
+endmodule
+`;
+
+const WATCH_TB = `\`timescale 1ns/1ps
+module tb;
+  integer x;
+  initial begin
+    x = 0;
+    #5 x = 1;
+    #5 x = 2;
+    #5 $finish;
+  end
+endmodule
+`;
+
+const CYCLE_TB = `\`timescale 1ns/1ps
+module tb;
+  reg clk = 0;
+  reg [7:0] d = 0;
+  always #5 clk = ~clk;
+  initial begin
+    #2 d = 8'h55;
+    #30 $finish;
+  end
+endmodule
+`;
+
 const dirs: string[] = [];
 async function workspace(tb: string): Promise<{ dir: string; tbLine: (needle: string) => number }> {
   const dir = await mkdtemp(join(tmpdir(), 'ivstudio-ivdbg-'));
@@ -320,7 +365,9 @@ async function main(): Promise<void> {
       assert.equal(bp.line, stepLine('x = 0;'));
       const topStack = await s.conn.stack();
       assert.ok(topStack.length >= 1, JSON.stringify(topStack));
-      assert.ok(topStack[topStack.length - 1].includes('tb'), JSON.stringify(topStack));
+      assert.equal(topStack[topStack.length - 1].scope, 'tb');
+      assert.equal(topStack[topStack.length - 1].file, tbFile.index);
+      assert.equal(topStack[topStack.length - 1].line, stepLine('x = 0;'));
 
       // Step over stays at the caller level across the function call.
       await s.conn.stepOver();
@@ -336,7 +383,12 @@ async function main(): Promise<void> {
       assert.equal(inFn.line, stepLine('add_one = v + 1;'));
       const fnStack = await s.conn.stack();
       assert.ok(fnStack.length > topStack.length, JSON.stringify(fnStack));
-      assert.ok(fnStack.some(name => name.includes('add_one')), JSON.stringify(fnStack));
+      assert.ok(fnStack.some(frame => frame.scope.includes('add_one')), JSON.stringify(fnStack));
+      assert.equal(fnStack[fnStack.length - 1].file, tbFile.index);
+      assert.equal(fnStack[fnStack.length - 1].line, stepLine('add_one = v + 1;'));
+      // Parent frame points at the call site line.
+      assert.equal(fnStack[fnStack.length - 2].file, tbFile.index);
+      assert.equal(fnStack[fnStack.length - 2].line, stepLine('x = add_one(x);'));
 
       // Step out returns to the caller and stops at the next statement.
       await s.conn.stepOut();
@@ -351,7 +403,10 @@ async function main(): Promise<void> {
       assert.equal(inTask.line, stepLine('x = x + 1;'));
       const taskStack = await s.conn.stack();
       assert.ok(taskStack.length > topStack.length, JSON.stringify(taskStack));
-      assert.ok(taskStack.some(name => name.includes('bump')), JSON.stringify(taskStack));
+      assert.ok(taskStack.some(frame => frame.scope.includes('bump')), JSON.stringify(taskStack));
+      assert.equal(taskStack[taskStack.length - 1].file, tbFile.index);
+      assert.equal(taskStack[taskStack.length - 1].line, stepLine('x = x + 1;'));
+      assert.equal(taskStack[taskStack.length - 2].line, stepLine('    bump;'));
       await s.conn.stepOut();
       const outTask = await s.conn.nextStop();
       assert.equal(outTask.line, stepLine('$finish;'));
@@ -403,6 +458,157 @@ async function main(): Promise<void> {
       const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
       await s.conn.cont();
       assert.deepEqual(await exit, { time: 13000 });
+      assert.equal(await s.exited, 0);
+    } finally {
+      await s.dispose();
+    }
+  });
+
+  await test('one-line loop breakpoint triggers on subsequent iterations', async () => {
+    const { dir: loopDir, tbLine: loopLine } = await workspace(LOOP_TB);
+    const s = await launch(loopDir);
+    try {
+      const tbFile = (await s.conn.files()).find(f => f.path.endsWith('tb.v'))!;
+      const line = loopLine('for (i = 0; i < 3');
+      await s.conn.setBreakpoint(tbFile.index, line);
+      await s.conn.go();
+      const first = await s.conn.nextStop();
+      assert.equal(first.reason, 'breakpoint');
+      assert.equal(first.line, line);
+      assert.deepEqual(await s.conn.get('tb.x'), { kind: 'bits', bits: '00000000000000000000000000000000' });
+      // Subsequent iterations of the single-line loop body must hit again.
+      await s.conn.cont();
+      const second = await s.conn.nextStop();
+      assert.equal(second.reason, 'breakpoint');
+      assert.equal(second.line, line);
+      assert.deepEqual(await s.conn.get('tb.x'), { kind: 'bits', bits: '00000000000000000000000000000001' });
+      await s.conn.cont();
+      const third = await s.conn.nextStop();
+      assert.equal(third.reason, 'breakpoint');
+      assert.equal(third.line, line);
+      assert.deepEqual(await s.conn.get('tb.x'), { kind: 'bits', bits: '00000000000000000000000000000010' });
+      const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
+      await s.conn.cont();
+      assert.deepEqual(await exit, { time: 0 });
+      assert.equal(await s.exited, 0);
+    } finally {
+      await s.dispose();
+    }
+  });
+
+  await test('multi-statement source line stops once and steps to the next line', async () => {
+    const { dir: multiDir, tbLine: multiLine } = await workspace(MULTI_TB);
+    const s = await launch(multiDir);
+    try {
+      const tbFile = (await s.conn.files()).find(f => f.path.endsWith('tb.v'))!;
+      const multi = multiLine('a = 1; b = 2; c = 3;');
+      const finish = multiLine('$finish');
+      await s.conn.setBreakpoint(tbFile.index, multi);
+      await s.conn.go();
+      assert.equal((await s.conn.nextStop()).line, multi);
+      // A breakpoint on a line with three statements must not re-stop at the
+      // second/third statement marker on the same line.
+      await s.conn.clearBreakpoints();
+      const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
+      await s.conn.cont();
+      await exit;
+      assert.equal(await s.exited, 0);
+
+      // Stepping from the multi-statement line advances to the next line.
+      const s2 = await launch(multiDir);
+      try {
+        const files2 = await s2.conn.files();
+        const tbFile2 = files2.find(f => f.path.endsWith('tb.v'))!;
+        await s2.conn.setBreakpoint(tbFile2.index, multi);
+        await s2.conn.go();
+        assert.equal((await s2.conn.nextStop()).line, multi);
+        await s2.conn.clearBreakpoints();
+        await s2.conn.stepOver();
+        const step = await s2.conn.nextStop();
+        assert.equal(step.reason, 'step');
+        assert.equal(step.line, finish);
+        await s2.conn.cont();
+        await s2.exited;
+      } finally {
+        await s2.dispose();
+      }
+    } finally {
+      await s.dispose();
+    }
+  });
+
+  await test('watchpoints pause when a watched signal changes', async () => {
+    const { dir: watchDir, tbLine: watchLine } = await workspace(WATCH_TB);
+    const s = await launch(watchDir);
+    try {
+      const tbFile = (await s.conn.files()).find(f => f.path.endsWith('tb.v'))!;
+      await s.conn.setBreakpoint(tbFile.index, watchLine('#5 x = 1;'));
+      await s.conn.go();
+      const bp = await s.conn.nextStop();
+      assert.equal(bp.reason, 'breakpoint');
+      assert.equal(bp.time, 0);
+      // Register the watchpoint after x=0 has been applied; the next change
+      // (x becomes 1 at 5ns) must stop the simulation.
+      await s.conn.watch('tb.x');
+      assert.deepEqual(await s.conn.listWatchpoints(), ['tb.x']);
+      assert.deepEqual(await s.conn.get('tb.x'), { kind: 'bits', bits: '00000000000000000000000000000000' });
+      await s.conn.clearBreakpoints();
+      await s.conn.cont();
+      const stop = await s.conn.nextStop();
+      assert.equal(stop.reason, 'watchpoint');
+      assert.equal(stop.detail, 'tb.x');
+      assert.equal(stop.time, 5000);
+      assert.equal(stop.file, tbFile.index);
+      assert.deepEqual(await s.conn.get('tb.x'), { kind: 'bits', bits: '00000000000000000000000000000001' });
+      // Unwatch: the next change (x=2) must not stop.
+      await s.conn.unwatch('tb.x');
+      assert.deepEqual(await s.conn.listWatchpoints(), []);
+      const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
+      await s.conn.cont();
+      assert.deepEqual(await exit, { time: 15000 });
+      assert.equal(await s.exited, 0);
+    } finally {
+      await s.dispose();
+    }
+  });
+
+  await test('STEPCYCLE stops on matching clock edges', async () => {
+    const { dir: cycleDir, tbLine: cycleLine } = await workspace(CYCLE_TB);
+    const s = await launch(cycleDir);
+    try {
+      const tbFile = (await s.conn.files()).find(f => f.path.endsWith('tb.v'))!;
+      await s.conn.setBreakpoint(tbFile.index, cycleLine('#2 d = 8\'h55;'));
+      await s.conn.go();
+      const bp = await s.conn.nextStop();
+      assert.equal(bp.reason, 'breakpoint');
+      assert.equal(bp.time, 0);
+      await s.conn.clearBreakpoints();
+
+      await s.conn.stepCycle('tb.clk', 'posedge', 1);
+      const pos = await s.conn.nextStop();
+      assert.equal(pos.reason, 'cycle');
+      assert.equal(pos.detail, 'tb.clk');
+      assert.equal(pos.time, 5000);
+      assert.deepEqual(await s.conn.get('tb.clk'), { kind: 'bits', bits: '1' });
+
+      await s.conn.stepCycle('tb.clk', 'negedge', 1);
+      const neg = await s.conn.nextStop();
+      assert.equal(neg.reason, 'cycle');
+      assert.equal(neg.detail, 'tb.clk');
+      assert.equal(neg.time, 10000);
+      assert.deepEqual(await s.conn.get('tb.clk'), { kind: 'bits', bits: '0' });
+
+      // Two arbitrary edges from clk=0 at 10ns: 15ns (1), 20ns (0).
+      await s.conn.stepCycle('tb.clk', 'any', 2);
+      const two = await s.conn.nextStop();
+      assert.equal(two.reason, 'cycle');
+      assert.equal(two.time, 20000);
+      assert.deepEqual(await s.conn.get('tb.clk'), { kind: 'bits', bits: '0' });
+
+      await assert.rejects(s.conn.stepCycle('tb.d', 'posedge', 1), /must be 1 bit/);
+      const exit = new Promise<{ time: number }>(resolveExit => s.conn.on('exit', resolveExit));
+      await s.conn.cont();
+      await exit;
       assert.equal(await s.exited, 0);
     } finally {
       await s.dispose();

@@ -172,6 +172,12 @@ async function main(): Promise<void> {
       assert.ok(stopEvent.type === 'stop');
       assert.deepEqual(stopEvent.stop, { reason: 'breakpoint', file: 'tb/tb.v', line: bpLine, time: 12000 });
 
+      const stack = await session.getCallStack();
+      assert.ok(stack.length >= 1, JSON.stringify(stack));
+      assert.equal(stack[stack.length - 1].scope, 'tb');
+      assert.equal(stack[stack.length - 1].file, 'tb/tb.v');
+      assert.equal(stack[stack.length - 1].line, bpLine);
+
       const tree = session.getTree();
       assert.ok(tree, 'tree should be available');
       const varNames = tree!.vars.map(v => v.name);
@@ -286,6 +292,114 @@ async function main(): Promise<void> {
         }
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('watchpoints pause on signal change, honor conditions, and auto-continue when false', async () => {
+    const { dir, project } = await makeProject({ 'rtl/counter.v': COUNTER_V, 'tb/tb.v': TB_V });
+    try {
+      // Condition true: stop when count becomes 3.
+      {
+        const log = makeLog();
+        const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+        try {
+          const result = await session.start({
+            buffers: [], breakpoints: [],
+            watchpoints: [{ name: 'tb.dut.count', condition: 'tb.dut.count == 3' }],
+          });
+          assert.equal(result.ok, true, result.error + '\n' + (result.log ?? ''));
+          const stop = await log.waitFor(e => e.type === 'stop');
+          assert.ok(stop.type === 'stop');
+          assert.equal(stop.stop.reason, 'watchpoint');
+          assert.equal(stop.stop.detail, 'tb.dut.count');
+          assert.equal(stop.stop.time, 45000);
+          const values = await session.getValues(['tb.dut.count']);
+          assert.equal(values['tb.dut.count'], '00000011');
+          const output = log.events.filter(e => e.type === 'output').map(e => (e as Extract<SimEvent, { type: 'output' }>).text).join('');
+          assert.match(output, /\[观察点\] tb\.dut\.count = 00000011/);
+          await session.setWatchpoints([]);
+          await session.continueRun();
+          await log.waitFor(e => e.type === 'exit');
+        } finally {
+          await session.dispose();
+        }
+      }
+      // Condition false: the watched signal changes, but no stop event is emitted.
+      {
+        const log = makeLog();
+        const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+        try {
+          const result = await session.start({
+            buffers: [], breakpoints: [],
+            watchpoints: [{ name: 'tb.dut.count', condition: "tb.dut.count == 8'hFF" }],
+          });
+          assert.equal(result.ok, true, result.error);
+          await log.waitFor(e => e.type === 'exit');
+          assert.equal(log.events.some(e => e.type === 'stop'), false, JSON.stringify(log.events));
+        } finally {
+          await session.dispose();
+        }
+      }
+      // Watchpoint added while paused observes the next change from the current value.
+      {
+        const log = makeLog();
+        const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+        try {
+          const bpLine = lineOf(TB_V, 'en = 1;');
+          const result = await session.start({ buffers: [], breakpoints: [{ file: 'tb/tb.v', line: bpLine }] });
+          assert.equal(result.ok, true, result.error);
+          const bpStop = await log.waitFor(e => e.type === 'stop');
+          assert.ok(bpStop.type === 'stop' && bpStop.stop.reason === 'breakpoint');
+          await session.setWatchpoints([{ name: 'tb.dut.count' }]);
+          await session.setBreakpoints([]);
+          await session.continueRun();
+          const stop = await log.waitFor(e => e.type === 'stop' && e.stop.reason === 'watchpoint');
+          assert.ok(stop.type === 'stop');
+          assert.equal(stop.stop.detail, 'tb.dut.count');
+          assert.ok(stop.stop.time >= 25000, JSON.stringify(stop.stop));
+          const values = await session.getValues(['tb.dut.count']);
+          assert.notEqual(values['tb.dut.count'], '00000000');
+          await session.setWatchpoints([]);
+          await session.continueRun();
+          await log.waitFor(e => e.type === 'exit');
+        } finally {
+          await session.dispose();
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('clock cycle stepping stops at matching posedge/negedge from a paused session', async () => {
+    const { dir, project } = await makeProject({ 'rtl/counter.v': COUNTER_V, 'tb/tb.v': TB_V });
+    const log = makeLog();
+    const session = new SimSession(project, toolchain.iverilog, toolchain.vvp, event => { log.events.push(event); });
+    try {
+      const bpLine = lineOf(TB_V, 'en = 1;');
+      const result = await session.start({ buffers: [], breakpoints: [{ file: 'tb/tb.v', line: bpLine }] });
+      assert.equal(result.ok, true, result.error + '\n' + (result.log ?? ''));
+      await log.waitFor(e => e.type === 'stop');
+      await session.setBreakpoints([]);
+      assert.equal(await session.stepCycle('tb.clk', 'posedge', 1), true);
+      const pos = await log.waitFor(e => e.type === 'stop' && e.stop.reason === 'cycle');
+      assert.ok(pos.type === 'stop');
+      assert.equal(pos.stop.detail, 'tb.clk');
+      assert.equal(pos.stop.time, 15000);
+      const values = await session.getValues(['tb.clk']);
+      assert.equal(values['tb.clk'], '1');
+
+      assert.equal(await session.stepCycle('tb.clk', 'negedge', 1), true);
+      const neg = await log.waitFor(e => e.type === 'stop' && e.stop.reason === 'cycle' && e.stop.time === 20000);
+      assert.ok(neg.type === 'stop');
+      assert.equal(neg.stop.detail, 'tb.clk');
+      assert.equal((await session.getValues(['tb.clk']))['tb.clk'], '0');
+
+      await session.continueRun();
+      await log.waitFor(e => e.type === 'exit');
+    } finally {
+      await session.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

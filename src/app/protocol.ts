@@ -30,9 +30,19 @@ export interface SynthesisSettings {
   top: string;
 }
 
+export interface WatchpointInput {
+  /** Full hierarchical signal name, e.g. tb.dut.count. */
+  name: string;
+  /** Optional condition expression; stop only when true. */
+  condition?: string;
+}
+
 export interface DebugSettings {
   breakpoints: BreakpointInput[];
+  /** Signal observation list (value viewer). */
   watches: string[];
+  /** Functional data breakpoints (pause when signal changes). */
+  watchpoints?: WatchpointInput[];
 }
 
 /** Configurable netlist schematic / QIS palette. All colors are #rrggbb. */
@@ -184,6 +194,8 @@ export interface PortInfo {
 export interface StartSimRequest {
   buffers: BufferInput[];
   breakpoints: BreakpointInput[];
+  /** Functional watchpoints registered before the simulation starts. */
+  watchpoints?: WatchpointInput[];
   /** Extra generated sources (e.g. the auto-generated testbench) written into the overlay. */
   extraSources?: { path: string; text: string }[];
   /** Compile/simulate this top instead of project.config.top. */
@@ -205,6 +217,15 @@ export interface StopInfo {
   line: number;
   /** Simulation time in vvp ticks (precision units). */
   time: number;
+  /** Optional detail: watchpoint signal name / clock signal name. */
+  detail?: string;
+}
+
+export interface CallStackFrame {
+  scope: string;
+  /** Project-relative source file, or null if unknown/generated. */
+  file: string | null;
+  line: number;
 }
 
 export type SimState = 'idle' | 'compiling' | 'starting' | 'running' | 'stopped' | 'exited' | 'error';
@@ -356,8 +377,10 @@ export interface IpcApi {
   pauseSim(): Promise<void>;
   continueSim(): Promise<void>;
   stepSim(mode?: 'over' | 'into' | 'out'): Promise<void>;
-  getCallStack(): Promise<string[]>;
+  stepCycle(signal: string, edge?: 'posedge' | 'negedge' | 'any', count?: number): Promise<void>;
+  getCallStack(): Promise<CallStackFrame[]>;
   setBreakpoints(breakpoints: BreakpointInput[]): Promise<void>;
+  setWatchpoints(watchpoints: WatchpointInput[]): Promise<void>;
   getTree(): Promise<SimTree | null>;
   getValues(names: string[]): Promise<Record<string, string | null>>;
   setSignal(mode: 'force' | 'deposit', name: string, bits: string): Promise<SignalResult>;

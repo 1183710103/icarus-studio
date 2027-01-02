@@ -7,10 +7,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
-import { IvdbgConnection, type DebugFile, type StopEvent } from '../ivdbg-client';
+import { IvdbgConnection, type ClockEdge, type DebugFile, type StopEvent } from '../ivdbg-client';
 import type {
-  BreakpointInput, BufferInput, ProjectData, SignalResult, SimEvent, SimState,
-  SimTree, StartSimRequest, StartSimResult, StopInfo, VcdChunk,
+  BreakpointInput, BufferInput, CallStackFrame, ProjectData, SignalResult, SimEvent, SimState,
+  SimTree, StartSimRequest, StartSimResult, StopInfo, VcdChunk, WatchpointInput,
 } from './protocol';
 import {
   conditionSignals, evaluateBreakpointCondition, formatBreakpointLog, logTemplateFields,
@@ -33,6 +33,20 @@ function getFreePort(): Promise<number> {
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function normalizeWatchpoints(list: WatchpointInput[]): WatchpointInput[] {
+  const seen = new Set<string>();
+  const out: WatchpointInput[] = [];
+  for (const wp of list ?? []) {
+    if (!wp || typeof wp.name !== 'string') continue;
+    const name = wp.name.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const condition = typeof wp.condition === 'string' && wp.condition.trim() ? wp.condition.trim() : undefined;
+    out.push({ name, ...(condition ? { condition } : {}) });
+  }
+  return out;
 }
 
 function normalizeBreakpoints(list: BreakpointInput[]): BreakpointInput[] {
@@ -67,6 +81,9 @@ export class SimSession {
   private relToFileIndex = new Map<string, number>();
   private breakpoints: BreakpointInput[];
   private bpChain: Promise<void> = Promise.resolve();
+  private watchpoints: WatchpointInput[];
+  private watchpointsDirty = true;
+  private wpChain: Promise<void> = Promise.resolve();
   private ignoredFiles = new Set<string>();
 
   constructor(
@@ -75,8 +92,10 @@ export class SimSession {
     private readonly vvpPath: string,
     private readonly emit: (event: SimEvent) => void,
     initialBreakpoints: BreakpointInput[] = [],
+    initialWatchpoints: WatchpointInput[] = [],
   ) {
     this.breakpoints = normalizeBreakpoints(initialBreakpoints);
+    this.watchpoints = normalizeWatchpoints(initialWatchpoints);
   }
 
   private emitSafe(event: SimEvent): void {
@@ -98,6 +117,9 @@ export class SimSession {
   async start(req: StartSimRequest): Promise<StartSimResult> {
     if (req.breakpoints && req.breakpoints.length) {
       this.breakpoints = normalizeBreakpoints(req.breakpoints);
+    }
+    if (req.watchpoints) {
+      this.watchpoints = normalizeWatchpoints(req.watchpoints);
     }
     const config = this.project.config;
     if (!this.vvpPath || !this.iverilogPath) {
@@ -232,6 +254,7 @@ export class SimSession {
       this.mapFiles();
       this.tree = await conn.tree();
       await this.pushAllBreakpoints();
+      await this.pushAllWatchpoints();
     } catch (error) {
       const message = `初始化调试会话失败：${(error as Error).message}`;
       try { conn.close(); } catch { /* ignore */ }
@@ -302,6 +325,31 @@ export class SimSession {
     return this.bpChain;
   }
 
+  private pushAllWatchpoints(): Promise<void> {
+    this.wpChain = this.wpChain.then(async () => {
+      if (!this.watchpointsDirty) return;
+      const conn = this.conn;
+      if (!conn || this.state === 'running') return;
+      this.watchpointsDirty = false;
+      try {
+        await conn.clearWatchpoints();
+        for (const wp of this.watchpoints) {
+          try {
+            await conn.watch(wp.name);
+          } catch (error) {
+            this.emitSafe({
+              type: 'output', stream: 'stderr',
+              text: `[观察点] 无法设置观察点 ${wp.name}：${(error as Error).message}\n`,
+            });
+          }
+        }
+      } catch {
+        // A closing session may reject commands; ignore.
+      }
+    });
+    return this.wpChain;
+  }
+
   private async lookupStopSignals(names: string[]): Promise<Map<string, BreakpointSignalValue | null>> {
     const out = new Map<string, BreakpointSignalValue | null>();
     const vars = this.tree?.vars ?? [];
@@ -356,11 +404,36 @@ export class SimSession {
   private async handleStop(event: StopEvent): Promise<void> {
     if (this.disposed || !this.conn) return;
     this.state = 'stopped';
-    // Apply any breakpoint edits made while the simulation was running.
+    // Apply any breakpoint/watchpoint edits made while the simulation was running.
     await this.pushAllBreakpoints();
+    await this.pushAllWatchpoints();
     if (this.disposed || this.state !== 'stopped') return;
     let rel: string | null = null;
     if (event.file >= 0) rel = this.fileIndexToRel.get(event.file) ?? null;
+    // Conditional watchpoints are evaluated in the main process; when the
+    // condition is false the simulation auto-continues without a stop event.
+    if (event.reason === 'watchpoint') {
+      const name = event.detail ?? '';
+      const wp = this.watchpoints.find(item => item.name === name);
+      if (wp?.condition) {
+        const cache = new Map<string, BreakpointSignalValue | null>();
+        const result = await this.breakpointCondition(wp.condition, cache);
+        if (this.disposed || this.state !== 'stopped') return;
+        if (!result.ok) {
+          this.emitSafe({ type: 'output', stream: 'stderr', text: `[观察点] ${name} 条件错误：${result.error ?? '未知错误'}\n` });
+        } else if (!result.value) {
+          await this.continueRun();
+          return;
+        }
+      }
+      const values = await this.lookupStopSignals([name]);
+      if (this.disposed || this.state !== 'stopped') return;
+      const changed = values.get(name);
+      this.emitSafe({
+        type: 'output', stream: 'stdout',
+        text: changed ? `[观察点] ${name} = ${changed.bits}\n` : `[观察点] ${name} 发生变化\n`,
+      });
+    }
     // Conditional breakpoints and logpoints are evaluated in the main process.
     if (rel && event.reason === 'breakpoint') {
       const bp = this.breakpoints.find(item => item.file === rel && item.line === event.line);
@@ -388,7 +461,10 @@ export class SimSession {
         }
       }
     }
-    const stop: StopInfo = { reason: event.reason, file: rel, line: event.line, time: event.time };
+    const stop: StopInfo = {
+      reason: event.reason, file: rel, line: event.line, time: event.time,
+      ...(event.detail ? { detail: event.detail } : {}),
+    };
     this.emitSafe({ type: 'stop', stop });
   }
 
@@ -434,11 +510,32 @@ export class SimSession {
   stepOver(): Promise<boolean> { return this.resume('over'); }
   stepOut(): Promise<boolean> { return this.resume('out'); }
 
-  async getCallStack(): Promise<string[]> {
+  async stepCycle(signal: string, edge: ClockEdge = 'posedge', count = 1): Promise<boolean> {
+    const conn = this.conn;
+    if (!conn || this.state !== 'stopped') return false;
+    const name = (signal ?? '').trim();
+    if (!name) return false;
+    this.state = 'running';
+    this.emitSafe({ type: 'state', state: 'running' });
+    try {
+      await conn.stepCycle(name, edge, count);
+      return true;
+    } catch (error) {
+      this.fail(`周期步进失败：${(error as Error).message}`);
+      return false;
+    }
+  }
+
+  async getCallStack(): Promise<CallStackFrame[]> {
     const conn = this.conn;
     if (!conn || this.state !== 'stopped') return [];
     try {
-      return await conn.stack();
+      const frames = await conn.stack();
+      return frames.map(frame => ({
+        scope: frame.scope,
+        file: frame.file >= 0 ? this.fileIndexToRel.get(frame.file) ?? null : null,
+        line: frame.line,
+      }));
     } catch {
       return [];
     }
@@ -447,6 +544,13 @@ export class SimSession {
   setBreakpoints(list: BreakpointInput[]): Promise<void> {
     this.breakpoints = normalizeBreakpoints(list);
     if (this.conn && this.state === 'stopped') return this.pushAllBreakpoints();
+    return Promise.resolve();
+  }
+
+  setWatchpoints(list: WatchpointInput[]): Promise<void> {
+    this.watchpoints = normalizeWatchpoints(list);
+    this.watchpointsDirty = true;
+    if (this.conn && this.state === 'stopped') return this.pushAllWatchpoints();
     return Promise.resolve();
   }
 

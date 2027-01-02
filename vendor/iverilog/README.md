@@ -4,7 +4,7 @@
 
 ## 补丁内容
 
-`patches/0001-vvp-ide-debug-server.patch` 与 `patches/0002-vvp-debug-stepping.patch` 对上游 `vvp` 做以下最小改动：
+`patches/0001-vvp-ide-debug-server.patch`、`patches/0002-vvp-debug-stepping.patch` 与 `patches/0003-vvp-debug-watchpoints.patch` 对上游 `vvp` 做以下最小改动：
 
 - 新增 `vvp/debug.cc`、`vvp/debug.h`：内置 IDE 调试服务器，通过 `vvp -d <port>` 启用，只监听 `127.0.0.1`。提供：
   - 源码语句级断点（利用 `-pfileline=1` 生成的 `%file_line` 信息）、单步、继续、暂停、`$stop` 暂停；
@@ -20,6 +20,14 @@
 - `vvp/file_line.cc`、`vvp/vpi_priv.h`：提供读取 `%file_line` 句柄中文件索引和行号的辅助函数。
 - `patches/0002-vvp-debug-stepping.patch`：在调试服务器中增加 `STEP`/`STEPI`（步入）、`STEPO`（步过）、
   `STEPU`（跳出）、`STACK`（作用域调用栈）命令，并在 `vthread` 中增加线程调用深度/作用域栈辅助函数。
+- `patches/0003-vvp-debug-watchpoints.patch`：
+  - `STACK` 返回每个调用帧的作用域名、源码文件索引与行号（父帧为调用点位置，当前帧为当前语句位置）；
+  - 数据观察点 `WATCH`/`UNWATCH`/`CLEARWATCH`/`LISTWATCH`：通过 VPI `cbValueChange` 回调监听信号变化，
+    回调只记录待处理事件，在调度循环/行钩子的安全点暂停并发送 `STOP\twatchpoint\t...\t<signal>`；
+  - 时钟沿步进 `STEPCYCLE <signal> <posedge|negedge|any> [count]`：注册一次性时钟值变化回调，
+    等到指定数量的匹配沿后在安全点暂停并发送 `STOP\tcycle\t...\t<clock>`；
+  - 行级断点/单步精度改进：`of_FILE_LINE` 把指令地址 `cp` 传入调试钩子；同一源码行内顺序前进的
+    多条 `%file_line` 标记（多语句行）只停一次，而循环回跳（地址不增/减小）会重新触发断点与单步。
 
 文件/行信息由编译选项 `-pfileline=1` 产生（IDE 调用 `iverilog` 时会始终带上）。
 
@@ -56,15 +64,19 @@ npm run ivdbg:build
 | `SET <force\|deposit> <bits> <fullName>` | `OK` 或 `ERR ...` |
 | `RELEASE <fullName>` | `OK` |
 | `TIME` | `TIME\t<ticks>` |
-| `GO` / `CONT` / `STEP` / `STEPO` / `STEPU` / `STACK` / `PAUSE` / `QUIT` | `OK`；`STACK` 返回 `STACK\t<root scope>\t...\t<current scope>`；异步事件 `STOP\t<reason>\t<file>\t<line>\t<time>`，正常结束 `EXIT\t<time>` |
+| `GO` / `CONT` / `STEP` / `STEPI` / `STEPO` / `STEPU` / `PAUSE` / `QUIT` | `OK`；异步事件 `STOP\t<reason>\t<file>\t<line>\t<time>[\t<detail>]`（`watchpoint` 的 detail 为信号名，`cycle` 为时钟名），正常结束 `EXIT\t<time>` |
+| `STACK` | `STACK\t<scope>\t<file_idx>\t<line>` …（从根作用域到当前帧，每帧 3 个字段） |
+| `WATCH <fullName>` / `UNWATCH <fullName>` / `CLEARWATCH` / `LISTWATCH` | `OK`；`LISTWATCH` 返回 `WATCH\t<fullName>` … `END` |
+| `STEPCYCLE <fullName> <posedge\|negedge\|any> [count]` | `OK`，恢复运行并在第 `count` 个匹配时钟沿暂停（`STOP` 的 reason 为 `cycle`） |
 
 `bits` 是高位在前的二进制字符串（`0/1/x/z`），宽度必须与信号一致。时间单位是 `vvp` 的仿真精度 tick。
 
 ## 已知限制（M0 阶段）
 
-- `STEP` / `STEPI` 是**语句级步入**；`STEPO` 按线程调用深度步过、`STEPU` 跳出当前函数/任务；`STACK` 返回当前线程的调用作用域栈。
-- 单步仍以 `%file_line` 语句标记为单位：同一行多个语句会逐个停下；调用栈显示作用域名称。
-- 断点命中后继续运行，同一源码位置的紧邻语句标记会被跳过，避免在同一行反复停住；循环体全部写在同一行时可能不会再次触发断点，后续用程序计数器信息改进。
+- `STEP` / `STEPI` 是源码行级步入；`STEPO` 按线程调用深度步过、`STEPU` 跳出当前函数/任务；`STACK` 返回当前线程的调用作用域栈，并附带源码文件索引与行号（父帧为调用点位置）。
+- 同一源码行的多条语句标记会合并为一次断点命中/单步停靠：同一行内 `cp` 顺序前进的后续标记被跳过；循环回跳（`cp` 回到更小或相同地址）会重新触发断点与单步，因此单行循环体每次迭代仍可命中。
+- 观察点依赖 VPI 值变化回调捕获信号变化（含非阻塞赋值、连续赋值与组合逻辑更新）；条件表达式由 IDE 主进程在暂停后读取信号求值，条件为假时主进程自动继续，不产生界面暂停事件。观察点与 `STEPCYCLE` 都在下一个调度循环安全点暂停，因此可能晚于同一时间步内其他事件，但仿真时间准确。
+- 观察点监听普通静态信号（net/reg/integer 等），不支持自动变量、数组/存储器元素或 force 期间的中间值条件求值（条件按暂停时的信号值计算）。
 - 暂停在语句标记和事件调度点检查；单个很长的 `#delay` 期间不能立即暂停，要等该延时结束。
 - 自动 VCD 转储由 IDE 生成的探针顶层模块实现（`src/icarus-vcd.ts`，编译时追加 `-s <top> -s __ivstudio_vcd_probe`），不修改用户 TB、也不改动 `vvp`；M1 已处理 TB 自身已调用 `$dumpvars` 的情况（有 `$dumpfile` 时复用其文件）。
 - 运行中 VCD 只在缓冲写满、暂停（flush）或仿真结束时可见；没有做每时间步强制刷新。

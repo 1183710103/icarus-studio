@@ -129,6 +129,7 @@ code {
 .toolbar-sep { width: 1px; height: 22px; background: var(--border); flex: none; margin: 0 2px; }
 .top-select-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .top-select { width: 130px; }
+.clock-select { width: 108px; height: 28px; font-size: 12px; padding: 0 4px; }
 
 .btn {
   height: 28px;
@@ -1257,6 +1258,48 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 }
 .bp-row .bp-icon:hover { color: #eaf4ff; background: rgba(126, 150, 180, 0.16); }
 
+/* ---------- watchpoint section ---------- */
+
+.wp-section {
+  flex: none;
+  max-height: 128px;
+  overflow: auto;
+  border-bottom: 1px solid var(--border-soft);
+  padding: 4px 0;
+  background: rgba(189, 157, 247, 0.045);
+}
+.wp-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 12px;
+  font-size: 11.5px;
+  min-height: 22px;
+}
+.wp-row:hover { background: rgba(126, 150, 180, 0.07); }
+.wp-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: #e2d5ff;
+}
+.wp-row .bp-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+.wp-row .bp-icon:hover { color: #eaf4ff; background: rgba(126, 150, 180, 0.16); }
+
 /* ---------- file tree context menu ---------- */
 
 .tree-context-menu {
@@ -1620,7 +1663,10 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 .stack-section { flex: none; border-bottom: 1px solid var(--border-soft); padding: 4px 0 6px; background: rgba(122, 162, 247, 0.04); max-height: 132px; overflow: auto; }
 .stack-row { display: flex; align-items: center; gap: 6px; padding: 2px 12px; font-family: var(--font-mono); font-size: 11px; color: #b9cbe0; min-height: 20px; }
 .stack-index { color: var(--muted-2); flex: none; width: 14px; text-align: right; }
-.stack-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stack-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; max-width: 60%; }
+.stack-loc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10.5px; margin-left: auto; flex: none; max-width: 48%; }
+.stack-row.clickable { cursor: pointer; }
+.stack-row.clickable:hover { background: rgba(122, 162, 247, 0.10); }
 .stack-row.current { color: #eafff9; background: rgba(90, 233, 189, 0.10); }
 .stack-row.current .stack-name { color: #9adfcf; }
 
@@ -1634,6 +1680,7 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   .toolbar-sep { margin: 0 1px; }
   .topbar .btn { padding: 0 8px; }
   .top-select { width: 120px; }
+  .clock-select { width: 96px; }
   .wave-toolbar { gap: 4px; padding: 4px 8px; }
   .wave-btn { padding: 0 6px; }
 }
@@ -1650,6 +1697,7 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
   .project-name { max-width: 118px; }
   .topbar .btn { padding: 0 6px; font-size: 12px; }
   .top-select { width: 108px; }
+  .clock-select { width: 86px; }
   .top-select-label { display: none; }
 }
 

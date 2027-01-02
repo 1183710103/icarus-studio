@@ -14,7 +14,18 @@ export interface StopEvent {
   file: number;
   line: number;
   time: number;
+  /** Optional detail for watchpoint (signal name) / cycle (clock signal). */
+  detail?: string;
 }
+
+export interface StackFrame {
+  scope: string;
+  /** Debug file table index, or -1 if unknown. */
+  file: number;
+  line: number;
+}
+
+export type ClockEdge = 'posedge' | 'negedge' | 'any';
 
 export interface DebugFile {
   index: number;
@@ -153,8 +164,12 @@ export class IvdbgConnection {
 
   private onLine(line: string): void {
     if (line.startsWith('STOP\t')) {
-      const [, reason, file, stopLine, time] = line.split('\t');
-      const event: StopEvent = { reason, file: Number(file), line: Number(stopLine), time: Number(time) };
+      const [, reason, file, stopLine, time, ...detailParts] = line.split('\t');
+      const detail = detailParts.join('\t');
+      const event: StopEvent = {
+        reason, file: Number(file), line: Number(stopLine), time: Number(time),
+        ...(detail ? { detail } : {}),
+      };
       const waiter = this.stopWaiters.shift();
       if (waiter) waiter.resolve(event);
       else this.stopQueue.push(event);
@@ -340,11 +355,44 @@ export class IvdbgConnection {
     await this.requestSingle('STEPU');
   }
 
-  async stack(): Promise<string[]> {
+  async stack(): Promise<StackFrame[]> {
     const line = await this.requestSingle('STACK');
     const parts = line.split('\t');
     if (parts[0] !== 'STACK') throw new Error(`ivdbg: unexpected STACK reply: ${line}`);
-    return parts.slice(1).filter(name => name.length > 0);
+    const frames: StackFrame[] = [];
+    for (let i = 1; i + 2 < parts.length; i += 3) {
+      frames.push({
+        scope: parts[i],
+        file: Number(parts[i + 1]),
+        line: Number(parts[i + 2]),
+      });
+    }
+    return frames;
+  }
+
+  async watch(name: string): Promise<void> {
+    await this.requestSingle(`WATCH ${name}`);
+  }
+
+  async unwatch(name: string): Promise<void> {
+    await this.requestSingle(`UNWATCH ${name}`);
+  }
+
+  async clearWatchpoints(): Promise<void> {
+    await this.requestSingle('CLEARWATCH');
+  }
+
+  async listWatchpoints(): Promise<string[]> {
+    const rows = await this.requestBlock('LISTWATCH', 'WATCHES');
+    return rows.map(row => {
+      const [tag, ...name] = row.split('\t');
+      if (tag !== 'WATCH') throw new Error(`ivdbg: bad WATCH row: ${row}`);
+      return name.join('\t');
+    });
+  }
+
+  async stepCycle(signal: string, edge: ClockEdge = 'posedge', count = 1): Promise<void> {
+    await this.requestSingle(`STEPCYCLE ${signal} ${edge} ${Math.max(1, Math.trunc(count))}`);
   }
 
   async pause(): Promise<void> {
