@@ -44,7 +44,7 @@ export interface IndexedOccurrence {
   start: number;
   end: number;
   moduleName: string;
-  role: 'moduleDecl' | 'moduleRef' | 'decl' | 'ref' | 'portLabel';
+  role: 'moduleDecl' | 'moduleRef' | 'decl' | 'ref' | 'portLabel' | 'include';
   targetKey?: string;
   moduleType?: string;
 }
@@ -331,6 +331,8 @@ function symbolKey(moduleName: string, name: string): string {
 export interface BuildIndexOptions {
   /** Preprocessor macro names enabled for the project (e.g. config.defines). */
   defines?: string[];
+  /** Project-relative directories searched for `include files. */
+  includeDirs?: string[];
 }
 
 /** Expand simple `define/undef/ifdef/ifndef/elsif/else/endif conditionals while preserving offsets. */
@@ -354,10 +356,20 @@ export interface MacroDirectiveRefInfo {
   end: number;
 }
 
+export interface IncludeRefInfo {
+  path: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  start: number;
+  end: number;
+}
+
 export interface PreprocessedVerilog {
   text: string;
   definitions: MacroDefinitionInfo[];
   directiveRefs: MacroDirectiveRefInfo[];
+  includeRefs: IncludeRefInfo[];
 }
 
 /**
@@ -374,12 +386,24 @@ export function preprocessVerilogDetailed(text: string, defines: Set<string>): P
   let offset = 0;
   const definitions: MacroDefinitionInfo[] = [];
   const directiveRefs: MacroDirectiveRefInfo[] = [];
+  const includeRefs: IncludeRefInfo[] = [];
   const blank = (line: string) => line.replace(/[^\r\n]/g, ' ');
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li];
     const lineStart = offset;
     offset += line.length;
     const raw = line.replace(/\r?\n$/, '');
+    if (active && !blockComment) {
+      const inc = /^\s*`include\s+"([^"]+)"/.exec(raw);
+      if (inc) {
+        const pathStart = raw.indexOf('"' + inc[1] + '"') + 1;
+        const column = pathStart + 1;
+        includeRefs.push({
+          path: inc[1], line: li + 1, column, endColumn: column + inc[1].length,
+          start: lineStart + pathStart, end: lineStart + pathStart + inc[1].length,
+        });
+      }
+    }
     const match = !blockComment ? /^\s*`(ifdef|ifndef|elsif|else|endif|define|undef)\b(.*)$/.exec(raw) : null;
     if (match) {
       const kind = match[1];
@@ -497,7 +521,7 @@ export function preprocessVerilogDetailed(text: string, defines: Set<string>): P
       }
     }
   }
-  return { text: out, definitions, directiveRefs };
+  return { text: out, definitions, directiveRefs, includeRefs };
 }
 
 /** Expand simple `define/undef/ifdef/ifndef/elsif/else/endif conditionals while preserving offsets. */
@@ -563,6 +587,32 @@ export function buildProjectIndex(files: { path: string; text: string }[], optio
       addOccurrence({
         name: ref.name, file, line: ref.line, column: ref.column, endColumn: ref.endColumn,
         start: ref.start, end: ref.end, moduleName: '', role: 'ref', targetKey: key,
+      });
+    }
+    const fileSet = new Set(files.map(item => item.path.replace(/\\/g, '/')));
+    for (const inc of result.includeRefs) {
+      const fromDir = file.split('/').slice(0, -1).join('/');
+      const cleanPath = inc.path.replace(/\\/g, '/');
+      const candidates = [fromDir ? `${fromDir}/${cleanPath}` : cleanPath];
+      for (const dir of options.includeDirs ?? []) {
+        const base = dir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+        candidates.push(base ? `${base}/${cleanPath}` : cleanPath);
+      }
+      let resolved: string | undefined;
+      for (const candidate of candidates) {
+        const parts: string[] = [];
+        for (const part of candidate.split('/')) {
+          if (!part || part === '.') continue;
+          if (part === '..') { if (!parts.length) { parts.length = 0; break; } parts.pop(); }
+          else parts.push(part);
+        }
+        const normalized = parts.join('/');
+        if (normalized && fileSet.has(normalized)) { resolved = normalized; break; }
+      }
+      addOccurrence({
+        name: inc.path, file, line: inc.line, column: inc.column, endColumn: inc.endColumn,
+        start: inc.start, end: inc.end, moduleName: '', role: 'include',
+        ...(resolved ? { targetKey: `file:${resolved}` } : {}),
       });
     }
     for (const tok of tokens) {

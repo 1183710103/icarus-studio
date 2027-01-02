@@ -125,7 +125,18 @@ function registerIpc(): void {
     return { version: app.getVersion(), platform: process.platform, toolchain: tc };
   });
 
-  handle('app:recentProjects', (): string[] => readSettings().recentProjects ?? []);
+  handle('app:recentProjects', (): string[] => {
+    const settings = readSettings();
+    const list = settings.recentProjects ?? [];
+    const existing = list.filter(item => {
+      try { return fs.statSync(item).isDirectory(); } catch { return false; }
+    });
+    if (existing.length !== list.length) {
+      settings.recentProjects = existing;
+      writeSettings(settings);
+    }
+    return existing;
+  });
 
   handle('project:openDialog', async (): Promise<ProjectData | null> => {
     const result = await dialog.showOpenDialog(mainWindow ?? undefined as any, {

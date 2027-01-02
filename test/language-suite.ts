@@ -445,6 +445,42 @@ endmodule
     assert.ok(occ?.targetKey?.includes('::block:init_blk:'));
   });
 
+  await test('index: `include directives resolve relative and include-dir targets for navigation', () => {
+    const userText = `\`include "../inc/defs.vh"
+\`include "extra.vh"
+module inc_user(input wire a, output wire y);
+  assign y = a;
+endmodule
+`;
+    const missingText = `\`include "missing.vh"
+module inc_missing; endmodule
+`;
+    const idx = buildProjectIndex([
+      { path: 'rtl/user.v', text: userText },
+      { path: 'inc/defs.vh', text: '`define WIDTH 8\n' },
+      { path: 'inc/extra.vh', text: '`define EXTRA 1\n' },
+      { path: 'rtl/missing.v', text: missingText },
+    ], { includeDirs: ['inc'] });
+    const includes = idx.occurrences.filter(o => o.role === 'include');
+    assert.equal(includes.length, 3);
+    const defs = includes.find(o => o.name === '../inc/defs.vh')!;
+    assert.equal(defs.file, 'rtl/user.v');
+    assert.equal(defs.line, 1);
+    assert.equal(defs.targetKey, 'file:inc/defs.vh');
+    const extra = includes.find(o => o.name === 'extra.vh')!;
+    assert.equal(extra.targetKey, 'file:inc/extra.vh');
+    const missing = includes.find(o => o.name === 'missing.vh')!;
+    assert.equal(missing.targetKey, undefined);
+
+    const line = userText.split('\n')[0];
+    const col = line.indexOf('../inc/defs.vh') + 2;
+    const occ = findOccurrenceAt(idx, 'rtl/user.v', 1, col);
+    assert.equal(occ?.role, 'include');
+    assert.equal(occ?.targetKey, 'file:inc/defs.vh');
+    // Included files still index normally as project files.
+    assert.ok(idx.modules.has('inc_user'));
+  });
+
   await test('index tolerates incomplete/editing code without throwing', () => {
     const bad = buildProjectIndex([
       { path: 'a.v', text: 'module a(input wire clk, output reg [7:0] q);\n  always @(posedge clk) q <= ' },

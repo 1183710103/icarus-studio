@@ -726,6 +726,23 @@ function clearAutosave(relPath: string): void {
   }
 }
 
+function flushAutosaveTimers(): void {
+  if (!project || !autosaveTimers.size) {
+    autosaveTimers.clear();
+    return;
+  }
+  const root = project.root;
+  for (const [rel, timer] of autosaveTimers) {
+    window.clearTimeout(timer);
+    const doc = docs.get(rel);
+    if (!doc || !doc.dirty) continue;
+    const store = readAutosaveStore(root);
+    store.files[rel] = doc.model.getValue();
+    writeAutosaveStore(root, store);
+  }
+  autosaveTimers.clear();
+}
+
 async function restoreAutosave(root: string): Promise<void> {
   if (!project || project.root !== root) return;
   const store = readAutosaveStore(root);
@@ -1436,6 +1453,7 @@ function applyProject(next: ProjectData): void {
 }
 
 async function openProjectFlow(): Promise<void> {
+  flushAutosaveTimers();
   try {
     const next = await api.openProjectDialog();
     if (next) applyProject(next);
@@ -2745,6 +2763,7 @@ async function refreshRecentProjects(): Promise<void> {
 }
 
 async function openRecentProject(root: string): Promise<void> {
+  flushAutosaveTimers();
   try {
     const next = await api.openProject(root);
     applyProject(next);
@@ -4172,7 +4191,7 @@ function rebuildIndexNow(): void {
     if (sidebarMode === 'modules') renderModuleTree();
     return;
   }
-  verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })), { defines: project?.config.defines ?? [] });
+  verilogIndex = buildProjectIndex([...indexTexts].map(([path, text]) => ({ path, text })), { defines: project?.config.defines ?? [], includeDirs: project?.config.includes ?? [] });
   if (sidebarMode === 'modules') renderModuleTree();
 }
 
@@ -4199,7 +4218,7 @@ async function refreshProjectIndex(): Promise<void> {
   for (const entry of entries) if (entry) map.set(entry.path, entry.text);
   for (const doc of docs.values()) map.set(doc.relPath, doc.model.getValue());
   indexTexts = map;
-  verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })), { defines: project.config.defines });
+  verilogIndex = buildProjectIndex([...map].map(([path, text]) => ({ path, text })), { defines: project.config.defines, includeDirs: project.config.includes });
   if (sidebarMode === 'modules') renderModuleTree();
 }
 
@@ -4244,7 +4263,12 @@ function registerLanguageProviders(): void {
       if (!occ) return null;
       const range = new monaco.Range(occ.line, occ.column, occ.line, occ.endColumn);
       const lines: string[] = [];
-      if (occ.role === 'moduleRef' || occ.role === 'moduleDecl') {
+      if (occ.role === 'include') {
+        const target = occ.targetKey?.startsWith('file:') ? occ.targetKey.slice(5) : undefined;
+        lines.push(`**包含文件** \`${occ.name}\``);
+        lines.push('');
+        lines.push(target ? `项目内文件：${target}` : '未在项目文件中找到该 include 目标');
+      } else if (occ.role === 'moduleRef' || occ.role === 'moduleDecl') {
         const moduleName = occ.moduleType ?? occ.name;
         const mod = verilogIndex.modules.get(moduleName);
         if (!mod) {
@@ -4305,6 +4329,12 @@ function registerLanguageProviders(): void {
       const rel = relPathForModel(model);
       if (!rel) return null;
       const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
+      if (occ?.role === 'include') {
+        const file = occ.targetKey?.startsWith('file:') ? occ.targetKey.slice(5) : undefined;
+        if (!file || !project?.verilogFiles.includes(file)) return null;
+        if (activePath !== file) await openFile(file, { line: 1 });
+        return { uri: locationUri(file), range: new monaco.Range(1, 1, 1, 1) };
+      }
       if (!occ?.targetKey) return null;
       const def = definitionForTarget(verilogIndex, occ.targetKey);
       if (!def) return null;
@@ -4344,7 +4374,7 @@ function registerLanguageProviders(): void {
       const rel = relPathForModel(model);
       if (!rel) return null;
       const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
-      if (!occ?.targetKey) return null;
+      if (!occ?.targetKey || occ.role === 'include') return null;
       return { range: new monaco.Range(occ.line, occ.column, occ.line, occ.endColumn), text: occ.name };
     },
     async provideRenameEdits(model, position, newName) {
@@ -4353,7 +4383,7 @@ function registerLanguageProviders(): void {
       const rel = relPathForModel(model);
       if (!rel) return null;
       const occ = findOccurrenceAt(verilogIndex, rel, position.lineNumber, position.column);
-      if (!occ?.targetKey) return null;
+      if (!occ?.targetKey || occ.role === 'include') return null;
       const targetKey = occ.targetKey;
       const oldSymbol = verilogIndex.symbols.get(targetKey);
       if (oldSymbol && oldSymbol.name === newName) return { edits: [] };
