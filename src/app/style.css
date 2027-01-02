@@ -1859,7 +1859,7 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 /* ---------- responsive compact topbar/toolbar ---------- */
 
 @media (max-width: 1520px) {
-  .topbar { gap: 6px; padding: 0 8px; }
+  .topbar { gap: 5px; padding: 0 6px; }
   .brand { padding-right: 2px; }
   .project-name { max-width: 170px; padding: 2px 6px; }
   .toolbar-group { gap: 4px; }
