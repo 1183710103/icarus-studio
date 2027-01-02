@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  # Pinned OSS CAD Suite release (Yosys / ABC / slang).
+  # Pinned OSS CAD Suite release (Yosys / ABC / slang / waveform converters).
   OSS_CAD_SUITE_VERSION: '2027-01-01'
   OSS_CAD_SUITE_DATE: '20270101'
   # The Electron binary is downloaded as a ZIP for packaging, not by npm.
@@ -85,6 +85,9 @@ jobs:
           env -i PATH=/usr/bin:/bin "$TC/iverilog/bin/vvp" -h 2>&1 | grep -F -- "-d port"
           env -i PATH=/usr/bin:/bin "$TC/bin/yosys" -V
           env -i PATH=/usr/bin:/bin "$TC/bin/slang" --version
+          env -i PATH=/usr/bin:/bin "$TC/bin/fst2vcd" -h >/dev/null
+          env -i PATH=/usr/bin:/bin "$TC/bin/lxt2vcd" -h >/dev/null
+          env -i PATH=/usr/bin:/bin "$TC/bin/vzt2vcd" -h >/dev/null
           TMP="$(mktemp -d)"
           cat > "$TMP/tb.v" <<'VERILOG'
           `timescale 1ns/1ps
@@ -112,6 +115,27 @@ jobs:
           echo "$OUTPUT" | grep -F "SMOKE_OK 2"
           (cd "$TMP" && env -i PATH=/usr/bin:/bin HOME=/tmp "$TC_ABS/bin/yosys" -q -p "read_verilog design.v; synth -top top; write_json out.json")
           test -s "$TMP/out.json"
+          cat > "$TMP/wave.vcd" <<'VCD'
+          $timescale 1ns $end
+          $scope module tb $end
+          $var wire 1 ! clk $end
+          $var reg 8 " d [7:0] $end
+          $upscope $end
+          $enddefinitions $end
+          $dumpvars
+          0!
+          b00000000 "
+          $end
+          #5
+          1!
+          #10
+          0!
+          b10100011 "
+          VCD
+          "$ROOT/tools/oss-cad-suite/bin/vcd2fst" "$TMP/wave.vcd" "$TMP/wave.fst" >/dev/null 2>&1
+          env -i PATH=/usr/bin:/bin "$TC_ABS/bin/fst2vcd" "$TMP/wave.fst" > "$TMP/wave-out.vcd"
+          grep -F '$var wire 1 ! clk $end' "$TMP/wave-out.vcd"
+          grep -F 'b10100011 "' "$TMP/wave-out.vcd"
           rm -rf "$TMP"
 
       - name: Upload Linux artifacts
@@ -225,6 +249,9 @@ jobs:
           "$TC/iverilog/bin/vvp.exe" -h 2>&1 | grep -F -- "-d port"
           "$TC/bin/yosys.exe" -V
           "$TC/bin/slang.exe" --version
+          "$TC/bin/fst2vcd.exe" -h 2>&1 | grep -F "Usage:"
+          "$TC/bin/lxt2vcd.exe" -h 2>&1 | grep -F "Usage:"
+          "$TC/bin/vzt2vcd.exe" -h 2>&1 | grep -F "Usage:"
           TMP="$(mktemp -d)"
           cat > "$TMP/tb.v" <<'VERILOG'
           `timescale 1ns/1ps
@@ -253,6 +280,27 @@ jobs:
           echo "$OUTPUT" | grep -F "SMOKE_OK 2"
           (cd "$TMP" && "$TC_ABS/bin/yosys.exe" -q -p "read_verilog design.v; synth -top top; write_json out.json")
           test -s "$TMP/out.json"
+          cat > "$TMP/wave.vcd" <<'VCD'
+          $timescale 1ns $end
+          $scope module tb $end
+          $var wire 1 ! clk $end
+          $var reg 8 " d [7:0] $end
+          $upscope $end
+          $enddefinitions $end
+          $dumpvars
+          0!
+          b00000000 "
+          $end
+          #5
+          1!
+          #10
+          0!
+          b10100011 "
+          VCD
+          "$ROOT/tools/oss-cad-suite/bin/vcd2fst" "$TMP/wave.vcd" "$TMP/wave.fst" >/dev/null 2>&1
+          env -i PATH=/usr/bin:/bin "$TC_ABS/bin/fst2vcd" "$TMP/wave.fst" > "$TMP/wave-out.vcd"
+          grep -F '$var wire 1 ! clk $end' "$TMP/wave-out.vcd"
+          grep -F 'b10100011 "' "$TMP/wave-out.vcd"
           rm -rf "$TMP"
 
       - name: Upload Windows artifacts

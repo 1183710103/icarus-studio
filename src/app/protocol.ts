@@ -3,6 +3,7 @@
  * Keep this file free of Node/DOM specific imports.
  */
 import type { StimulusChecksResult } from './checks-overview';
+import type { WaveformFormat } from './waveform-format';
 
 export type Standard = '2001' | '2005';
 
@@ -141,11 +142,23 @@ export interface CompileResult {
   log: string;
 }
 
+export interface WaveformConvertersInfo {
+  /** fst2vcd executable (or empty when missing). */
+  fst: string;
+  /** lxt2vcd executable for .lxt input. */
+  lxt: string;
+  /** lxt2vcd executable for .lxt2 input. */
+  lxt2: string;
+  /** vzt2vcd executable for .vzt input. */
+  vzt: string;
+}
+
 export interface ToolchainInfo {
   iverilog: string;
   vvp: string;
   yosys: string;
   slang: string;
+  waveformConverters: WaveformConvertersInfo;
   patched: boolean;
   source: 'bundled' | 'system' | 'missing';
   prefix?: string;
@@ -288,11 +301,16 @@ export interface LintResult {
   error?: string;
 }
 
-export interface ReferenceVcdFile {
+export interface WaveformFile {
   path: string;
   name: string;
+  /** Converted/normalized VCD text (FST/LXT/LXT2/VZT files are converted in the main process). */
   text: string;
+  /** Original file format. */
+  format: WaveformFormat;
 }
+
+export type ReferenceVcdFile = WaveformFile;
 
 export interface OpenTextFileRequest {
   title?: string;
@@ -404,6 +422,8 @@ export interface IpcApi {
   listStimulusChecks(): Promise<StimulusChecksResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
   openTextFile(req?: OpenTextFileRequest): Promise<TextFile | null>;
+  /** Pick and read an external VCD/FST/LXT/LXT2/VZT waveform into the main viewer. */
+  openWaveformFile(): Promise<WaveformFile | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;
   readReferenceVcd(filePath: string): Promise<ReferenceVcdFile>;
   onSimEvent(callback: (event: SimEvent) => void): () => void;

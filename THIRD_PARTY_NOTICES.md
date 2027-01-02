@@ -35,6 +35,9 @@
   Yosys / ABC / slang 可执行文件、所需共享库、`share/yosys` 数据与 Tcl 运行库，许可证文件位于
   发行包 `resources/toolchain/license/`。
 - **slang**（MIT 许可）：同上随发行包分发。
+- **GTKWave / libfst / LXT2 / VZT 波形转换工具**（`fst2vcd`、`lxt2vcd`、`vzt2vcd`）：从 OSS CAD Suite 选取，
+  用于把外部 FST/LXT/LXT2/VZT 波形转换为 VCD；相关共享库（libfst 等）随包分发，许可证原文见发行包
+  `resources/toolchain/license/LICENSE.gtkwave`（GTKWave 及相关组件版权声明）。
 - **补丁版 Icarus Verilog**（GPL-2.0-or-later）：发行包 `resources/toolchain/iverilog/`，
   对应源码压缩包、补丁与构建脚本随附在 `resources/source/iverilog/`。
 - **本项目源码**（GPL-3.0-or-later）：随附在 `resources/source/app/`，便于离线获取对应源码。

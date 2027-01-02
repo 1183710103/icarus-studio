@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ToolchainInfo } from './protocol';
+import type { ToolchainInfo, WaveformConvertersInfo } from './protocol';
 
 function findOnPath(name: string): string | undefined {
   const pathVar = process.env.PATH ?? '';
@@ -55,6 +55,7 @@ function probePatched(vvpPath: string): boolean {
 }
 
 export function resolveToolchain(appRoot: string, resourcesPath?: string): ToolchainInfo {
+  const waveformConverters = resolveWaveformConverters(appRoot, resourcesPath);
   for (const prefix of prefixCandidates(appRoot, resourcesPath)) {
     const binDir = path.join(prefix, 'bin');
     const iverilog = path.join(binDir, process.platform === 'win32' ? 'iverilog.exe' : 'iverilog');
@@ -62,7 +63,7 @@ export function resolveToolchain(appRoot: string, resourcesPath?: string): Toolc
     if (isExecutable(iverilog) && isExecutable(vvp)) {
       return {
         iverilog, vvp, yosys: findYosys(appRoot, resourcesPath), slang: findSlang(appRoot, resourcesPath),
-        patched: probePatched(vvp), source: 'bundled', prefix,
+        waveformConverters, patched: probePatched(vvp), source: 'bundled', prefix,
       };
     }
   }
@@ -71,13 +72,37 @@ export function resolveToolchain(appRoot: string, resourcesPath?: string): Toolc
   if (iverilog || vvp) {
     return {
       iverilog, vvp, yosys: findYosys(appRoot, resourcesPath), slang: findSlang(appRoot, resourcesPath),
-      patched: probePatched(vvp), source: iverilog && vvp ? 'system' : 'missing',
+      waveformConverters, patched: probePatched(vvp), source: iverilog && vvp ? 'system' : 'missing',
     };
   }
   return {
     iverilog: '', vvp: '', yosys: findYosys(appRoot, resourcesPath), slang: findSlang(appRoot, resourcesPath),
-    patched: false, source: 'missing',
+    waveformConverters, patched: false, source: 'missing',
   };
+}
+
+function findWaveformTool(tool: string, appRoot: string, resourcesPath?: string): string {
+  const exe = process.platform === 'win32' ? `${tool}.exe` : tool;
+  const candidates: string[] = [];
+  const envName = `IVSTUDIO_${tool.toUpperCase()}`;
+  if (process.env[envName]) candidates.push(process.env[envName] as string);
+  if (process.env.IVSTUDIO_OSS_CAD_SUITE) {
+    candidates.push(path.join(process.env.IVSTUDIO_OSS_CAD_SUITE, 'bin', exe));
+  }
+  candidates.push(path.join(appRoot, 'vendor', 'oss-cad-suite', 'bin', exe));
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'toolchain', 'oss-cad-suite', 'bin', exe));
+    candidates.push(path.join(resourcesPath, 'toolchain', 'bin', exe));
+  }
+  for (const candidate of candidates) if (isExecutable(candidate)) return candidate;
+  return findOnPath(tool) ?? '';
+}
+
+export function resolveWaveformConverters(appRoot: string, resourcesPath?: string): WaveformConvertersInfo {
+  const fst = findWaveformTool('fst2vcd', appRoot, resourcesPath);
+  const lxt2 = findWaveformTool('lxt2vcd', appRoot, resourcesPath);
+  const vzt = findWaveformTool('vzt2vcd', appRoot, resourcesPath);
+  return { fst, lxt: lxt2, lxt2, vzt };
 }
 
 /**
@@ -95,6 +120,15 @@ export function applyToolchainEnv(info: ToolchainInfo): void {
     entries.unshift(dir);
   };
   if (info.iverilog) addFront(path.dirname(info.iverilog));
+  for (const converter of Object.values(info.waveformConverters ?? {})) {
+    if (!converter) continue;
+    addFront(path.dirname(converter));
+    if (process.platform === 'win32') {
+      const toolRoot = path.dirname(path.dirname(converter));
+      addFront(path.join(toolRoot, 'bin'));
+      addFront(path.join(toolRoot, 'lib'));
+    }
+  }
   if (info.yosys) {
     const toolRoot = path.dirname(path.dirname(info.yosys));
     addFront(path.dirname(info.yosys));

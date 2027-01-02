@@ -1,7 +1,8 @@
 # 离线发行包（Linux x64 / Windows x64）
 
-日期：2027-01-01。`scripts/package.mjs` 把 Electron 应用、补丁版 Icarus Verilog、Yosys/ABC、slang
-以及对应源码和许可证打包成一个完全离线运行的发行目录/压缩包；打包过程本身也不访问网络。
+日期：2027-01-02。`scripts/package.mjs` 把 Electron 应用、补丁版 Icarus Verilog、Yosys/ABC、slang、
+波形转换工具（fst2vcd / lxt2vcd / vzt2vcd）以及对应源码和许可证打包成一个完全离线运行的发行目录/压缩包；
+打包过程本身也不访问网络。
 仓库：<https://github.com/1183710103/icarus-studio>。Linux x64 与 Windows x64 均已通过
 GitHub Actions 实际构建、打包和打包后工具链冒烟测试（见下文）。
 
@@ -13,9 +14,10 @@ GitHub Actions 实际构建、打包和打包后工具链冒烟测试（见下�
    `bin/vvp`、`lib/ivl`）。
 3. 本机有一份 OSS CAD Suite（默认 `/opt/oss-cad-suite`；`--toolchain <dir>` 或环境变量
    `IVSTUDIO_OSS_CAD_SUITE` / `VERILOG_IDE_TOOLCHAIN` 可指定）：
-   - Linux 提供 `bin/yosys`、`bin/yosys-abc`、`bin/slang`（包装脚本）、`libexec/*`、`share/yosys`、`lib/*`；
-   - Windows 提供 `bin/yosys.exe`、`bin/yosys-abc.exe`、`bin/slang.exe`、`bin`/`lib` 中的 MinGW 运行库 DLL、
-     `share/yosys`、`lib/tcl*` 等。
+   - Linux 提供 `bin/yosys`、`bin/yosys-abc`、`bin/slang`、`bin/fst2vcd`、`bin/lxt2vcd`、`bin/vzt2vcd`
+     （包装脚本）、`libexec/*`、`share/yosys`、`lib/*`；
+   - Windows 提供 `bin/yosys.exe`、`bin/yosys-abc.exe`、`bin/slang.exe`、`bin/fst2vcd.exe`、`bin/lxt2vcd.exe`、
+     `bin/vzt2vcd.exe`、`bin`/`lib` 中的 MinGW 运行库 DLL、`share/yosys`、`lib/tcl*` 等。
 4. 本机有 Electron 压缩包 `electron-v<版本>-<平台>-x64.zip`：
    - `--electron-zip <path>` 显式指定；或
    - 放到 `runtime/` 目录；或
@@ -58,13 +60,13 @@ Icarus-Studio-0.1.0-linux-x64/
     toolchain/
       iverilog/                       补丁版 Icarus Verilog（Linux: bin/iverilog、bin/vvp；
                                       Windows: bin/iverilog.exe、bin/vvp.exe；均含 lib/ivl、include…）
-      bin/                            Linux: yosys / yosys-abc / slang 启动包装脚本；
-                                      Windows: yosys.exe / yosys-abc.exe / slang.exe + 运行库 DLL
-      libexec/                        Linux: yosys / yosys-abc / slang 实际二进制
-      lib/                            Linux: 共享库闭包、内嵌动态加载器 ld-linux-x86-64.so.2、Tcl 运行库；
+      bin/                            Linux: yosys / yosys-abc / slang / fst2vcd / lxt2vcd / vzt2vcd 启动包装脚本；
+                                      Windows: 同名 .exe + 运行库 DLL
+      libexec/                        Linux: yosys / yosys-abc / slang / fst2vcd / lxt2vcd / vzt2vcd 实际二进制
+      lib/                            Linux: 共享库闭包（含 libfst/libz/libbz2）、内嵌动态加载器 ld-linux-x86-64.so.2、Tcl 运行库；
                                       Windows: Tcl 运行库数据
       share/yosys/                     Yosys 技术映射/仿真等数据文件
-      license/                         OSS CAD Suite 随附许可证
+      license/                         OSS CAD Suite 随附许可证（含 LICENSE.gtkwave 等）
     source/
       app/                            本项目源码（src、scripts、test、docs、package*.json 等）
       iverilog/                       iverilog-13_0.tar.gz、patches/、build.sh、README.md
@@ -79,10 +81,15 @@ Icarus-Studio-0.1.0-linux-x64/
   - 补丁版 Icarus：`IVSTUDIO_IVL_PREFIX` → `<appRoot>/vendor/iverilog/out`（开发）→
     `<resources>/toolchain/iverilog`（发行包）→ 系统 PATH；
   - Yosys / slang：`IVSTUDIO_YOSYS` / `IVSTUDIO_SLANG` → 开发目录 `vendor/oss-cad-suite` →
-    `<resources>/toolchain/oss-cad-suite` → `<resources>/toolchain`（发行包平铺布局）→ 系统 PATH。
-- **OSS CAD Suite 只取必要子集（Linux）**：复制 Yosys/ABC/slang 的包装脚本与 `libexec` 二进制、
-  `share/yosys`、许可证与 Tcl 数据；共享库不整目录复制，而是使用套件自带的
-  `lib/ld-linux-x86-64.so.2 --library-path <lib> --list <binary>` 查询三个 `libexec` 二进制的依赖闭包，
+    `<resources>/toolchain/oss-cad-suite` → `<resources>/toolchain`（发行包平铺布局）→ 系统 PATH；
+  - 波形转换工具（fst2vcd / lxt2vcd / vzt2vcd）：`IVSTUDIO_FST2VCD` / `IVSTUDIO_LXT2VCD` /
+    `IVSTUDIO_VZT2VCD`（或 `IVSTUDIO_OSS_CAD_SUITE`）→ 开发目录 `vendor/oss-cad-suite/bin` →
+    `<resources>/toolchain/oss-cad-suite/bin` → `<resources>/toolchain/bin`（发行包平铺布局）→ 系统 PATH；
+    Windows 自动查找 `.exe`，转换子进程环境会补上工具链 bin/lib 目录。
+- **OSS CAD Suite 只取必要子集（Linux）**：复制 Yosys/ABC/slang 与 fst2vcd/lxt2vcd/vzt2vcd 的包装脚本、
+  `libexec` 二进制、`share/yosys`、许可证与 Tcl 数据；共享库不整目录复制，而是使用套件自带的
+  `lib/ld-linux-x86-64.so.2 --library-path <lib> --list <binary>` 查询全部 `libexec` 二进制（含波形转换器，
+  新增 libfst/libz/libbz2 依赖闭包）的依赖，
   因此即使构建主机（如 ubuntu-22.04）的旧 glibc 无法直接运行为新 glibc 编译的套件二进制，也能准确收集
   所需库并连同动态加载器一起复制。`lib/yosys-abc` 创建指向 `../bin/yosys-abc` 的符号链接，保证 Yosys
   的 ABC 调用在发行包里可用。
@@ -92,8 +99,9 @@ Icarus-Studio-0.1.0-linux-x64/
     并用文件捕获版本输出，避免 Windows/MSYS2 下管道 SIGPIPE 导致误报失败。
   - 构建后对 `out/bin/*.exe`、`out/lib/ivl/*.exe|*.vpi|*.vpl|*.dll` 执行 `ldd`，把依赖的 MinGW
     运行库 DLL 复制到 `out/bin/` 与 `out/lib/ivl/`，随发行包一起分发。
-  - Yosys/ABC/slang 的 DLL 闭包由 `scripts/windows-libraries.mjs` 直接解析 PE 导入表得到，并复制到
-    `resources/toolchain/bin/` 让可执行文件同目录加载；Tcl 数据复制到 `resources/toolchain/lib/`。
+  - Yosys/ABC/slang 与 fst2vcd/lxt2vcd/vzt2vcd 的 DLL 闭包由 `scripts/windows-libraries.mjs` 直接解析
+    PE 导入表得到，并复制到 `resources/toolchain/bin/` 让可执行文件同目录加载；Tcl 数据复制到
+    `resources/toolchain/lib/`。
   - `src/app/toolchain.ts` 的 `applyToolchainEnv()` 在打包运行时把工具链 `bin`（及 Windows 的 `lib`）
     加入子进程 `PATH`，并把 `TCL_LIBRARY`/`TK_LIBRARY` 指向发行包里的 Tcl 数据，保证 Yosys 的 Tcl
     解释器在离线 Windows 环境可初始化。
@@ -102,7 +110,8 @@ Icarus-Studio-0.1.0-linux-x64/
 - **源码合规**：发行包附带 `resources/source/app`（本项目源码）与 `resources/source/iverilog`
   （上游压缩包 + 补丁 + 构建脚本），满足 GPL 源码可获取要求；工具许可证一并保留。
 - **完全离线**：脚本不调用 curl/wget；Electron 仅使用本地校验过的压缩包；生成运行时 `package.json`
-  去掉开发依赖与脚本字段。
+  去掉开发依赖与脚本字段。外部波形转换由主进程直接调用随包 `fst2vcd` / `lxt2vcd` / `vzt2vcd`，
+  VCD 从 stdout 捕获（不写临时文件），主波形输出上限 500 MB/超时 120 秒，参考波形上限 200 MB。
 
 ## 验证结果（Linux x64）
 
@@ -167,18 +176,20 @@ Icarus-Studio-0.1.0-linux-x64/
 - **Linux x64（ubuntu-22.04）**：安装 build-essential/flex/bison/gperf/unzip/zip → `npm ci` →
   `npm run ivdbg:build` 构建补丁版 Icarus → `typecheck` + `build` → 下载固定版本 OSS CAD Suite
   （`2027-01-01`）与 Electron ZIP → 设置 `PATH` 运行 `npm run test:all` → `scripts/package.mjs --platform linux`
-  → 在干净环境中冒烟测试打包后的 `iverilog`、`vvp -d`、`yosys`、`slang` 并实际编译运行 smoke TB、
-  用 Yosys 做一次 `synth` 生成 JSON → 上传 `Icarus-Studio-*-linux-x64.tar.gz(.sha256)` 工件。
+  → 在干净环境中冒烟测试打包后的 `iverilog`、`vvp -d`、`yosys`、`slang`、`fst2vcd`、`lxt2vcd`、`vzt2vcd`
+  （包括用套件 `vcd2fst` 生成小 FST 后由打包 `fst2vcd` 转回 VCD）并实际编译运行 smoke TB、用 Yosys 做一次
+  `synth` 生成 JSON → 上传 `Icarus-Studio-*-linux-x64.tar.gz(.sha256)` 工件。
 - **Windows x64（windows-latest）**：`msys2/setup-msys2` 安装 MinGW64 GCC、make、flex、bison、gperf、
   diffutils、patch、zlib、bzip2 → 在 MSYS2 中运行 `vendor/iverilog/build.sh` 构建补丁版 Icarus，
   收集 `.exe/.vpi/.vpl/.dll` 的 MinGW 运行库 DLL 到 `bin` 与 `lib/ivl` → `npm ci` / `typecheck` / `build`
   → 下载 OSS CAD Suite 与 Electron ZIP → `scripts/package.mjs --platform win32`（PowerShell 解压/压缩）
-  → 冒烟测试打包后的 `iverilog.exe`、`vvp.exe -h`（含 `-d port`）、`yosys.exe`、`slang.exe`，
+  → 冒烟测试打包后的 `iverilog.exe`、`vvp.exe -h`（含 `-d port`）、`yosys.exe`、`slang.exe`、
+  `fst2vcd.exe` / `lxt2vcd.exe` / `vzt2vcd.exe`，
   实际编译并运行 Windows smoke TB（输出 `SMOKE_OK 2`），用打包 Yosys 完成一次 `synth` 并生成 JSON
   → 上传 `Icarus-Studio-*-win32-x64.zip(.sha256)` 工件。
 - **Release**：推送 `v*` 标签时，release job 下载两个平台的工件并通过 `softprops/action-gh-release`
   生成 GitHub Release（含自动发布说明、两个平台压缩包及 `.sha256`）。
-- 工具链版本通过 workflow 顶部环境变量固定：`OSS_CAD_SUITE_VERSION=2027-01-01`（Yosys/ABC/slang），
+- 工具链版本通过 workflow 顶部环境变量固定：`OSS_CAD_SUITE_VERSION=2027-01-01`（Yosys/ABC/slang 与波形转换工具），
   Electron 版本由 `node_modules/electron/package.json` 动态读取并按 `checksums.json` 校验。
 
 ### 已验证结果（Actions run 53151438060，提交 54f9703）
@@ -202,3 +213,5 @@ Icarus-Studio-0.1.0-linux-x64/
 4. **架构**：仅 x64；不支持 arm64 或其他架构的交叉打包。
 5. **自动更新/安装器**：未提供；仅提供便携目录与压缩包，首次运行需手动指定项目目录。
 6. 参考项目旧界面/未使用文件已清理；`src/` 只保留当前应用实际使用或参考项目测试继续依赖的模块。
+7. 外部 FST/LXT/LXT2/VZT 波形转换需要随包或 PATH 中的 `fst2vcd` / `lxt2vcd` / `vzt2vcd`；转换后的完整
+   VCD 文本通过主进程 IPC 传给渲染线程，超大文件受主波形 500 MB（参考 200 MB）与 120 秒超时限制。

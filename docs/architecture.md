@@ -1,6 +1,6 @@
 # 架构与设计决策
 
-> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并、命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠、FSM 状态机视图、项目级检查/断言总览与自动模块文档。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并、命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠、FSM 状态机视图、项目级检查/断言总览与自动模块文档；并补充 FST/LXT/LXT2/VZT 外部波形导入/参考对比与对应离线打包工具。项目名 `Icarus Studio` 为占位名。
 > 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
@@ -45,6 +45,12 @@
    `formatValue` 提供，波形值列表、复制与 CSV 导出共用。信号跳转源码声明由纯解析器
    `wave-signal-reveal.ts` 根据项目索引的模块实例链（`tb.dut.sig` → 模块/实例/信号）解析，配置的顶层名
    作为路径缺省作用域与生成 TB 包装层的回退；渲染进程只负责打开文件与行号，失败时给出中文提示。
+   外部波形文件（VCD/FST/LXT/LXT2/VZT）由主进程 `dialog:openWaveformFile` 读取：VCD 直接读取文本，
+   FST/LXT/LXT2/VZT 通过 `waveform-format.ts` 的格式/转换器映射调用 `fst2vcd`/`lxt2vcd`/`vzt2vcd`
+   （`waveform-convert.ts` 异步 spawn、捕获 stdout、输出上限与超时），转换工具路径在 `toolchain.ts` 的
+   `waveformConverters` 中解析并随离线包分发；渲染进程收到 `{path,name,text,format}` 后用
+   `WaveformView.loadVcdText()` 重置 Worker/解析器并载入当前波形视图，参考对比与项目 `referenceVcd`
+   恢复同样复用该转换读取流程。
 7. **网表/原理图**：直接改造复用参考项目的 `design/cells/simulation/native-memory/schematic/symbols/
    routing/optimize-layout/critical-path/memory*` 等模块，补充：配色预设/自定义持久化（`netlist-palette.ts`）、
    存储器文本映像导入导出（`memory-image.ts`）、大层级按需渲染占位与 QIS 阈值策略（`netlist-scale.ts`）、
@@ -145,6 +151,14 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     与文字报告复制；支持文件选择与拖放 `.vcd` 导入；参考 VCD 绝对路径持久化到项目配置
     `referenceVcd`，重新打开项目经主进程 IPC `reference:readVcd` 自动恢复；加载后可在波形区以虚线
     叠加参考波形、浅红底标记差异区间，光标值列表与悬停提示同步显示参考值/差异，并可用「叠加参考」开关——已完成；
+  - 外部波形与多格式参考（已完成）：`src/app/waveform-format.ts` 提供纯格式检测、文件对话框过滤器与
+    转换器命令映射；`src/app/waveform-convert.ts` 在主进程异步调用 `fst2vcd` / `lxt2vcd` / `vzt2vcd`，
+    VCD 输出从 stdout 捕获（超时 120 秒、主波形 500 MB / 参考 200 MB 上限，转换子进程环境包含工具链目录）；
+    IPC `dialog:openWaveformFile` 返回 `{path,name,text,format}`，`dialog:openReferenceVcd` 与
+    `reference:readVcd` 同样支持 FST/LXT/LXT2/VZT；波形工具栏新增「打开波形」按钮，经
+    `WaveformView.loadVcdText()` 安全重置 Worker/同步解析器后载入外部波形并更新自动信号/空状态/视图，
+    参考对比可直接比较转换后的 VCD；`resolveToolchain()` 增加 `waveformConverters` 解析（环境变量覆盖、
+    vendor/OSS CAD Suite/resources 平铺布局、PATH，兼容 Windows `.exe`），无新增 npm 依赖或 CSP 放宽——已完成；
   - 大 VCD 性能优化（已完成）：流式 VCD 解析移至 `src/app/vcd-worker.ts` Web Worker（`scripts/build.mjs`
     打包为 `dist/vcd-worker.js`），Worker 持有解析器并仅回传增量可序列化更新（新增变量/变化点、同时间戳
     覆盖、timescale/maxTime、未完成行 carry），渲染线程镜像应用增量并支持 reset/新仿真代次、分块流式追加
@@ -329,7 +343,9 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
 - **启动观察**：WaveformView 构造时即尝试创建 VCD Worker（很轻量，不启动仿真时无解析负载），失败或打包缺失时
   无感回退同步解析；纯 Node 测试环境没有 `Worker` 全局对象，直接在同步模式下运行。渲染线程仍保留镜像数据，
   因此内存占用约为解析数据的两份；后续若需进一步降内存可把绘制/统计查询也改为 Worker 批处理。参考 VCD 解析
-  仍在 UI 线程同步进行，超大参考文件（接近 200 MB 上限）加载时可能出现短暂卡顿，属于已知限制。
+  仍在 UI 线程同步进行，超大参考文件（接近 200 MB 上限）加载时可能出现短暂卡顿；FST/LXT/LXT2/VZT
+  转换在主进程完成但转换后的完整 VCD 文本仍会通过 IPC 传入渲染线程并整体解析（主波形上限 500 MB、
+  参考 200 MB），属于已知限制。
 
 ## 6. 待澄清/待验证
 

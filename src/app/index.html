@@ -144,7 +144,7 @@
 
       <section id="bottom" class="bottom-panel">
         <div class="panel-tabs" role="tablist">
-          <button class="panel-tab active" data-panel="wave" title="仿真波形">波形</button>
+          <button class="panel-tab active" data-panel="wave" title="仿真波形 / 外部波形文件">波形</button>
           <button class="panel-tab" data-panel="stimulus" title="无 testbench 模块激励与导出 TB">激励</button>
           <button class="panel-tab" data-panel="console" title="编译与仿真输出">控制台</button>
           <button class="panel-tab" data-panel="problems" title="编译诊断">问题 <span id="problem-count" class="badge">0</span></button>
@@ -912,11 +912,11 @@
             <tbody id="wave-ref-rows"></tbody>
           </table>
         </div>
-        <div class="dialog-note">按信号层次名匹配，对比区间为两份 VCD 时间范围的交集（自动换算不同时间精度）。默认只对比已添加信号；勾选「对比全部同名信号」可同时对比当前 VCD 中所有参考 VCD 也存在的信号。点击「差异」行可将波形光标跳到首次差异时间；「上一处差异 / 下一处差异」按差异区间起点逐个跳转（也可用工具栏按钮）。加载后会以粉色虚线叠加参考波形、浅红底标出差异区间，可用工具栏「叠加参考」开关；也可直接把参考 VCD 文件拖到波形区。通过文件对话框选择的参考 VCD 路径会按项目保存，下次打开项目自动恢复。</div>
+        <div class="dialog-note">按信号层次名匹配，对比区间为两份 VCD 时间范围的交集（自动换算不同时间精度）。默认只对比已添加信号；勾选「对比全部同名信号」可同时对比当前 VCD 中所有参考 VCD 也存在的信号。点击「差异」行可将波形光标跳到首次差异时间；「上一处差异 / 下一处差异」按差异区间起点逐个跳转（也可用工具栏按钮）。参考文件支持 VCD 以及 FST/LXT/LXT2/VZT（非 VCD 格式由主进程通过 OSS CAD Suite 的转换工具转为 VCD）。加载后会以粉色虚线叠加参考波形、浅红底标出差异区间，可用工具栏「叠加参考」开关；也可直接把参考 VCD 文件拖到波形区。通过文件对话框选择的参考波形路径会按项目保存，下次打开项目自动恢复。</div>
       </div>
       <div class="dialog-footer">
         <button type="button" class="btn" id="wave-ref-copy">复制报告</button>
-        <button type="button" class="btn" id="wave-ref-pick">重新选择参考 VCD…</button>
+        <button type="button" class="btn" id="wave-ref-pick" title="支持 VCD/FST/LXT/LXT2/VZT，转换在主进程完成">重新选择参考 VCD…</button>
         <span class="dialog-spacer"></span>
         <button type="button" class="btn primary" id="wave-ref-ok">关闭</button>
       </div>
