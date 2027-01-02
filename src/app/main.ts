@@ -12,7 +12,7 @@ import type {
   AppInfo, BreakpointInput, BufferInput, CallStackFrame, CompileResult, CreateProjectRequest, CreateProjectResponse,
   LintResult, OpenTextFileRequest, PortInfo, ProjectConfig, ProjectData, ReferenceVcdFile, RegressionResult,
   SaveFileRequest, SignalResult, SimEvent, SimTree, StartSimRequest, StartSimResult, SynthRequest, SynthResult,
-  TextFile, VcdChunk, WatchpointInput,
+  TextFile, VcdChunk, VeribleFormatRequest, VeribleFormatResult, WatchpointInput,
 } from './protocol';
 import {
   createProjectFile, loadProject, readProjectFile, saveProjectConfig,
@@ -23,6 +23,7 @@ import { NonEmptyDirectoryError, scaffoldProject } from './project-scaffold';
 import { checkProject } from './iverilog';
 import { runSynthesis } from './synthesis-run';
 import { runSlangLint } from './lint';
+import { formatVeribleSource, runVeribleLint } from './verible';
 import { extractTopPorts } from './ports';
 import { runStimulusRegression } from './regression';
 import { listStimulusChecks } from './checks-files';
@@ -495,6 +496,31 @@ function registerIpc(): void {
       return await runSlangLint(project, tc.slang, buffers ?? []);
     } catch (error) {
       return { ok: false, diagnostics: [], log: '', error: `slang 检查失败：${(error as Error).message}` };
+    }
+  });
+
+  handle('verible:lint', async (event, buffers: BufferInput[]): Promise<LintResult> => {
+    const project = ensureProject();
+    const tc = toolchain();
+    try {
+      return await runVeribleLint(project, tc.veribleLint ?? '', buffers ?? []);
+    } catch (error) {
+      return { ok: false, diagnostics: [], log: '', error: `Verible 样式检查失败：${(error as Error).message}` };
+    }
+  });
+
+  handle('verible:format', async (event, req: VeribleFormatRequest): Promise<VeribleFormatResult> => {
+    const tc = toolchain();
+    const config = currentProject?.config;
+    try {
+      return await formatVeribleSource(tc.veribleFormat ?? '', {
+        text: typeof req?.text === 'string' ? req.text : '',
+        file: typeof req?.file === 'string' ? req.file : undefined,
+        lineRange: req?.lineRange,
+        args: typeof req?.args === 'string' ? req.args : undefined,
+      }, { formatConfig: config?.formatter });
+    } catch (error) {
+      return { ok: false, error: `Verible 格式化失败：${(error as Error).message}` };
     }
   });
 

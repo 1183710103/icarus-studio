@@ -390,7 +390,35 @@
           <span class="field-label">额外 slang 参数（空格分隔，例如 --ignore-unknown-modules -Wno-unused-port）</span>
           <input id="set-lint-extra" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="--ignore-unknown-modules">
         </label>
-        <div class="dialog-note">配置会保存在项目根目录的 <code>ivstudio.json</code> 中。</div>
+        <div class="field-row two">
+          <label class="field checkbox-field">
+            <input type="checkbox" id="set-stylelint-enabled">
+            <span>启用 Verible 风格检查（随编译检查运行）</span>
+          </label>
+          <label class="field">
+            <span class="field-label">Verible 规则预设（未指定规则文件时生效）</span>
+            <select id="set-stylelint-preset" class="select">
+              <option value="default">默认规则集（default）</option>
+              <option value="all">全部规则（all）</option>
+              <option value="none">仅语法检查（none）</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">Verible 规则配置文件（项目内相对路径，可留空）</span>
+            <input id="set-stylelint-rules" class="text-input mono" spellcheck="false" autocomplete="off" placeholder=".rules.verible_lint">
+          </label>
+          <label class="field">
+            <span class="field-label">额外 Verible lint 参数（空格分隔，经白名单校验）</span>
+            <input id="set-stylelint-args" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="--rules=+module-filename">
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">Verible 格式化参数（空格分隔，可选，经白名单校验）</span>
+          <input id="set-format-args" class="text-input mono" spellcheck="false" autocomplete="off" placeholder="--column_limit=100 --indentation_spaces=2">
+        </label>
+        <div class="dialog-note">Verible 风格检查结果带 <code>verible</code> 来源标签；格式化支持 Shift+Alt+F、编辑器右键与命令面板。配置会保存在项目根目录的 <code>ivstudio.json</code> 中。</div>
       </div>
       <div class="dialog-footer">
         <button type="button" class="btn" id="settings-cancel">取消</button>

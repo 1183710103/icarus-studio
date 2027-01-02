@@ -22,6 +22,22 @@ export interface LintSettings {
   extra: string;
 }
 
+export interface StyleLintSettings {
+  /** Run Verible style lint together with the normal check. */
+  enabled: boolean;
+  /** Built-in Verible ruleset when no rules file is configured. */
+  preset: 'default' | 'all' | 'none';
+  /** Optional project-relative Verible rules configuration file. */
+  rulesFile: string;
+  /** Extra Verible lint arguments (validated against a safe whitelist). */
+  args: string;
+}
+
+export interface FormatterSettings {
+  /** Extra Verible formatter arguments (validated against a safe whitelist). */
+  args: string;
+}
+
 export interface SynthesisSettings {
   /** Built-in template id, see SYNTH_TEMPLATES in synthesis.ts. */
   template: string;
@@ -83,6 +99,8 @@ export interface ProjectConfig {
   vcdDepth: number;
   synthesis: SynthesisSettings;
   lint: LintSettings;
+  styleLint: StyleLintSettings;
+  formatter: FormatterSettings;
   timing: TimingSettings;
   debug: DebugSettings;
   /** Netlist schematic and QIS waveform color palette. */
@@ -132,7 +150,7 @@ export interface Diagnostic {
   severity: 'error' | 'warning' | 'info';
   message: string;
   /** Which tool produced this diagnostic (shown in the problems panel). */
-  source?: 'iverilog' | 'yosys' | 'slang';
+  source?: 'iverilog' | 'yosys' | 'slang' | 'verible';
 }
 
 export interface CompileResult {
@@ -146,6 +164,10 @@ export interface ToolchainInfo {
   vvp: string;
   yosys: string;
   slang: string;
+  /** Optional Verible formatter executable path. */
+  veribleFormat?: string;
+  /** Optional Verible style linter executable path. */
+  veribleLint?: string;
   patched: boolean;
   source: 'bundled' | 'system' | 'missing';
   prefix?: string;
@@ -288,6 +310,24 @@ export interface LintResult {
   error?: string;
 }
 
+export interface VeribleFormatRequest {
+  text: string;
+  /** Optional project-relative file path used for diagnostics/stdin name. */
+  file?: string;
+  /** Optional 1-based inclusive line range for partial formatting. */
+  lineRange?: { start: number; end: number };
+  /** Optional extra formatter arguments (validated in the main process). */
+  args?: string;
+}
+
+export interface VeribleFormatResult {
+  ok: boolean;
+  text?: string;
+  diagnostics?: Diagnostic[];
+  error?: string;
+  log?: string;
+}
+
 export interface ReferenceVcdFile {
   path: string;
   name: string;
@@ -394,6 +434,8 @@ export interface IpcApi {
   inputSim(text: string): Promise<void>;
   runSynth(req: SynthRequest): Promise<SynthResult>;
   runLint(buffers: BufferInput[]): Promise<LintResult>;
+  runVeribleLint(buffers: BufferInput[]): Promise<LintResult>;
+  formatVerible(req: VeribleFormatRequest): Promise<VeribleFormatResult>;
   extractPorts(req: {
     buffers: BufferInput[];
     top: string;

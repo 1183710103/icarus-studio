@@ -4,7 +4,7 @@
 [GitHub Releases 离线发行包](https://github.com/1183710103/icarus-studio/releases)
 
 基于 Icarus Verilog 与 Yosys 的离线 Verilog-2001/2005 仿真与网表分析桌面 IDE（Electron）。
-本项目建立在多个优秀开源项目之上，**特别感谢 Verilog-IDE、Icarus Verilog、Yosys、ABC、slang、OSS CAD Suite 等项目的作者与贡献者**；详细说明见 [致谢与借鉴项目](#致谢与借鉴项目)。
+本项目建立在多个优秀开源项目之上，**特别感谢 Verilog-IDE、Icarus Verilog、Yosys、ABC、slang、Verible、OSS CAD Suite 等项目的作者与贡献者**；详细说明见 [致谢与借鉴项目](#致谢与借鉴项目)。
 
 当前已完成 **M0 技术验证**、**M1 核心工作台**、**M2 Yosys 综合 / 网表原理图**、**M3 无 TB 激励 / 导出 TB**、**M4 语言服务 / slang 实时检查** 与 **离线发行打包**：
 
@@ -78,10 +78,25 @@
     说明占位、子模块实例），在可编辑预览文本框中复制、通过保存对话框导出或确认后写入项目 `docs/modules.md`；
     编辑器右键「插入模块头注释」在模块声明前插入根据端口/参数/实例生成的 Verilog 块注释头（自动转义 `*/` 与 `/*`、
     折叠换行），并标记文件未保存。纯生成与安全转义位于 `src/app/module-docs.ts`。
-- **双轨诊断**：Icarus Verilog 编译诊断 + slang lint（复用参考项目 250+ 规则中文释义），
-  问题面板带来源标签（`iverilog` / `yosys` / `slang`），编辑器标记与源码跳转；保存时自动检查。
+- **多轨诊断**：Icarus Verilog 编译诊断 + slang lint（复用参考项目 250+ 规则中文释义）+ 可选 Verible 风格检查，
+  问题面板带来源标签（`iverilog` / `yosys` / `slang` / `verible`），编辑器标记与源码跳转；保存时自动检查。
   项目设置中可切换 slang 检查模式（完整层次展开 / 快速 `--lint-only`）、严格程度（默认/严格/全部）
   与额外 slang 参数（经规则白名单校验）。
+- **Verible 风格检查与格式化**：离线发行包内置官方 Verible `v0.0-4318-g18044dc8`（Apache-2.0）的
+  `verible-verilog-lint` 与 `verible-verilog-format` 官方二进制（Linux x86_64 为静态链接；Windows x64 需系统 VC++ 运行库）。
+  - **风格检查**：随编译检查/保存自动运行，使用含未保存编辑内容的临时覆盖目录，诊断映射为项目相对路径并带
+    `verible` 来源标签；项目设置可开关、选择规则集（`default` / `all` / `none`）、指定项目内规则文件
+    （`--rules_config=<file>`，经 `safeResolve` 路径校验）与额外 lint 参数（白名单校验、不经过 shell）。
+    Verible 未安装时在控制台记录一次性中文提示并跳过，不阻塞编译与仿真。
+  - **格式化**：命令面板「使用 Verible 格式化当前文件」/「格式化选区（Verible）」、编辑器右键
+    「格式化文档（Verible）」、快捷键 `Shift+Alt+F`；选区命令按所选行范围调用 Verible `--lines` 仅格式化选中行。
+    结果作为单次可撤销的 Monaco 编辑应用，尽量保留光标/选区位置并自动标记文件未保存；语法/语法错误、
+    参数非法或工具缺失时显示中文提示。项目设置可配置格式化参数（如 `--column_limit=100`，
+    同样经白名单校验）。
+  - **工具链检测顺序**：`IVSTUDIO_VERIBLE_FORMAT` / `IVSTUDIO_VERIBLE_LINT`（直接指定二进制）或
+    `IVSTUDIO_VERIBLE_DIR` → 开发目录 `vendor/verible/bin` → 发行包 `resources/toolchain/verible/bin` →
+    `resources/toolchain/bin` → `PATH`。许可证、来源与 SHA-256 校验值见 `vendor/verible/` 与
+    `THIRD_PARTY_NOTICES.md`。
 - **TB 仿真（Icarus Verilog）**：一键编译运行顶层 testbench、控制台输出、交互式标准输入；
   自动生成 VCD 探针模块（无需手写 `$dumpvars`），也支持 testbench 自己的 `$dumpfile/$dumpvars`；
   当 testbench 没有写 `$dumpvars` 时完全无需改动源码。
@@ -227,17 +242,18 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/app/` | 当前应用源码（主进程、preload、渲染进程、波形、VCD 解析与解析 Worker/增量协议、项目与编译、综合脚本/运行、网表视图控制器、反向交叉探测/坐标与缩放纯函数、端口提取、激励模型与 TB 生成、语言索引与索引 Worker、slang lint、命令面板模糊匹配/快速打开、导航历史、模块实例生成、Verilog 折叠范围纯函数、FSM 状态机提取与状态图布局 `fsm.ts`/`fsm-view.ts`、检查与断言总览解析/扫描、模块文档与头注释生成纯函数） |
+| `src/app/` | 当前应用源码（主进程、preload、渲染进程、波形、VCD 解析与解析 Worker/增量协议、项目与编译、综合脚本/运行、网表视图控制器、反向交叉探测/坐标与缩放纯函数、端口提取、激励模型与 TB 生成、语言索引与索引 Worker、slang lint、Verible 风格检查与格式化 `verible.ts`、命令面板模糊匹配/快速打开、导航历史、模块实例生成、Verilog 折叠范围纯函数、FSM 状态机提取与状态图布局 `fsm.ts`/`fsm-view.ts`、检查与断言总览解析/扫描、模块文档与头注释生成纯函数） |
 | `src/ivdbg-client.ts` | 补丁版 `vvp` 调试服务器的 Node 客户端 |
 | `src/icarus-vcd.ts` | 自动 VCD 探针模块生成 |
 | `src/*.ts`（其余） | 从参考项目移植并继续使用的网表/QIS/原理图/布线/lint 数据等模块，以及新增纯模块 `netlist-palette.ts`（配色预设与规范化）、`memory-image.ts`（存储器文本映像解析/导出/存款校验）；参考项目旧界面与未使用文件已清理 |
 | `vendor/iverilog/` | Icarus Verilog v13_0 源码压缩包、IDE 调试补丁、构建脚本 |
+| `vendor/verible/` | 固定版本 Verible v0.0-4318-g18044dc8 的 Apache-2.0 许可证与来源/校验说明（二进制由 CI 下载或本地提取，不入库） |
 | `test/app-suite.ts` | VCD 解析/格式化（含 sdec/ASCII 进制）、波形仿真路径→源码声明解析器、VCD Worker 增量协议与分块等价性/同步回退续接、参考 VCD 对比与差异区间导航/全同名选择、波形信号组元数据/行重排/区间统计纯函数、项目搜索/替换（含跨行正则与替换预览）、Icarus 诊断解析、项目模型与配色配置规范化、目录/文件路径移动删除、自动保存存储迁移、项目模板与安全创建、QIS 波形缩放/平移纯函数、大网表阈值策略、模块层级树、FSM 状态机提取（参数化状态名、进制编码、if/else、通配 casez、多状态机、不完整代码容错）与状态图 SVG 布局、探针生成、激励时间吸附/暂停仿真值计算、命令面板模糊匹配/快速打开排序、导航历史栈、模块实例签名与生成、Verilog 折叠范围纯函数、检查与断言总览容忍解析/筛选/目录扫描（含损坏文件与空目录）、模块 Markdown 文档与注释头生成/转义单元测试 |
 | `test/ivdbg-suite.ts` | 调试协议端到端测试（断点、单步/步过/步入/跳出、调用栈源码位置、单行循环与多语句行精度、观察点、时钟沿步进、暂停、读写信号、`$stop`、自动 VCD） |
 | `test/session-suite.ts` | 主进程仿真会话集成测试（编译、断点映射、条件断点/日志点、观察点及条件自动继续、时钟周期步进、调用栈位置、信号、VCD、错误诊断、未保存覆盖、自动 VCD 选择） |
 | `test/synthesis-suite.ts` | Yosys 脚本/诊断/统计/运行测试（含 QIS 可读性与门级/LUT4 模板） |
 | `test/stimulus-suite.ts` | 无 TB 激励模型、序列激励与生成 TB 循环、图形化时间线吸附/拖拽/插入/碰撞纯函数、暂停仿真值（时钟/时间线/序列/随机）与信号名解析、输出期望值/多时间检查点/断言解析与校验、SVG 时间线/序列预览、随机激励确定性、生成 TB 与独立运行、参数覆盖端口提取、批量回归（含检查点与断言失败/缺失、失败筛选重跑与耗时）与 SimSession 集成测试 |
-| `test/language-suite.ts` | Verilog-2005 项目符号索引（include 感知宏预处理与环保护、宏定义/条件、generate-if 常量裁剪、函数/任务与命名块作用域、索引序列化）与 slang lint 中文诊断测试 |
+| `test/language-suite.ts` | Verilog-2005 项目符号索引（include 感知宏预处理与环保护、宏定义/条件、generate-if 常量裁剪、函数/任务与命名块作用域、索引序列化）、slang lint 中文诊断测试，以及 Verible 参数校验/输出解析/缺失与禁用场景/真实二进制定位格式化与风格检查集成测试（工具缺失时跳过集成） |
 | `test/suite.ts` | 参考项目原有网表/原理图/QIS 测试，以及存储器映像解析/导出/只读与错误校验、反向交叉探测映射纯函数测试 |
 | `scripts/` | 构建、测试、性能基准、离线打包脚本（`build.mjs`、`test-*.mjs`、`bench.mjs`、`package.mjs`） |
 | `docs/` | 架构决策与阶段报告 |
@@ -248,6 +264,8 @@
 - 构建补丁版 Icarus Verilog 需要：C/C++ 编译器、make、flex、bison、gperf
   （仅构建时需要；发行包运行时不需要）
 - 参考项目单元测试与 M2 综合测试需要 Yosys（`yosys` 在 PATH 或 `IVSTUDIO_YOSYS`），参考项目单元测试另需要 `slang`
+- 可选：Verible 官方固定版本（`v0.0-4318-g18044dc8`，解压到 `/tmp/opencode/verible`、`vendor/verible` 或设置
+  `IVSTUDIO_VERIBLE_DIR`）用于本地风格检查/格式化与集成测试；未安装时相关集成测试自动跳过
 - Windows 构建补丁版 Icarus 需要 MSYS2 MinGW64（`gcc`、`make`、`flex`、`bison`、`gperf`、`patch`），
   并由 GitHub Actions 自动完成
 
@@ -261,7 +279,7 @@ npm run test:ivdbg    # 调试服务器端到端测试
 npm run test:session  # 仿真会话集成测试
 npm run test:synthesis # Yosys 综合脚本、统计与运行测试（需要 yosys）
 npm run test:stimulus  # 无 TB 激励、序列/断言/图形化时间线纯函数、生成/导出 TB、期望值/检查点/断言比较、随机/预览、参数端口提取与集成测试
-npm run test:language  # 项目符号索引 / 语言服务数据与 slang lint 测试（需要 slang）
+npm run test:language  # 项目符号索引 / 语言服务数据、slang lint 与 Verible 检查/格式化测试（slang/Verible 缺失时跳过对应集成）
 npm run test:all      # 依次运行以上全部测试
 npm run bench         # 纯 Node 性能基准（VCD 解析/参考对比/项目搜索/索引，约 1 秒，仅供观察，不设严格阈值）
 npm run build         # esbuild 打包到 dist/
@@ -303,6 +321,9 @@ GitHub Release。详见 [`docs/packaging.md`](docs/packaging.md)。
 
 - `vendor/iverilog/out`（先运行 `npm run ivdbg:build`）；
 - 一份 OSS CAD Suite（默认 `/opt/oss-cad-suite`，或用 `--toolchain` / `IVSTUDIO_OSS_CAD_SUITE` 指定）；
+- 官方 Verible `v0.0-4318-g18044dc8` 发行包解压目录（默认检查 `vendor/verible` 与 `/tmp/opencode/verible`，
+  或用 `--verible-dir` / `IVSTUDIO_VERIBLE_DIR` 指定；需包含 `verible-verilog-format` 与
+  `verible-verilog-lint`，打包只复制这两个二进制、许可证与来源说明）；
 - 本地 Electron 压缩包（`runtime/electron-v<版本>-<平台>-x64.zip`、`~/.cache/electron` 缓存，
   或通过 `--electron-zip` 指定；不会自动下载）。
 
@@ -310,11 +331,11 @@ GitHub Release。详见 [`docs/packaging.md`](docs/packaging.md)。
 npm run package:dir    # 只生成 release/Icarus-Studio-<版本>-<平台>-x64 目录
 npm run package        # 生成目录 + tar.gz（Linux）/ zip（Windows）+ .sha256
 # 或直接指定选项：
-node scripts/package.mjs --platform linux --toolchain /opt/oss-cad-suite --electron-zip /path/to/electron.zip
+node scripts/package.mjs --platform linux --toolchain /opt/oss-cad-suite --verible-dir /tmp/opencode/verible --electron-zip /path/to/electron.zip
 ```
 
 Linux x64 发行目录约 494 MB、`.tar.gz` 约 187 MB（含 Electron、补丁版 Icarus、Yosys/ABC/slang
-运行库子集、Icarus/Yosys 源码与许可证）。打包产物保存在 `release/`（已 git 忽略）。
+运行库子集、Icarus/Yosys 源码与许可证；另含 Verible 格式化/风格检查二进制与许可证/来源说明）。打包产物保存在 `release/`（已 git 忽略）。
 已验证在清空工具链环境变量且 `PATH=/usr/bin:/bin` 时，发行包内的补丁版 Icarus、Yosys/ABC、slang
 可完成编译检查、综合、LUT4/ABC 映射、仿真与激励端口提取。Windows x64 由 GitHub Actions 在
 `windows-latest` 上使用 MSYS2 MinGW64 构建补丁版 Icarus、打包并执行打包后工具链冒烟测试。
@@ -351,6 +372,12 @@ Linux x64 发行目录约 494 MB、`.tar.gz` 约 187 MB（含 Electron、补丁�
   - 作为严格 Verilog 语法/语义检查（lint）与诊断后端，并复用参考项目的中文诊断规则映射；
     感谢 **Michael Popoloski** 与 slang 贡献者。
 
+- **[Verible](https://github.com/chipsalliance/verible)**（Apache-2.0）
+  - 使用官方固定版本 `v0.0-4318-g18044dc8` 的 `verible-verilog-format` 与 `verible-verilog-lint` 二进制，
+    作为 Verilog 风格检查与代码格式化后端；离线发行包仅在 `resources/toolchain/verible/` 中附带这两个二进制
+    及许可证/来源说明（见 `vendor/verible/` 与 `THIRD_PARTY_NOTICES.md`），未修改二进制本身。
+    感谢 **Chips Alliance** 与 Verible 贡献者。
+
 - **[OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build)**（YosysHQ 维护的开源 EDA 工具集合）
   - 离线发行包中的 Yosys、ABC（`yosys-abc`）、slang 二进制、共享库闭包、`share/yosys` 数据与许可证取自
     该工具集发布包（仅保留必要子集）；感谢 YosysHQ 以及其中所有上游项目的作者。
@@ -373,4 +400,4 @@ Linux x64 发行目录约 494 MB、`.tar.gz` 约 187 MB（含 Electron、补丁�
 
 本项目以 **GPL-3.0-or-later** 发布（见 `LICENSE`）。参考项目 Verilog-IDE 代码为 MIT 许可（见
 `LICENSE.Verilog-IDE-MIT`），其 MIT 许可与 GPL-3.0-or-later 兼容；Icarus Verilog 补丁与源码遵循
-GPL-2.0-or-later；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+GPL-2.0-or-later；Verible 二进制为 Apache-2.0 许可；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

@@ -3,7 +3,7 @@
  * VCD parser/formatting, Icarus diagnostic parser, project model helpers.
  */
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -71,6 +71,7 @@ import {
   checksOverviewCounts, filterStimulusSummaries, summarizeStimulusReadResults, summarizeStimulusText,
 } from '../src/app/checks-overview';
 import { listStimulusChecks } from '../src/app/checks-files';
+import { resolveToolchain } from '../src/app/toolchain';
 import {
   collectModuleDoc, generateModuleHeaderComment, insertCommentBeforeLine, rangeWidthFromText,
   renderModuleMarkdown, renderProjectMarkdown,
@@ -2072,6 +2073,107 @@ endmodule
     );
     const crlf = 'module x;\r\nendmodule\r\n';
     assert.equal(insertCommentBeforeLine(crlf, 1, '/* a */'), '/* a */\r\nmodule x;\r\nendmodule\r\n');
+  });
+
+  await test('project config: Verible style lint and formatter settings normalize/migrate', async () => {
+    const defaults = normalizeConfig({}, 'fallback');
+    assert.deepEqual(defaults.styleLint, { enabled: true, preset: 'default', rulesFile: '', args: '' });
+    assert.deepEqual(defaults.formatter, { args: '' });
+    assert.deepEqual(defaultConfig('x').styleLint, { enabled: true, preset: 'default', rulesFile: '', args: '' });
+    assert.deepEqual(defaultConfig('x').formatter, { args: '' });
+
+    const normalized = normalizeConfig({
+      styleLint: { enabled: false, preset: 'bogus', rulesFile: ' ./.rules.verible_lint ', args: ' --rules=+signal-name-style ' },
+      formatter: { args: ' --column_limit=120 ' },
+    }, 'fallback');
+    assert.deepEqual(normalized.styleLint, {
+      enabled: false, preset: 'default', rulesFile: '.rules.verible_lint', args: '--rules=+signal-name-style',
+    });
+    assert.deepEqual(normalized.formatter, { args: '--column_limit=120' });
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-verible-config-'));
+    try {
+      await writeFile(path.join(dir, 'rtl.v'), 'module rtl; endmodule\n');
+      await writeFile(path.join(dir, 'ivstudio.json'), JSON.stringify({
+        name: 'legacy', standard: '2005', top: 'rtl', lint: { mode: 'full', preset: 'strict', extra: '' },
+      }));
+      const legacy = await loadProject(dir);
+      assert.deepEqual(legacy.config.styleLint, { enabled: true, preset: 'default', rulesFile: '', args: '' });
+      assert.deepEqual(legacy.config.formatter, { args: '' });
+      const saved = await saveProjectConfig(dir, {
+        ...legacy.config,
+        styleLint: { enabled: true, preset: 'all', rulesFile: './verible.rules', args: '--ruleset=all' },
+        formatter: { args: '--indentation_spaces=4' },
+      }, legacy.verilogFiles, legacy.modules);
+      assert.deepEqual(saved.config.styleLint, {
+        enabled: true, preset: 'all', rulesFile: 'verible.rules', args: '--ruleset=all',
+      });
+      assert.deepEqual(saved.config.formatter, { args: '--indentation_spaces=4' });
+      const raw = JSON.parse(await readFile(path.join(dir, 'ivstudio.json'), 'utf8'));
+      assert.equal(raw.styleLint.preset, 'all');
+      assert.equal(raw.formatter.args, '--indentation_spaces=4');
+      const reloaded = await loadProject(dir);
+      assert.deepEqual(reloaded.config.styleLint, saved.config.styleLint);
+      assert.deepEqual(reloaded.config.formatter, saved.config.formatter);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('toolchain: resolves Verible binaries from bundled/resources/env and PATH-style overrides', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-toolchain-'));
+    const suffix = process.platform === 'win32' ? '.exe' : '';
+    const keys = ['IVSTUDIO_VERIBLE_DIR', 'IVSTUDIO_VERIBLE_FORMAT', 'IVSTUDIO_VERIBLE_LINT'] as const;
+    const saved: Partial<Record<typeof keys[number], string>> = {};
+    for (const key of keys) {
+      if (process.env[key] !== undefined) saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    const makeExecutable = async (file: string) => {
+      await writeFile(file, '');
+      if (process.platform !== 'win32') await chmod(file, 0o755);
+    };
+    try {
+      const appRoot = path.join(dir, 'app');
+      const vendorBin = path.join(appRoot, 'vendor/verible/bin');
+      await mkdir(vendorBin, { recursive: true });
+      await makeExecutable(path.join(vendorBin, `verible-verilog-format${suffix}`));
+      await makeExecutable(path.join(vendorBin, `verible-verilog-lint${suffix}`));
+      const dev = resolveToolchain(appRoot, undefined);
+      assert.equal(dev.veribleFormat, path.join(vendorBin, `verible-verilog-format${suffix}`));
+      assert.equal(dev.veribleLint, path.join(vendorBin, `verible-verilog-lint${suffix}`));
+
+      const resources = path.join(dir, 'resources');
+      const resourceBin = path.join(resources, 'toolchain/verible/bin');
+      await mkdir(resourceBin, { recursive: true });
+      await makeExecutable(path.join(resourceBin, `verible-verilog-format${suffix}`));
+      await makeExecutable(path.join(resourceBin, `verible-verilog-lint${suffix}`));
+      const packaged = resolveToolchain(path.join(dir, 'empty-app'), resources);
+      assert.equal(packaged.veribleFormat, path.join(resourceBin, `verible-verilog-format${suffix}`));
+      assert.equal(packaged.veribleLint, path.join(resourceBin, `verible-verilog-lint${suffix}`));
+
+      const envDir = path.join(dir, 'env-verible');
+      const envBin = path.join(envDir, 'bin');
+      await mkdir(envBin, { recursive: true });
+      await makeExecutable(path.join(envBin, `verible-verilog-format${suffix}`));
+      await makeExecutable(path.join(envBin, `verible-verilog-lint${suffix}`));
+      process.env.IVSTUDIO_VERIBLE_DIR = envDir;
+      const envResolved = resolveToolchain(path.join(dir, 'empty-app'), resources);
+      assert.equal(envResolved.veribleFormat, path.join(envBin, `verible-verilog-format${suffix}`));
+      assert.equal(envResolved.veribleLint, path.join(envBin, `verible-verilog-lint${suffix}`));
+
+      const customFormat = path.join(dir, `custom-format${suffix}`);
+      await makeExecutable(customFormat);
+      process.env.IVSTUDIO_VERIBLE_FORMAT = customFormat;
+      const explicit = resolveToolchain(path.join(dir, 'empty-app'), resources);
+      assert.equal(explicit.veribleFormat, customFormat);
+    } finally {
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key]!;
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

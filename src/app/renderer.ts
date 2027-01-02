@@ -389,6 +389,8 @@ let currentStop: StopInfo | null = null;
 let synthBusy = false;
 let synthDiagnostics: Diagnostic[] = [];
 let lintDiagnostics: Diagnostic[] = [];
+let veribleNoticeShown = '';
+let veribleFormatBusy = false;
 let viewMode: 'code' | 'netlist' = 'code';
 let netlistController: NetlistController | null = null;
 let synthScriptDirty = false;
@@ -514,18 +516,21 @@ function renderToolchainInfo(): void {
   const info = $('status-toolchain');
   if (!appInfo) return;
   const tc = appInfo.toolchain;
+  const veribleLine = tc.veribleFormat || tc.veribleLint
+    ? `Verible: ${tc.veribleFormat || '未找到格式化工具'} / ${tc.veribleLint || '未找到样式检查工具'}`
+    : 'Verible: 未找到（可配置 IVSTUDIO_VERIBLE_DIR，或使用包含 Verible 的离线发行包）';
   if (!tc.iverilog || tc.source === 'missing') {
     info.textContent = '工具链：未找到 Icarus Verilog（请先构建 vendor/iverilog）';
     info.className = 'status-item bad';
-    info.title = '运行 npm run ivdbg:build 构建补丁版 Icarus Verilog';
+    info.title = `运行 npm run ivdbg:build 构建补丁版 Icarus Verilog\n${veribleLine}`;
   } else if (!tc.patched) {
     info.textContent = '工具链：系统 Icarus Verilog（未打调试补丁）';
     info.className = 'status-item bad';
-    info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}\n可执行编译检查，但仿真需要带 -d 调试服务器的补丁版 vvp。`;
+    info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}\n可执行编译检查，但仿真需要带 -d 调试服务器的补丁版 vvp。\n${veribleLine}`;
   } else {
     info.textContent = tc.source === 'bundled' ? '工具链：随附补丁版 Icarus Verilog' : '工具链：系统 Icarus Verilog（含调试补丁）';
     info.className = 'status-item ok';
-    info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}`;
+    info.title = `iverilog: ${tc.iverilog}\nvvp: ${tc.vvp}\n${veribleLine}`;
   }
 }
 
@@ -1224,10 +1229,12 @@ async function runCheck(notify = false): Promise<void> {
   const buffers = collectBuffers();
   let res;
   let lint;
+  let verible;
   try {
-    [res, lint] = await Promise.all([
+    [res, lint, verible] = await Promise.all([
       api.check(buffers),
       api.runLint(buffers).catch(error => ({ ok: false, diagnostics: [], log: '', error: errorText(error) })),
+      api.runVeribleLint(buffers).catch(error => ({ ok: false, diagnostics: [], log: '', error: errorText(error) })),
     ]);
   } catch (error) {
     if (notify) showToast(`编译检查失败：${errorText(error)}`, 'error');
@@ -1235,7 +1242,15 @@ async function runCheck(notify = false): Promise<void> {
   }
   if (seq !== checkSeq) return;
   diagnostics = res.diagnostics;
-  lintDiagnostics = lint.diagnostics ?? [];
+  lintDiagnostics = [...(lint.diagnostics ?? []), ...(verible?.diagnostics ?? [])];
+  if (verible?.error) {
+    const message = verible.error;
+    if (veribleNoticeShown !== message) {
+      veribleNoticeShown = message;
+      appendConsole(`[Verible] ${message}\n`, 'sys');
+    }
+    if (notify) showToast(message, /未找到 Verible/.test(message) ? 'info' : 'error');
+  }
   if (lint.error && notify) showToast(lint.error, 'error');
   applyDiagnostics();
   if (!res.ok && !res.diagnostics.length && res.log) {
@@ -1249,6 +1264,84 @@ async function runCheck(notify = false): Promise<void> {
     if (errors) showToast(`检查发现 ${errors} 个错误，${warnings} 个警告`, 'error');
     else if (warnings) showToast(`检查完成：${warnings} 条警告`, 'info');
     else showToast('编译检查通过', 'success');
+  }
+}
+
+async function formatActiveWithVerible(selectionOnly: boolean): Promise<void> {
+  if (!activePath) {
+    showToast('请先打开一个 Verilog 文件', 'info');
+    return;
+  }
+  const doc = docs.get(activePath);
+  if (!doc || !editor || editor.getModel() !== doc.model) {
+    showToast('请先打开一个 Verilog 文件', 'info');
+    return;
+  }
+  if (veribleFormatBusy) return;
+  const savedSel = editor.getSelection();
+  const savedPos = editor.getPosition();
+  let lineRange: { start: number; end: number } | undefined;
+  if (selectionOnly) {
+    if (!savedSel || savedSel.isEmpty()) {
+      showToast('请先选择要格式化的代码', 'info');
+      return;
+    }
+    const start = savedSel.startLineNumber;
+    let end = savedSel.endLineNumber;
+    if (savedSel.endColumn === 1 && end > start) end -= 1;
+    lineRange = { start, end: Math.max(start, end) };
+  }
+  const before = doc.model.getValue();
+  if (!before.trim()) {
+    showToast('当前文件为空，无需格式化', 'info');
+    return;
+  }
+  veribleFormatBusy = true;
+  try {
+    const result = await api.formatVerible({
+      text: before,
+      file: doc.relPath,
+      ...(lineRange ? { lineRange } : {}),
+    });
+    if (!result.ok || typeof result.text !== 'string') {
+      showToast(result.error || 'Verible 格式化失败', 'error');
+      return;
+    }
+    if (editor.getModel() !== doc.model) return;
+    if (doc.model.getValue() !== before) {
+      showToast('文件在格式化期间已修改，未应用格式化结果', 'error');
+      return;
+    }
+    const formatted = result.text;
+    if (formatted === before) {
+      showToast('文件已符合 Verible 格式，无需更改', 'info');
+      return;
+    }
+    editor.pushUndoStop();
+    editor.executeEdits('verible-format', [{
+      range: doc.model.getFullModelRange(),
+      text: formatted,
+      forceMoveMarkers: true,
+    }]);
+    editor.pushUndoStop();
+    const clampPosition = (line: number, column: number) => {
+      const lineNumber = clamp(line, 1, doc.model.getLineCount());
+      return { lineNumber, column: clamp(column, 1, doc.model.getLineMaxColumn(lineNumber)) };
+    };
+    if (savedSel) {
+      const start = clampPosition(savedSel.selectionStartLineNumber, savedSel.selectionStartColumn);
+      const end = clampPosition(savedSel.endLineNumber, savedSel.endColumn);
+      editor.setSelection(new monaco.Selection(start.lineNumber, start.column, end.lineNumber, end.column));
+    } else if (savedPos) {
+      const pos = clampPosition(savedPos.lineNumber, savedPos.column);
+      editor.setPosition(pos);
+    }
+    editor.focus();
+    showToast(selectionOnly ? '已使用 Verible 格式化选区' : '已使用 Verible 格式化当前文件', 'success');
+  } catch (error) {
+    showToast(`Verible 格式化失败：${errorText(error)}`, 'error');
+  } finally {
+    veribleFormatBusy = false;
   }
 }
 
@@ -2376,6 +2469,8 @@ function applyProject(next: ProjectData): void {
   synthBusy = false;
   synthDiagnostics = [];
   lintDiagnostics = [];
+  veribleNoticeShown = '';
+  veribleFormatBusy = false;
   netlistController?.clear();
   netlistController?.setPalette(next.config.netlistPalette);
   if (indexTimer) { clearTimeout(indexTimer); indexTimer = undefined; }
@@ -2531,6 +2626,12 @@ function openSettingsDialog(): void {
   $select('set-lint-mode').value = config.lint.mode;
   $select('set-lint-preset').value = config.lint.preset;
   $input('set-lint-extra').value = config.lint.extra;
+  const styleLint = config.styleLint ?? { enabled: true, preset: 'default', rulesFile: '', args: '' };
+  $input('set-stylelint-enabled').checked = styleLint.enabled !== false;
+  $select('set-stylelint-preset').value = styleLint.preset;
+  $input('set-stylelint-rules').value = styleLint.rulesFile;
+  $input('set-stylelint-args').value = styleLint.args;
+  $input('set-format-args').value = config.formatter?.args ?? '';
   const datalist = $('module-list');
   datalist.innerHTML = '';
   for (const moduleName of project.modules) {
@@ -2561,6 +2662,16 @@ async function saveSettingsDialog(event: Event): Promise<void> {
       preset: $select('set-lint-preset').value === 'default' ? 'default'
         : $select('set-lint-preset').value === 'all' ? 'all' : 'strict',
       extra: $input('set-lint-extra').value.trim(),
+    },
+    styleLint: {
+      enabled: $input('set-stylelint-enabled').checked,
+      preset: $select('set-stylelint-preset').value === 'all' ? 'all'
+        : $select('set-stylelint-preset').value === 'none' ? 'none' : 'default',
+      rulesFile: $input('set-stylelint-rules').value.trim().replace(/\\/g, '/').replace(/^\.\//, ''),
+      args: $input('set-stylelint-args').value.trim(),
+    },
+    formatter: {
+      args: $input('set-format-args').value.trim(),
     },
     debug: project.config.debug,
     netlistPalette: project.config.netlistPalette,
@@ -4203,6 +4314,16 @@ function workbenchCommands(): PaletteCommand[] {
       keywords: ['module', 'instance', 'instantiate', 'insert module'], run: openModuleInstanceDialog,
     },
     {
+      id: 'verible-format-document', title: '使用 Verible 格式化当前文件', category: '编辑',
+      shortcut: 'Shift+Alt+F', keywords: ['format', 'formatter', 'verible', '格式化'],
+      run: () => { void formatActiveWithVerible(false); },
+    },
+    {
+      id: 'verible-format-selection', title: '格式化选区（Verible）', category: '编辑',
+      keywords: ['format', 'selection', 'verible', '格式化', '选区'],
+      run: () => { void formatActiveWithVerible(true); },
+    },
+    {
       id: 'docs-copy-current-module', title: '复制当前模块文档(Markdown)', category: '文档',
       keywords: ['docs', 'documentation', 'markdown', 'module', '文档', '模块'],
       run: () => { void copyCurrentModuleDocumentation(); },
@@ -5434,6 +5555,14 @@ function bindEditor(): void {
   bpDecorations = editor.createDecorationsCollection();
   execDecorations = editor.createDecorationsCollection();
   editor.addAction({
+    id: 'ivstudio.veribleFormatDocument',
+    label: '格式化文档（Verible）',
+    contextMenuGroupId: 'navigation',
+    contextMenuOrder: 1.35,
+    precondition: 'editorTextFocus',
+    run: () => { void formatActiveWithVerible(false); },
+  });
+  editor.addAction({
     id: 'ivstudio.locateSourceInNetlist',
     label: '在网表中定位当前源码',
     contextMenuGroupId: 'navigation',
@@ -5483,6 +5612,13 @@ function bindKeyboard(): void {
     if (target?.closest?.('dialog[open]')) return;
     const ctrl = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
+    if (!ctrl && event.shiftKey && event.altKey && key === 'f') {
+      if (!activePath) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) void formatActiveWithVerible(false);
+      return;
+    }
     if (event.key === 'F1' && !ctrl && !event.shiftKey && !event.altKey) {
       event.preventDefault();
       event.stopPropagation();

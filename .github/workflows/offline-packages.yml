@@ -13,6 +13,10 @@ env:
   # Pinned OSS CAD Suite release (Yosys / ABC / slang).
   OSS_CAD_SUITE_VERSION: '2027-01-01'
   OSS_CAD_SUITE_DATE: '20270101'
+  # Pinned official Verible release (formatter + style linter, Apache-2.0).
+  VERIBLE_VERSION: 'v0.0-4318-g18044dc8'
+  VERIBLE_LINUX_SHA256: 'b8a949679a10ee2f469c2966e251ff9e39c738938897691e92cbdedc89f7e88d'
+  VERIBLE_WINDOWS_SHA256: '6fcb359b9bfde0c2c0a4ccc5e13a4eb0529cc7aecba70face15f87c16a10e812'
   # The Electron binary is downloaded as a ZIP for packaging, not by npm.
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
 
@@ -45,15 +49,23 @@ jobs:
           npm run typecheck
           npm run build
 
-      - name: Download OSS CAD Suite and Electron ZIP
+      - name: Download OSS CAD Suite, Verible and Electron ZIP
         run: |
-          mkdir -p runtime tools
+          mkdir -p runtime tools/verible
           curl -fsSL --retry 3 --retry-all-errors \
             -o runtime/oss-cad-suite-linux.tgz \
             "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_VERSION}/oss-cad-suite-linux-x64-${OSS_CAD_SUITE_DATE}.tgz"
           tar -xzf runtime/oss-cad-suite-linux.tgz -C tools
           test -x tools/oss-cad-suite/bin/yosys
           test -x tools/oss-cad-suite/bin/slang
+          curl -fsSL --retry 3 --retry-all-errors \
+            -o runtime/verible-linux.tar.gz \
+            "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-linux-static-x86_64.tar.gz"
+          echo "${VERIBLE_LINUX_SHA256}  runtime/verible-linux.tar.gz" | sha256sum -c -
+          tar -xzf runtime/verible-linux.tar.gz -C tools/verible --strip-components=1
+          test -x tools/verible/bin/verible-verilog-format
+          test -x tools/verible/bin/verible-verilog-lint
+          tools/verible/bin/verible-verilog-format --version | grep -F "${VERIBLE_VERSION}"
           ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
           curl -fsSL --retry 3 --retry-all-errors \
             -o "runtime/electron-v${ELECTRON_VERSION}-linux-x64.zip" \
@@ -62,6 +74,7 @@ jobs:
       - name: Run all tests with the downloaded toolchain
         run: |
           export PATH="$PWD/tools/oss-cad-suite/bin:$PATH"
+          export IVSTUDIO_VERIBLE_DIR="$PWD/tools/verible"
           npm run test:all
 
       - name: Create offline package
@@ -69,6 +82,7 @@ jobs:
           ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
           node scripts/package.mjs --platform linux \
             --toolchain tools/oss-cad-suite \
+            --verible-dir tools/verible \
             --electron-zip "runtime/electron-v${ELECTRON_VERSION}-linux-x64.zip"
           ls -lh release
 
@@ -85,6 +99,15 @@ jobs:
           env -i PATH=/usr/bin:/bin "$TC/iverilog/bin/vvp" -h 2>&1 | grep -F -- "-d port"
           env -i PATH=/usr/bin:/bin "$TC/bin/yosys" -V
           env -i PATH=/usr/bin:/bin "$TC/bin/slang" --version
+          test -x "$TC/verible/bin/verible-verilog-format"
+          test -x "$TC/verible/bin/verible-verilog-lint"
+          test -f "$TC/verible/LICENSE"
+          test -f "$TC/verible/NOTICE.md"
+          env -i PATH=/usr/bin:/bin "$TC/verible/bin/verible-verilog-format" --version | grep -F "v0.0-4318-g18044dc8"
+          env -i PATH=/usr/bin:/bin "$TC/verible/bin/verible-verilog-lint" --version | grep -F "v0.0-4318-g18044dc8"
+          FMT_OUT="$(printf 'module fmt_smoke(input wire clk,output reg [3:0] q);\nalways @(posedge clk) q<=q+1;\nendmodule\n' | \
+            env -i PATH=/usr/bin:/bin "$TC/verible/bin/verible-verilog-format" -)"
+          echo "$FMT_OUT" | grep -F -- "q <= q + 1"
           TMP="$(mktemp -d)"
           cat > "$TMP/tb.v" <<'VERILOG'
           `timescale 1ns/1ps
@@ -112,6 +135,18 @@ jobs:
           echo "$OUTPUT" | grep -F "SMOKE_OK 2"
           (cd "$TMP" && env -i PATH=/usr/bin:/bin HOME=/tmp "$TC_ABS/bin/yosys" -q -p "read_verilog design.v; synth -top top; write_json out.json")
           test -s "$TMP/out.json"
+          cat > "$TMP/lint_smoke.v" <<'VERILOG'
+          module lint_smoke;
+            wire BadName = 1'b0;
+          endmodule
+          VERILOG
+          set +e
+          LINT_OUT="$(cd "$TMP" && env -i PATH=/usr/bin:/bin "$TC_ABS/verible/bin/verible-verilog-lint" --rules=+signal-name-style lint_smoke.v 2>&1)"
+          LINT_RC=$?
+          set -e
+          echo "$LINT_OUT"
+          echo "$LINT_OUT" | grep -F "signal-name-style"
+          test "$LINT_RC" -eq 1
           rm -rf "$TMP"
 
       - name: Upload Linux artifacts
@@ -189,7 +224,7 @@ jobs:
           npm run typecheck
           npm run build
 
-      - name: Download OSS CAD Suite and Electron ZIP
+      - name: Download OSS CAD Suite, Verible and Electron ZIP
         run: |
           mkdir -p runtime tools
           curl -fsSL --retry 3 --retry-all-errors \
@@ -198,6 +233,17 @@ jobs:
           tar -xzf runtime/oss-cad-suite-win.tgz -C tools
           test -f tools/oss-cad-suite/bin/yosys.exe
           test -f tools/oss-cad-suite/bin/slang.exe
+          curl -fsSL --retry 3 --retry-all-errors \
+            -o runtime/verible-win64.zip \
+            "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-win64.zip"
+          echo "${VERIBLE_WINDOWS_SHA256}  runtime/verible-win64.zip" | sha256sum -c -
+          rm -rf tools/verible-extract tools/verible
+          mkdir -p tools/verible-extract tools/verible/bin
+          powershell -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'runtime/verible-win64.zip' -DestinationPath 'tools/verible-extract' -Force"
+          cp tools/verible-extract/verible-${VERIBLE_VERSION}-win64/verible-verilog-format.exe tools/verible/bin/
+          cp tools/verible-extract/verible-${VERIBLE_VERSION}-win64/verible-verilog-lint.exe tools/verible/bin/
+          test -f tools/verible/bin/verible-verilog-format.exe
+          test -f tools/verible/bin/verible-verilog-lint.exe
           ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
           curl -fsSL --retry 3 --retry-all-errors \
             -o "runtime/electron-v${ELECTRON_VERSION}-win32-x64.zip" \
@@ -208,6 +254,7 @@ jobs:
           ELECTRON_VERSION="$(node -p "require('./node_modules/electron/package.json').version")"
           node scripts/package.mjs --platform win32 \
             --toolchain tools/oss-cad-suite \
+            --verible-dir tools/verible \
             --electron-zip "runtime/electron-v${ELECTRON_VERSION}-win32-x64.zip"
           ls -lh release
 
@@ -225,6 +272,15 @@ jobs:
           "$TC/iverilog/bin/vvp.exe" -h 2>&1 | grep -F -- "-d port"
           "$TC/bin/yosys.exe" -V
           "$TC/bin/slang.exe" --version
+          test -f "$TC/verible/bin/verible-verilog-format.exe"
+          test -f "$TC/verible/bin/verible-verilog-lint.exe"
+          test -f "$TC/verible/LICENSE"
+          test -f "$TC/verible/NOTICE.md"
+          "$TC/verible/bin/verible-verilog-format.exe" --version | grep -F "v0.0-4318-g18044dc8"
+          "$TC/verible/bin/verible-verilog-lint.exe" --version | grep -F "v0.0-4318-g18044dc8"
+          FMT_OUT="$(printf 'module fmt_smoke(input wire clk,output reg [3:0] q);\nalways @(posedge clk) q<=q+1;\nendmodule\n' | \
+            "$TC/verible/bin/verible-verilog-format.exe" -)"
+          echo "$FMT_OUT" | grep -F -- "q <= q + 1"
           TMP="$(mktemp -d)"
           cat > "$TMP/tb.v" <<'VERILOG'
           `timescale 1ns/1ps
@@ -253,6 +309,18 @@ jobs:
           echo "$OUTPUT" | grep -F "SMOKE_OK 2"
           (cd "$TMP" && "$TC_ABS/bin/yosys.exe" -q -p "read_verilog design.v; synth -top top; write_json out.json")
           test -s "$TMP/out.json"
+          cat > "$TMP/lint_smoke.v" <<'VERILOG'
+          module lint_smoke;
+            wire BadName = 1'b0;
+          endmodule
+          VERILOG
+          set +e
+          LINT_OUT="$(cd "$TMP" && "$TC_ABS/verible/bin/verible-verilog-lint.exe" --rules=+signal-name-style lint_smoke.v 2>&1)"
+          LINT_RC=$?
+          set -e
+          echo "$LINT_OUT"
+          echo "$LINT_OUT" | grep -F "signal-name-style"
+          test "$LINT_RC" -eq 1
           rm -rf "$TMP"
 
       - name: Upload Windows artifacts

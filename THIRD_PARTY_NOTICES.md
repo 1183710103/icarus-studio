@@ -17,6 +17,25 @@
 - 许可：GPL-2.0-or-later（源码见 `vendor/iverilog/iverilog-13_0.tar.gz` 与 `vendor/iverilog/patches/`）
 - 使用方式：以补丁形式修改 `vvp`（调试服务器），源码随仓库提供；发行版将附对应源码与补丁。
 
+## Verible
+
+- 来源：https://github.com/chipsalliance/verible ，固定版本 `v0.0-4318-g18044dc8`（commit `18044dc8`）
+- 许可：Apache-2.0（完整原文见 `vendor/verible/LICENSE` 与发行包
+  `resources/toolchain/verible/LICENSE`；来源与校验说明见 `vendor/verible/NOTICE.md`
+  与发行包 `resources/toolchain/verible/NOTICE.md`）
+- 使用方式：主进程通过 `verible-verilog-format` 格式化 Verilog 源码、通过 `verible-verilog-lint`
+  做可选的风格检查（`src/app/verible.ts`，IPC `verible:lint` / `verible:format`）。离线发行包仅附带
+  官方发布的两个二进制（未修改），位于 `resources/toolchain/verible/bin/`；本地开发/测试可用
+  `IVSTUDIO_VERIBLE_DIR` 或解压到 `vendor/verible` / `/tmp/opencode/verible`。
+- 固定发布资产与 SHA-256：
+  - Linux x86_64：`verible-v0.0-4318-g18044dc8-linux-static-x86_64.tar.gz`
+    （`b8a949679a10ee2f469c2966e251ff9e39c738938897691e92cbdedc89f7e88d`）
+  - Windows x64：`verible-v0.0-4318-g18044dc8-win64.zip`
+    （`6fcb359b9bfde0c2c0a4ccc5e13a4eb0529cc7aecba70face15f87c16a10e812`）
+  - 源码：https://github.com/chipsalliance/verible/archive/refs/tags/v0.0-4318-g18044dc8.tar.gz
+- 说明：Windows 官方 ZIP 内的二进制依赖 Microsoft Visual C++ 2015–2022 Redistributable
+  （`MSVCP140.dll` / `VCRUNTIME140*.dll`，通常由系统或 VC++ 运行库提供），发行包保持官方文件原样未额外附带。
+
 ## 开发依赖（当前 `package.json`）
 
 | 组件 | 许可 | 用途 |
@@ -35,6 +54,9 @@
   Yosys / ABC / slang 可执行文件、所需共享库、`share/yosys` 数据与 Tcl 运行库，许可证文件位于
   发行包 `resources/toolchain/license/`。
 - **slang**（MIT 许可）：同上随发行包分发。
+- **Verible**（Apache-2.0 许可）：官方固定版本 `v0.0-4318-g18044dc8` 的
+  `verible-verilog-format` / `verible-verilog-lint`，随发行包位于
+  `resources/toolchain/verible/`（含 `bin/`、`LICENSE`、`NOTICE.md`）。
 - **补丁版 Icarus Verilog**（GPL-2.0-or-later）：发行包 `resources/toolchain/iverilog/`，
   对应源码压缩包、补丁与构建脚本随附在 `resources/source/iverilog/`。
 - **本项目源码**（GPL-3.0-or-later）：随附在 `resources/source/app/`，便于离线获取对应源码。

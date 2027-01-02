@@ -1,6 +1,6 @@
 # 架构与设计决策
 
-> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并、命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠、FSM 状态机视图、项目级检查/断言总览与自动模块文档。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并、命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠、FSM 状态机视图、项目级检查/断言总览与自动模块文档，以及 Verible 风格检查与格式化集成。项目名 `Icarus Studio` 为占位名。
 > 仓库：<https://github.com/1183710103/icarus-studio>
 
 ## 1. 产品定位与固定约束
@@ -50,7 +50,7 @@
    存储器文本映像导入导出（`memory-image.ts`）、大层级按需渲染占位与 QIS 阈值策略（`netlist-scale.ts`）、
    双向交叉探测（`cross-probe.ts`）、资源统计、中文单语、Verilog-2005 约束。
 8. **界面汉化与离线**：M1 清理参考项目的双语切换与 SystemVerilog 入口；打包时内置补丁版
-   Icarus、Yosys、slang 及数据文件，禁用 Electron 远程内容。
+   Icarus、Yosys、slang、Verible 及数据文件，禁用 Electron 远程内容。
 9. **FSM 状态机视图（新增，纯前端启发式）**：不引入额外解析依赖，`src/app/fsm.ts` 以自研容错词法/语句解析器
    从项目全部 Verilog 源（优先使用编辑器未保存模型）提取状态机：候选状态寄存器为时钟 always 块中赋值且位宽 > 1
    的 reg（要求用于 `case/casez/casex`、状态比较或存在多个常量/参数转移目标，算术计数器被排除）；解析
@@ -67,6 +67,24 @@
    目录扫描在 `src/app/checks-files.ts`；模块文档与 Verilog 头注释基于现有 `verilog-index.ts` 符号生成，
    纯函数位于 `src/app/module-docs.ts`，不调用外部工具且不联网。头注释生成对动态文本转义 `*/` 与 `/*` 并折叠换行，
    导出到项目 `docs/modules.md` 前要求用户确认。
+11. **Verible 风格检查与格式化**：新增主进程模块 `src/app/verible.ts`（IPC `verible:lint` /
+   `verible:format`），封装官方 Verible `v0.0-4318-g18044dc8` 的 `verible-verilog-lint` 与
+   `verible-verilog-format`：
+   - 参数解析不使用 shell（`spawn(..., { shell: false })`），额外参数按白名单校验并拒绝 shell 元字符与
+     危险选项（如 `--inplace`、`--flagfile`、`--rules_config` 不能通过额外参数绕过规则文件安全路径）；
+   - 风格检查复用 `createOverlay` 把未保存编辑覆盖到临时项目副本，支持内置规则集（default/all/none）或
+     项目内相对路径规则文件（`safeResolve` 后传 `--rules_config=<abs>`），解析
+     `path:line:col[-col]: message [Style: ...] [rule]` 与语法/词法错误输出为 `Diagnostic[]`
+     （`source: 'verible'`，映射回项目相对路径，规则违例为 warning、语法/词法错误为 error）；
+   - 格式化通过 stdin/stdout 调用 `verible-verilog-format`（`--failsafe_success=false`），支持全文件与
+     `--lines=start-end` 选区行范围、项目级格式化参数白名单校验；失败/超时/缺失工具返回中文错误；
+   - `ProjectConfig` 新增 `styleLint`（`enabled/preset/rulesFile/args`，旧配置自动补默认值）与 `formatter.args`，
+     项目设置对话框提供对应字段；渲染进程在编译检查/保存时并行运行 slang 与 Verible lint，合并诊断并带
+     `verible` 来源标签，禁用时跳过，未安装时在控制台记录一次性中文提示且不阻塞编译；
+   - 渲染进程提供命令面板「使用 Verible 格式化当前文件」/「格式化选区（Verible）」、编辑器右键
+     「格式化文档（Verible）」与 `Shift+Alt+F`，结果以可撤销的 Monaco 编辑应用并尽量保留光标/选区；
+   - 工具链检测优先级：`IVSTUDIO_VERIBLE_FORMAT`/`IVSTUDIO_VERIBLE_LINT` → `IVSTUDIO_VERIBLE_DIR` →
+     `vendor/verible/bin` → 发行包 `resources/toolchain/verible/bin` → `resources/toolchain/bin` → `PATH`。
 
 ## 3. 进程与数据流
 
@@ -75,7 +93,7 @@ Electron 渲染进程（TS + Monaco + 各面板）
    │  类型化 IPC / Web Worker postMessage
 Electron 主进程（Node）
    ├─ 项目文件、运行配置、未保存文件覆盖目录
-   ├─ 工具调用：iverilog、vvp（带 -d port）、yosys、slang
+   ├─ 工具调用：iverilog、vvp（带 -d port）、yosys、slang、verible-verilog-format、verible-verilog-lint
    ├─ 调试会话：IvdbgConnection（src/ivdbg-client.ts）↔ 127.0.0.1 调试端口
    └─ 波形/VCD 数据分发
 Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、语言索引
@@ -288,6 +306,10 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
     打开中文对话框，支持多状态机选择、滚轮锚点缩放/拖动平移/适应、右侧状态/转移列表与源码行跳转；`test/app-suite.ts`
     含提取与布局单元测试；已知限制为启发式复杂度、跨模块 FSM 与密集标签重叠；
   - lint 预设 UI（已完成）：项目设置中可调检查模式（完整/快速）、严格程度（默认/严格/全部）与额外参数，配置写入 `ivstudio.json`；
+  - Verible 风格检查与格式化（已完成）：`src/app/verible.ts` 实现安全参数校验、stdin/stdout 格式化（支持选区 `--lines`）、
+    临时覆盖目录风格检查（支持规则文件与未保存缓冲区）、输出解析与中文错误；项目设置新增 `styleLint.*` 与 `formatter.args`；
+    工具链检测与离线打包（`resources/toolchain/verible/`）已接入，测试覆盖参数校验/输出解析/禁用缺失场景与真实二进制集成；
+    已知限制：警告文本为 Verible 英文原文；Windows 官方二进制需系统提供 MSVC 运行库（见 `THIRD_PARTY_NOTICES.md`）；
   - IDE 效率增强（已完成）：
     - 命令面板（`Ctrl+Shift+P` / `F1`）与快速打开（`Ctrl+P`）：模态浮层列表，中文/English 名称及关键字子序列
       模糊匹配与匹配字符高亮、`↑`/`↓`/`Enter`/`Esc` 键盘导航；命令面板映射项目/编辑/导航/视图/面板/仿真/
@@ -322,7 +344,7 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
   总耗时（本机约 1 秒，仅供观察，不设置易抖动的硬阈值，也不加入 `test:all` 的通过条件）。
 - **测试覆盖**：`test/app-suite.ts` 对 `VcdDeltaTracker`/`applyVcdDelta`/`handleVcdWorkerRequest` 做纯 Node
   单元测试，验证 1 字节起的任意分块流式增量与整文件解析完全等价（含同一时间戳覆盖、真实值/总线、carry），
-> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并、命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠、FSM 状态机视图与检查/文档工具。项目名 `Icarus Studio` 为占位名。
+> 状态：2027-01-02，M4 语言服务、slang 检查、离线打包、旧文件清理与 GitHub Actions 双平台打包完成后，补充激励多时间检查点、随机激励、SVG 时间线预览与参数覆盖端口位宽联动、序列激励、图形化时间线编辑、暂停态输入写入、激励断言、工作台文件树管理、自动保存恢复管理与新建项目模板；并补充波形 VCD 解析 Worker 化、画布视口虚拟化与纯 Node 性能基准；进一步补充波形有符号十进制/ASCII 显示与信号行源码声明跳转、批量回归耗时统计与失败子集重跑合并、命令面板/快速打开（中英文模糊匹配）、编辑器导航历史与顶栏前进/后退、模块实例化助手与 Verilog 代码折叠、FSM 状态机视图、检查/文档工具与 Verible 风格检查/格式化。项目名 `Icarus Studio` 为占位名。
 - **打包**：`vcd-worker.js` 由 `scripts/build.mjs` 与 `renderer.js`/`index-worker.js` 一起输出到 `dist/`，
   `scripts/package.mjs` 递归复制整个 `dist/`，因此离线发行包自动包含该 Worker；CSP 已允许 `worker-src 'self'`，
   加载相对路径 `./vcd-worker.js` 与现有索引/布局 Worker 一致，不需要新增依赖或网络访问。
@@ -340,4 +362,6 @@ Web Workers：布局布线、QIS 网表仿真、波形解析（VCD Worker）、�
   仍以 vvp 当前运行线程为准（未展示多线程列表）。
 - 行级精度：已用指令地址合并同一源码行内的顺序语句并在循环回跳时重新触发；同一时间步内观察点/时钟沿与
   其他事件的安全点暂停顺序可能影响同刻多个事件，但仿真时间与暂停位置一致。
-- 最终发行包体积较大（随附 Yosys、slang、Icarus），M4 处理裁剪与许可证归档。
+- 最终发行包体积较大（随附 Yosys、slang、Icarus、Verible），M4 处理裁剪与许可证归档。
+- Verible 风格诊断保留上游英文消息，仅 UI/错误提示为中文；Windows 官方 Verible 二进制依赖 VC++ 运行库
+  （通常系统已安装），未随包额外分发。
