@@ -20,6 +20,7 @@
     "test:synthesis": "node scripts/test-synthesis.mjs",
     "test:stimulus": "node scripts/test-stimulus.mjs",
     "test:language": "node scripts/test-language.mjs",
+    "bench": "node scripts/bench.mjs",
     "package:linux": "npm run build && node scripts/package.mjs --platform linux",
     "package:dir": "npm run build && node scripts/package.mjs --platform linux --skip-archive"
   },
