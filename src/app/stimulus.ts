@@ -12,11 +12,19 @@ export type RandomMode = 'uniform' | 'toggle';
 export type StimulusSignal =
   | { kind: 'clock'; period: number; duty: number; phase: number; initial: '0' | '1' }
   | { kind: 'random'; seed: number; interval: number; mode?: RandomMode }
-  | { kind: 'timeline'; events: { time: number; value: string }[] };
+  | { kind: 'timeline'; events: { time: number; value: string }[] }
+  | { kind: 'sequence'; step: number; values: string[] };
 
 export interface StimulusCheckpoint {
   time: number;
   expect: Record<string, string>;
+}
+
+export interface StimulusAssertion {
+  time: number;
+  signal: string;
+  op: '==' | '!=';
+  value: string;
 }
 
 export interface Stimulus {
@@ -29,12 +37,19 @@ export interface Stimulus {
   expect?: Record<string, string>;
   /** Optional time-stamped expected output checkpoints. */
   checks?: StimulusCheckpoint[];
+  /** Optional time-stamped assertions on top-level input/output signals. */
+  assertions?: StimulusAssertion[];
   /** Optional top-module parameter overrides passed via #(.NAME(value)). */
   params?: Record<string, string>;
 }
 
 export function defaultRandomSignal(): Extract<StimulusSignal, { kind: 'random' }> {
   return { kind: 'random', seed: 1, interval: 10, mode: 'uniform' };
+}
+
+export function defaultSequenceSignal(width = 1): Extract<StimulusSignal, { kind: 'sequence' }> {
+  const w = Math.max(1, Math.trunc(width));
+  return { kind: 'sequence', step: 10, values: w === 1 ? ['0', '1'] : ['0'.repeat(w)] };
 }
 
 export function isSafeParameterValue(rawValue: string): boolean {
@@ -158,6 +173,18 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
           };
         });
       out.signals[port.name] = { kind: 'timeline', events: events.length ? events : [{ time: 0, value: '0'.repeat(Math.max(1, port.width)) }] };
+    } else if (s.kind === 'sequence') {
+      const values = Array.isArray(s.values)
+        ? s.values
+          .filter(v => typeof v === 'string')
+          .map(v => (v as string).trim().toLowerCase())
+          .filter(v => v !== '')
+        : [];
+      out.signals[port.name] = {
+        kind: 'sequence',
+        step: typeof s.step === 'number' && Number.isFinite(s.step) ? s.step : 10,
+        values: values.length ? values : ['0'.repeat(Math.max(1, port.width))],
+      };
     } else {
       out.signals[port.name] = fallback;
     }
@@ -186,6 +213,23 @@ export function coerceStimulus(raw: unknown, top: string, ports: PortInfo[]): St
       checks.push({ time: c.time, expect: checkExpect });
     }
     if (checks.length) out.checks = checks;
+  }
+  const rawAssertions = Array.isArray(input.assertions) ? input.assertions : [];
+  if (rawAssertions.length) {
+    const assertions: StimulusAssertion[] = [];
+    for (const rawAssertion of rawAssertions) {
+      if (!rawAssertion || typeof rawAssertion !== 'object') continue;
+      const a = rawAssertion as Record<string, unknown>;
+      if (typeof a.time !== 'number' || !Number.isFinite(a.time)) continue;
+      if (typeof a.signal !== 'string' || !a.signal.trim()) continue;
+      const signalName = a.signal.trim();
+      const port = ports.find(p => p.name === signalName && p.direction !== 'inout');
+      if (!port) continue;
+      if (a.op !== '==' && a.op !== '!=') continue;
+      if (typeof a.value !== 'string' || !a.value.trim()) continue;
+      assertions.push({ time: a.time, signal: signalName, op: a.op, value: a.value.trim() });
+    }
+    if (assertions.length) out.assertions = assertions;
   }
   const rawParams = (input.params && typeof input.params === 'object') ? input.params as Record<string, unknown> : {};
   for (const [name, rawValue] of Object.entries(rawParams)) {
@@ -283,6 +327,321 @@ export function formatStimulusBits(bits: string, width: number, preferHex = fals
     else return `0b${bits.toLowerCase()}`;
   }
   return `0x${hex.padStart(Math.ceil(width / 4), '0')}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pure timeline / live-simulation helpers                             */
+/* ------------------------------------------------------------------ */
+
+export const STIMULUS_SVG_WIDTH = 720;
+export const STIMULUS_SVG_HEIGHT = 116;
+export const STIMULUS_SVG_PAD_LEFT = 26;
+export const STIMULUS_SVG_PAD_RIGHT = 12;
+export const TIMELINE_DRAG_SNAP_NS = 0.1;
+export const TIMELINE_DRAG_COARSE_SNAP_NS = 0.5;
+/** Generated testbenches use `timescale 1ns/1ps, so vvp ticks are 1 ps. */
+export const STIMULUS_TB_TICKS_PER_NS = 1000;
+
+export function stimulusSvgPlotWidth(): number {
+  return STIMULUS_SVG_WIDTH - STIMULUS_SVG_PAD_LEFT - STIMULUS_SVG_PAD_RIGHT;
+}
+
+export function clampTimelineTime(time: number, stopTimeInput: number): number {
+  const stop = Number.isFinite(stopTimeInput) && stopTimeInput > 0 ? roundTime(stopTimeInput) : 100;
+  if (!Number.isFinite(time)) return 0;
+  return Math.max(0, Math.min(stop, roundTime(time)));
+}
+
+/** Snap a raw timeline time to a fine grid and clamp it to [0, stopTime]. */
+export function snapTimelineTime(rawNs: number, stopTimeInput: number, snapNs = TIMELINE_DRAG_SNAP_NS): number {
+  const stop = Number.isFinite(stopTimeInput) && stopTimeInput > 0 ? roundTime(stopTimeInput) : 100;
+  const snap = Number.isFinite(snapNs) && snapNs > 0 ? snapNs : TIMELINE_DRAG_SNAP_NS;
+  if (!Number.isFinite(rawNs)) return 0;
+  const snapped = roundTime(Math.round(rawNs / snap) * snap);
+  return Math.max(0, Math.min(stop, Object.is(snapped, -0) ? 0 : snapped));
+}
+
+export function timelineSvgXForTime(time: number, stopTimeInput: number): number {
+  const stop = Number.isFinite(stopTimeInput) && stopTimeInput > 0 ? roundTime(stopTimeInput) : 100;
+  const clamped = Number.isFinite(time) ? Math.max(0, Math.min(stop, time)) : 0;
+  return STIMULUS_SVG_PAD_LEFT + (clamped / stop) * stimulusSvgPlotWidth();
+}
+
+export function timelineSvgTimeForX(svgX: number, stopTimeInput: number): number {
+  const stop = Number.isFinite(stopTimeInput) && stopTimeInput > 0 ? roundTime(stopTimeInput) : 100;
+  if (!Number.isFinite(svgX)) return 0;
+  const ratio = (svgX - STIMULUS_SVG_PAD_LEFT) / stimulusSvgPlotWidth();
+  if (ratio <= 0) return 0;
+  if (ratio >= 1) return stop;
+  return roundTime(ratio * stop);
+}
+
+/** Map a DOM client X coordinate inside the rendered SVG to a timeline time (ns). */
+export function timelineSvgTimeFromClientX(
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number,
+  stopTimeInput: number,
+): number {
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return 0;
+  const svgX = ((clientX - rectLeft) / rectWidth) * STIMULUS_SVG_WIDTH;
+  return timelineSvgTimeForX(svgX, stopTimeInput);
+}
+
+/** Compute the snapped target time while dragging a timeline marker. */
+export function timelineDragTargetTime(
+  startTime: number,
+  startClientX: number,
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number,
+  stopTimeInput: number,
+  snapNs = TIMELINE_DRAG_SNAP_NS,
+): number {
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return clampTimelineTime(startTime, stopTimeInput);
+  const startAtPointer = timelineSvgTimeFromClientX(startClientX, rectLeft, rectWidth, stopTimeInput);
+  const currentAtPointer = timelineSvgTimeFromClientX(clientX, rectLeft, rectWidth, stopTimeInput);
+  return snapTimelineTime(startTime + (currentAtPointer - startAtPointer), stopTimeInput, snapNs);
+}
+
+/**
+ * Find a free snapped time near `requestedTime` for a timeline event.
+ * `ignoreIndex` excludes the event being dragged (pass -1 when inserting).
+ * Returns null only when every grid slot within [0, stop] is already occupied.
+ */
+export function findFreeTimelineTime(
+  events: readonly { time: number }[],
+  requestedTime: number,
+  stopTimeInput: number,
+  snapNs = TIMELINE_DRAG_SNAP_NS,
+  ignoreIndex = -1,
+): number | null {
+  const stop = Number.isFinite(stopTimeInput) && stopTimeInput > 0 ? roundTime(stopTimeInput) : 100;
+  const snap = Number.isFinite(snapNs) && snapNs > 0 ? snapNs : TIMELINE_DRAG_SNAP_NS;
+  const occupied = new Set<number>();
+  events.forEach((event, index) => {
+    if (index === ignoreIndex) return;
+    if (Number.isFinite(event.time)) occupied.add(roundTime(event.time));
+  });
+  const snapped = snapTimelineTime(requestedTime, stop, snap);
+  if (!occupied.has(snapped)) return snapped;
+  const maxSteps = Math.ceil(stop / snap) + 1;
+  for (let delta = 1; delta <= maxSteps; delta += 1) {
+    const forward = roundTime(snapped + delta * snap);
+    if (forward <= stop + 1e-9) {
+      const candidate = Math.min(stop, roundTime(forward));
+      if (!occupied.has(candidate)) return candidate;
+    }
+    const backward = roundTime(snapped - delta * snap);
+    if (backward >= -1e-9) {
+      const candidate = Math.max(0, roundTime(backward));
+      if (!occupied.has(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+export function timelineValueAtTime(
+  events: readonly { time: number; value: string }[],
+  timeNs: number,
+): string | null {
+  const sorted = events
+    .filter(event => Number.isFinite(event.time) && event.time >= 0 && typeof event.value === 'string')
+    .slice()
+    .sort((a, b) => a.time - b.time);
+  if (!sorted.length) return null;
+  const t = Number.isFinite(timeNs) ? Math.max(0, timeNs) : 0;
+  let current = sorted[0].value.toLowerCase();
+  for (const event of sorted) {
+    if (roundTime(event.time) <= t + 1e-9) current = event.value.toLowerCase();
+    else break;
+  }
+  return current;
+}
+
+/** Value to insert when clicking a timeline: toggle 1-bit 0/1, otherwise copy current. */
+export function timelineNewEventValue(
+  events: readonly { time: number; value: string }[],
+  width: number,
+  timeNs: number,
+): string {
+  const w = Math.max(1, Math.trunc(width));
+  const current = timelineValueAtTime(events, timeNs);
+  if (w === 1) {
+    if (current === '0') return '1';
+    if (current === '1') return '0';
+    if (current && current.length === 1) return current;
+    return '0';
+  }
+  if (current && current.length === w) return current;
+  return '0'.repeat(w);
+}
+
+function lcgStep(seed: number): number {
+  return ((Math.imul(69069, seed) + 1) >>> 0) | 0;
+}
+
+/** Apply the LCG seed update `n` times using affine exponentiation mod 2^32. */
+function lcgAfter(seed: number, count: number): number {
+  let x = seed >>> 0;
+  let n = Math.max(0, Math.trunc(count));
+  let a = 69069;
+  let c = 1;
+  let resA = 1;
+  let resC = 0;
+  while (n > 0) {
+    if (n % 2 === 1) {
+      const nextC = (Math.imul(a, resC) + c) >>> 0;
+      const nextA = Math.imul(a, resA) >>> 0;
+      resA = nextA;
+      resC = nextC;
+    }
+    const nextC = (Math.imul(a, c) + c) >>> 0;
+    const nextA = Math.imul(a, a) >>> 0;
+    a = nextA;
+    c = nextC;
+    n = Math.floor(n / 2);
+  }
+  return (((Math.imul(resA, x) + resC) >>> 0) | 0);
+}
+
+/** Seed state before the draw at zero-based `drawIndex`, matching Icarus `$random(seed)`. */
+function seedBeforeRandomDraw(initialSeed: number, drawIndex: number): number {
+  const seed = initialSeed | 0;
+  if (drawIndex <= 0) return seed;
+  if (seed === 0) {
+    const afterFirst = lcgStep(259341593);
+    return lcgAfter(afterFirst, drawIndex - 1);
+  }
+  return lcgAfter(seed, drawIndex);
+}
+
+/** Single 32-bit Icarus Verilog `$random(seed)` draw (IEEE 1364 uniform algorithm). */
+function icarusRandomDraw(state: { seed: number }): number {
+  let oldseed = state.seed | 0;
+  if (oldseed === 0) oldseed = 259341593;
+  const newseed = ((Math.imul(69069, oldseed) + 1) >>> 0) >>> 0;
+  state.seed = newseed | 0;
+  const d = 0.00000011920928955078125;
+  const a = -2147483648;
+  const b = 2147483647;
+  let c = 1.0 + (newseed >>> 9) * d;
+  c = c + c * d;
+  c = ((b - a) * (c - 1.0)) + a;
+  let r = (c + 2147483648.0) / 4294967295.0;
+  r = r * 4294967296.0 - 2147483648.0;
+  const out = r >= 0 ? Math.trunc(r) : Math.trunc(r - 1);
+  return out | 0;
+}
+
+function randomBitsFromState(state: { seed: number }, width: number): string {
+  let bits = '';
+  let remaining = Math.max(1, Math.trunc(width));
+  while (remaining > 0) {
+    const draw = icarusRandomDraw(state) >>> 0;
+    const take = Math.min(32, remaining);
+    const chunk = take === 32
+      ? draw.toString(2).padStart(32, '0')
+      : (draw & ((1 << take) - 1)).toString(2).padStart(take, '0');
+    bits = chunk + bits;
+    remaining -= take;
+  }
+  return bits;
+}
+
+function xorBitStrings(a: string, b: string): string {
+  const width = Math.max(a.length, b.length);
+  const pa = a.padStart(width, '0');
+  const pb = b.padStart(width, '0');
+  let out = '';
+  for (let i = 0; i < width; i += 1) out += pa[i] === pb[i] ? '0' : '1';
+  return out;
+}
+
+const MAX_RANDOM_TOGGLE_STEPS = 200000;
+
+/** Clip generated 32-bit integer bits to the port width (Verilog assignment truncation). */
+function clipBits(bits: string, width: number): string {
+  if (bits.length === width) return bits;
+  if (bits.length > width) return bits.slice(bits.length - width);
+  return '0'.repeat(width - bits.length) + bits;
+}
+
+/**
+ * Deterministic value of an input stimulus at `timeNs` (nanoseconds), as a
+ * binary string of the port width. Matches the generated testbench behavior
+ * (clock phase/duty, timeline events, sequence stepping, Icarus `$random`).
+ * Returns null when the signal cannot be evaluated.
+ */
+export function stimulusValueAtTime(signal: StimulusSignal, port: PortInfo, timeNs: number): string | null {
+  const width = Math.max(1, Math.trunc(port.width));
+  const t = Number.isFinite(timeNs) ? Math.max(0, timeNs) : 0;
+  if (signal.kind === 'timeline') {
+    const value = timelineValueAtTime(signal.events, t);
+    if (value === null) return null;
+    return value.length === width ? value : clipBits(value, width);
+  }
+  if (signal.kind === 'sequence') {
+    const step = roundTime(signal.step);
+    if (!Number.isFinite(step) || step < 0.001 || !Array.isArray(signal.values) || !signal.values.length) return null;
+    const index = Math.floor((t + 1e-9) / step) % signal.values.length;
+    const value = String(signal.values[index] ?? '').toLowerCase();
+    return value.length === width ? value : clipBits(value, width);
+  }
+  if (signal.kind === 'clock') {
+    if (width !== 1) return null;
+    const period = roundTime(signal.period);
+    const phase = roundTime(signal.phase);
+    if (!Number.isFinite(period) || period < 0.002 || !Number.isFinite(phase) || phase < 0) return null;
+    const high = roundTime(period * signal.duty / 100);
+    const low = roundTime(period - period * signal.duty / 100);
+    if (high < 0.001 || low < 0.001) return null;
+    const initial = signal.initial === '1';
+    if (t + 1e-9 < phase) return initial ? '1' : '0';
+    const u = Math.max(0, t - phase);
+    let within = u % period;
+    if (within < 0 || period - within < 1e-9) within = 0;
+    if (initial) return within + 1e-9 < high ? '1' : '0';
+    return within + 1e-9 < low ? '0' : '1';
+  }
+  if (signal.kind === 'random') {
+    const interval = roundTime(signal.interval);
+    if (!Number.isFinite(interval) || interval < 0.001 || !Number.isFinite(signal.seed)) return null;
+    const stepIndex = Math.floor((t + 1e-9) / interval);
+    const initialSeed = Math.trunc(signal.seed) | 0;
+    if (signal.mode === 'toggle') {
+      if (stepIndex > MAX_RANDOM_TOGGLE_STEPS) return null;
+      let bits = '0'.repeat(width);
+      const state = { seed: initialSeed };
+      for (let i = 1; i <= stepIndex; i += 1) {
+        bits = xorBitStrings(bits, randomBitsFromState(state, width));
+      }
+      return bits;
+    }
+    const state = { seed: seedBeforeRandomDraw(initialSeed, stepIndex) };
+    return randomBitsFromState(state, width);
+  }
+  return null;
+}
+
+export function simTicksToNs(ticks: number, ticksPerNs = STIMULUS_TB_TICKS_PER_NS): number {
+  if (!Number.isFinite(ticks)) return 0;
+  const scale = Number.isFinite(ticksPerNs) && ticksPerNs > 0 ? ticksPerNs : STIMULUS_TB_TICKS_PER_NS;
+  return roundTime(ticks / scale);
+}
+
+/** Resolve a stimulus port to the top-level testbench variable in the debug tree. */
+export function findSimSignalName(
+  tbModuleName: string,
+  portName: string,
+  varNames: Iterable<string>,
+): string | null {
+  const names = varNames instanceof Set ? varNames : new Set(varNames);
+  if (!portName) return null;
+  const qualified = tbModuleName ? `${tbModuleName}.${portName}` : portName;
+  if (names.has(qualified)) return qualified;
+  if (names.has(portName)) return portName;
+  return null;
 }
 
 export interface ParsedExpected {
@@ -389,6 +748,21 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
       if (signal.mode !== undefined && signal.mode !== 'uniform' && signal.mode !== 'toggle') {
         errors.push(`随机信号「${port.name}」模式无效`);
       }
+    } else if (signal.kind === 'sequence') {
+      if (!Number.isFinite(signal.step) || roundTime(signal.step) < 0.001) {
+        errors.push(`序列「${port.name}」步长必须不小于 0.001 ns`);
+      } else if (signal.step > 1e9) {
+        errors.push(`序列「${port.name}」步长过大`);
+      }
+      if (!Array.isArray(signal.values) || !signal.values.length) {
+        errors.push(`序列「${port.name}」至少需要一个值`);
+      } else {
+        signal.values.forEach((value, index) => {
+          if (typeof value !== 'string' || value.length !== port.width || !/^[01xz]+$/.test(value)) {
+            errors.push(`序列「${port.name}」第 ${index + 1} 个值必须是 ${port.width} 位二进制（可含 x/z）`);
+          }
+        });
+      }
     } else if (signal.kind === 'timeline') {
       const events = signal.events;
       if (!events.length) { errors.push(`端口「${port.name}」至少需要一个时间线事件`); continue; }
@@ -466,6 +840,54 @@ export function validateStimulus(stimulus: Stimulus, ports: PortInfo[]): string[
         } catch (error) {
           errors.push(`检查点 ${formatNs(checkTime)} ns 的输出端口「${portName}」期望值无效：${(error as Error).message}`);
         }
+      }
+    });
+  }
+  const signalPortByName = new Map(
+    ports.filter(p => p.direction === 'input' || p.direction === 'output').map(p => [p.name, p] as const),
+  );
+  if (stimulus.assertions !== undefined && !Array.isArray(stimulus.assertions)) {
+    errors.push('断言配置必须为数组');
+  } else {
+    const seenAssertionKeys = new Set<string>();
+    (stimulus.assertions ?? []).forEach((assertion, index) => {
+      if (!assertion || typeof assertion !== 'object') {
+        errors.push(`第 ${index + 1} 个断言格式无效`);
+        return;
+      }
+      if (!Number.isFinite(assertion.time)) {
+        errors.push(`第 ${index + 1} 个断言时间无效`);
+        return;
+      }
+      const assertTime = roundTime(assertion.time);
+      if (assertTime < 0 || assertTime > stop + 1e-9) {
+        errors.push(`断言时间 ${formatNs(assertTime)} ns 超出范围（0 到 ${formatNs(stop)} ns）`);
+      }
+      const key = `${assertTime}:${assertion.signal}`;
+      if (seenAssertionKeys.has(key)) {
+        errors.push(`断言时间 ${formatNs(assertTime)} ns 的信号「${assertion.signal}」重复`);
+      }
+      seenAssertionKeys.add(key);
+      if (typeof assertion.signal !== 'string' || !assertion.signal.trim()) {
+        errors.push(`断言 ${formatNs(assertTime)} ns 缺少信号名`);
+        return;
+      }
+      const signalPort = signalPortByName.get(assertion.signal);
+      if (!signalPort) {
+        errors.push(`断言 ${formatNs(assertTime)} ns 的信号「${assertion.signal}」无效（仅支持顶层输入/输出端口）`);
+        return;
+      }
+      if (assertion.op !== '==' && assertion.op !== '!=') {
+        errors.push(`断言 ${formatNs(assertTime)} ns 的信号「${assertion.signal}」比较操作符无效`);
+      }
+      if (typeof assertion.value !== 'string' || !assertion.value.trim()) {
+        errors.push(`断言 ${formatNs(assertTime)} ns 的信号「${assertion.signal}」期望值为空`);
+        return;
+      }
+      try {
+        parseExpectedSpec(assertion.value, signalPort.width);
+      } catch (error) {
+        errors.push(`断言 ${formatNs(assertTime)} ns 的信号「${assertion.signal}」期望值无效：${(error as Error).message}`);
       }
     });
   }
@@ -598,16 +1020,18 @@ export function compareOutputBits(expected: string, actualRaw: string, mask?: st
 }
 
 export interface ParsedStimulusMarker {
-  kind: 'exp' | 'chk';
+  kind: 'exp' | 'chk' | 'assert';
   status: 'PASS' | 'FAIL';
-  /** Checkpoint time in ns (only for kind === 'chk'). */
+  /** Checkpoint / assertion time in ns. */
   time?: number;
   port: string;
   expected?: string;
   actual?: string;
+  /** Assertion operator (only for kind === 'assert'). */
+  op?: '==' | '!=';
 }
 
-/** Parse a `@@STIMEXP` or `@@STIMCHK` marker emitted by a generated testbench. */
+/** Parse a `@@STIMEXP`, `@@STIMCHK` or `@@STIMASSERT` marker emitted by a generated testbench. */
 export function parseStimulusMarker(line: string): ParsedStimulusMarker | null {
   const trimmed = line.trim();
   const exp = /^@@STIMEXP\s+(PASS|FAIL)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?$/.exec(trimmed);
@@ -617,6 +1041,20 @@ export function parseStimulusMarker(line: string): ParsedStimulusMarker | null {
       return { kind: 'exp', status, port: exp[2], actual: exp[3] };
     }
     return { kind: 'exp', status, port: exp[2], expected: exp[3], actual: exp[4] };
+  }
+  const asrt = /^@@STIMASSERT\s+(PASS|FAIL)\s+(\S+)\s+(\S+)\s+(==|!=)\s+(\S+)(?:\s+(\S+))?$/.exec(trimmed);
+  if (asrt) {
+    const time = Number(asrt[2]);
+    if (!Number.isFinite(time)) return null;
+    return {
+      kind: 'assert',
+      status: asrt[1] as 'PASS' | 'FAIL',
+      time,
+      port: asrt[3],
+      op: asrt[4] as '==' | '!=',
+      expected: asrt[5],
+      actual: asrt[6],
+    };
   }
   const chk = /^@@STIMCHK\s+(PASS|FAIL)\s+(\S+)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?$/.exec(trimmed);
   if (!chk) return null;
@@ -650,22 +1088,31 @@ function previewHash32(seed: number, index: number): number {
 /**
  * Render a compact offline SVG timeline preview for the stimulus panel.
  * Pure string generation (no DOM dependency) so it is easy to test.
+ * Timeline markers expose data attributes for interactive drag / click
+ * editing in the renderer; keyboard focus is supported through tabindex.
  */
-export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo, stopTimeInput: number): string {
+export function renderStimulusTimelineSvg(
+  signal: StimulusSignal,
+  port: PortInfo,
+  stopTimeInput: number,
+  options: { interactiveTimeline?: boolean } = {},
+): string {
   const stop = Number.isFinite(stopTimeInput) && stopTimeInput > 0 ? roundTime(stopTimeInput) : 100;
-  const width = 720;
-  const height = 116;
-  const padL = 26;
-  const padR = 12;
+  const width = STIMULUS_SVG_WIDTH;
+  const height = STIMULUS_SVG_HEIGHT;
+  const padL = STIMULUS_SVG_PAD_LEFT;
+  const padR = STIMULUS_SVG_PAD_RIGHT;
   const waveTop = 26;
   const waveH = 44;
   const topLine = waveTop + 4;
   const botLine = waveTop + waveH - 4;
   const axisY = 82;
-  const xFor = (t: number) => padL + (Math.max(0, Math.min(stop, t)) / stop) * (width - padL - padR);
+  const xFor = (t: number) => timelineSvgXForTime(t, stop);
   const coord = (v: number) => (Number.isFinite(v) ? String(Math.round(v * 10) / 10) : '0');
+  const interactive = options.interactiveTimeline !== false;
   const parts: string[] = [];
-  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="信号 ${xmlEscape(port.name)} 时间线预览">`);
+  const className = signal.kind === 'timeline' && interactive ? ' class="stim-timeline-svg" data-interactive="1"' : ' class="stim-timeline-svg"';
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"${className} role="img" aria-label="信号 ${xmlEscape(port.name)} 时间线预览">`);
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" rx="5" fill="#0d141d" stroke="#243548"/>`);
 
   let title = '';
@@ -676,6 +1123,10 @@ export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo
   } else if (signal.kind === 'random') {
     const interval = Number.isFinite(signal.interval) ? signal.interval : 10;
     title = `随机 · 种子 ${Number.isFinite(signal.seed) ? signal.seed : 1} · 间隔 ${formatNs(interval)} ns · ${signal.mode === 'toggle' ? '随机翻转' : '均匀随机'}`;
+  } else if (signal.kind === 'sequence') {
+    const step = Number.isFinite(signal.step) ? signal.step : 10;
+    const count = Array.isArray(signal.values) ? signal.values.length : 0;
+    title = `序列 · 步长 ${formatNs(step)} ns · ${count} 个值循环`;
   } else {
     title = `时间线 · ${signal.events.length} 个事件 · 位宽 ${port.width}`;
   }
@@ -698,7 +1149,7 @@ export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo
   }
 
   const showBinaryLevels = signal.kind === 'clock'
-    || ((signal.kind === 'timeline' || signal.kind === 'random') && port.width === 1);
+    || ((signal.kind === 'timeline' || signal.kind === 'random' || signal.kind === 'sequence') && port.width === 1);
   if (showBinaryLevels) {
     parts.push(`<text x="${padL - 6}" y="${topLine + 3}" fill="#6d8199" font-size="9" text-anchor="end" font-family="monospace">1</text>`);
     parts.push(`<text x="${padL - 6}" y="${botLine + 3}" fill="#6d8199" font-size="9" text-anchor="end" font-family="monospace">0</text>`);
@@ -706,15 +1157,55 @@ export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo
     parts.push(`<text x="${padL - 6}" y="${waveTop + waveH / 2 + 3}" fill="#6d8199" font-size="8.5" text-anchor="end" font-family="sans-serif">总线</text>`);
   }
 
+  interface Segment { start: number; end: number; value: string; }
+  const drawBinarySegments = (segments: Segment[], stroke: string) => {
+    let d = '';
+    let prevY: number | undefined;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      const x1 = xFor(seg.start);
+      const x2 = xFor(seg.end);
+      const y = seg.value === '1' ? topLine : seg.value === '0' ? botLine : (topLine + botLine) / 2;
+      if (i === 0) d += `M ${coord(x1)} ${coord(y)}`;
+      else if (prevY !== undefined && prevY !== y) d += ` V ${coord(y)}`;
+      d += ` H ${coord(x2)}`;
+      prevY = y;
+      if (x2 - x1 >= 12) {
+        const labelY = y <= (topLine + botLine) / 2 ? y + 11 : y - 4;
+        parts.push(`<text x="${coord((x1 + x2) / 2)}" y="${coord(labelY)}" fill="#9fb4ca" font-size="8.5" text-anchor="middle" font-family="monospace">${xmlEscape(seg.value === '0' || seg.value === '1' ? seg.value : seg.value[0] ?? 'x')}</text>`);
+      }
+    }
+    parts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>`);
+  };
+  const drawBusSegments = (segments: Segment[], stroke: string, fill: string, labelColor: string) => {
+    for (const seg of segments) {
+      const x1 = xFor(seg.start);
+      const x2 = xFor(seg.end);
+      const w = Math.max(1, x2 - x1 - 2);
+      parts.push(`<rect x="${coord(x1 + 1)}" y="${waveTop + 8}" width="${coord(w)}" height="${waveH - 16}" rx="2" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`);
+      if (w >= 16) {
+        let label = formatStimulusBits(seg.value, port.width, port.width >= 16);
+        const maxChars = Math.max(1, Math.floor((w - 4) / 5.6));
+        if (label.length > maxChars) label = label.slice(0, Math.max(1, maxChars - 1)) + '…';
+        parts.push(`<text x="${coord((x1 + x2) / 2)}" y="${waveTop + waveH / 2 + 3}" fill="${labelColor}" font-size="9" text-anchor="middle" font-family="monospace">${xmlEscape(label)}</text>`);
+      }
+    }
+  };
+
   if (signal.kind === 'timeline') {
     const events = signal.events
-      .filter(event => Number.isFinite(event.time) && event.time >= 0)
-      .map(event => ({ time: Math.max(0, Math.min(stop, roundTime(event.time))), value: event.value.toLowerCase() }))
-      .sort((a, b) => a.time - b.time);
+      .map((event, index) => ({ index, event }))
+      .filter(({ event }) => Number.isFinite(event.time) && event.time >= 0)
+      .map(({ index, event }) => ({
+        index,
+        time: Math.max(0, Math.min(stop, roundTime(event.time))),
+        value: typeof event.value === 'string' ? event.value.toLowerCase() : 'x',
+      }))
+      .sort((a, b) => a.time - b.time || a.index - b.index);
     if (!events.length) {
       parts.push(`<text x="${width / 2}" y="${waveTop + waveH / 2}" fill="#7f93aa" font-size="11" text-anchor="middle" font-family="sans-serif">暂无事件</text>`);
     } else {
-      const segments: { start: number; end: number; value: string }[] = [];
+      const segments: Segment[] = [];
       for (let i = 0; i < events.length; i += 1) {
         const start = events[i].time;
         const end = i + 1 < events.length ? events[i + 1].time : stop;
@@ -728,36 +1219,17 @@ export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo
         const x = xFor(event.time);
         parts.push(`<line x1="${coord(x)}" y1="${waveTop}" x2="${coord(x)}" y2="${waveTop + waveH}" stroke="#263a50" stroke-width="1" stroke-dasharray="2 3"/>`);
       }
-      if (port.width === 1) {
-        let d = '';
-        let prevY: number | undefined;
-        for (let i = 0; i < segments.length; i += 1) {
-          const seg = segments[i];
-          const x1 = xFor(seg.start);
-          const x2 = xFor(seg.end);
-          const y = seg.value === '1' ? topLine : seg.value === '0' ? botLine : (topLine + botLine) / 2;
-          if (i === 0) d += `M ${coord(x1)} ${coord(y)}`;
-          else if (prevY !== undefined && prevY !== y) d += ` V ${coord(y)}`;
-          d += ` H ${coord(x2)}`;
-          prevY = y;
-          if (x2 - x1 >= 12) {
-            const labelY = y <= (topLine + botLine) / 2 ? y + 11 : y - 4;
-            parts.push(`<text x="${coord((x1 + x2) / 2)}" y="${coord(labelY)}" fill="#9fb4ca" font-size="8.5" text-anchor="middle" font-family="monospace">${xmlEscape(seg.value === '0' || seg.value === '1' ? seg.value : seg.value[0] ?? 'x')}</text>`);
-          }
-        }
-        parts.push(`<path d="${d}" fill="none" stroke="#5ae9bd" stroke-width="1.8" stroke-linejoin="round"/>`);
-      } else {
-        for (const seg of segments) {
-          const x1 = xFor(seg.start);
-          const x2 = xFor(seg.end);
-          const w = Math.max(1, x2 - x1 - 2);
-          parts.push(`<rect x="${coord(x1 + 1)}" y="${waveTop + 8}" width="${coord(w)}" height="${waveH - 16}" rx="2" fill="rgba(90,233,189,0.13)" stroke="#3d7f72" stroke-width="1"/>`);
-          if (w >= 16) {
-            let label = formatStimulusBits(seg.value, port.width, port.width >= 16);
-            const maxChars = Math.max(1, Math.floor((w - 4) / 5.6));
-            if (label.length > maxChars) label = label.slice(0, Math.max(1, maxChars - 1)) + '…';
-            parts.push(`<text x="${coord((x1 + x2) / 2)}" y="${waveTop + waveH / 2 + 3}" fill="#cfe9f4" font-size="9" text-anchor="middle" font-family="monospace">${xmlEscape(label)}</text>`);
-          }
+      if (port.width === 1) drawBinarySegments(segments, '#5ae9bd');
+      else drawBusSegments(segments, '#3d7f72', 'rgba(90,233,189,0.13)', '#cfe9f4');
+      if (interactive) {
+        for (const event of events) {
+          const x = xFor(event.time);
+          const timeText = formatNs(event.time);
+          const valueText = event.value;
+          const label = `事件 ${timeText} ns，值 ${valueText}；拖动或使用方向键调整时间`;
+          parts.push(`<g class="stim-event-marker" data-stim-event-index="${event.index}" data-stim-time="${xmlEscape(timeText)}" data-stim-value="${xmlEscape(valueText)}" tabindex="0" role="button" aria-label="${xmlEscape(label)}">`
+            + `<circle cx="${coord(x)}" cy="${waveTop + 3}" r="4" fill="#5ae9bd" stroke="#0d141d" stroke-width="1.5"/>`
+            + `<title>${xmlEscape(label)}</title></g>`);
         }
       }
     }
@@ -780,7 +1252,6 @@ export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo
       const approxEdges = Math.max(0, (stop - phase) / period) * 2;
       let d = '';
       if (approxEdges <= 180) {
-        let t = 0;
         let highNow = initialHigh;
         d = `M ${coord(xFor(0))} ${coord(highNow ? topLine : botLine)}`;
         let next = phase + (initialHigh ? high : low);
@@ -804,6 +1275,28 @@ export function renderStimulusTimelineSvg(signal: StimulusSignal, port: PortInfo
       parts.push(`<path d="${d}" fill="none" stroke="#7ea2f7" stroke-width="1.8" stroke-linejoin="round"/>`);
       if (approxEdges > 180) {
         parts.push(`<text x="${width - padR - 4}" y="${waveTop + 11}" fill="#7f93aa" font-size="9" text-anchor="end" font-family="sans-serif">高频时钟（采样示意）</text>`);
+      }
+    }
+  } else if (signal.kind === 'sequence') {
+    const step = roundTime(signal.step);
+    const values = Array.isArray(signal.values) ? signal.values.filter(value => typeof value === 'string') : [];
+    if (!Number.isFinite(step) || step < 0.001 || !values.length) {
+      parts.push(`<text x="${width / 2}" y="${waveTop + waveH / 2}" fill="#7f93aa" font-size="11" text-anchor="middle" font-family="sans-serif">序列参数无效</text>`);
+    } else {
+      const totalSteps = Math.max(1, Math.ceil((stop - 1e-9) / step));
+      const drawCount = Math.min(totalSteps, 120);
+      const segments: Segment[] = [];
+      for (let i = 0; i < drawCount; i += 1) {
+        const start = roundTime(i * step);
+        if (start >= stop) break;
+        const end = roundTime(Math.min(stop, (i + 1) * step));
+        if (end <= start) continue;
+        segments.push({ start, end, value: values[i % values.length].toLowerCase() });
+      }
+      if (port.width === 1) drawBinarySegments(segments, '#f3b966');
+      else drawBusSegments(segments, '#9c7cda', 'rgba(243,185,102,0.12)', '#f5e6c8');
+      if (totalSteps > drawCount) {
+        parts.push(`<text x="${width - padR - 4}" y="${waveTop + 11}" fill="#7f93aa" font-size="9" text-anchor="end" font-family="sans-serif">共 ${totalSteps} 步（示意前 ${drawCount} 步）</text>`);
       }
     }
   } else {
@@ -878,6 +1371,7 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
   const clockPorts = inputPorts.filter(p => stimulus.signals[p.name]?.kind === 'clock');
   const randomPorts = inputPorts.filter(p => stimulus.signals[p.name]?.kind === 'random');
   const timelinePorts = inputPorts.filter(p => stimulus.signals[p.name]?.kind === 'timeline');
+  const sequencePorts = inputPorts.filter(p => stimulus.signals[p.name]?.kind === 'sequence');
   const lines: string[] = [];
   lines.push('`timescale 1ns/1ps');
   lines.push(`// 由 Icarus Studio 根据激励配置自动生成（顶层模块 ${top}）`);
@@ -946,6 +1440,40 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
     }
   }
 
+  interface AssertEntry { time: number; port: PortInfo; op: '==' | '!='; spec: ParsedExpected; msgWire: string; }
+  const assertionEntries: AssertEntry[] = [];
+  const portByName = new Map(ports.map(port => [port.name, port] as const));
+  for (const assertion of stimulus.assertions ?? []) {
+    const port = portByName.get(assertion.signal);
+    if (!port || port.direction === 'inout') continue;
+    assertionEntries.push({
+      time: roundTime(assertion.time),
+      port,
+      op: assertion.op,
+      spec: parseExpectedSpec(assertion.value, port.width),
+      msgWire: `__stim_assert_msg_${assertionEntries.length}`,
+    });
+  }
+  assertionEntries.sort((a, b) => a.time - b.time);
+  if (assertionEntries.length) {
+    lines.push('');
+    lines.push('  // 断言标记格式：@@STIMASSERT PASS|FAIL <time_ns> <signal> <op> <expected> <actual>');
+    for (const entry of assertionEntries) {
+      const { port, spec } = entry;
+      lines.push(`  wire [31:0] ${entry.msgWire};`);
+      if (/^1+$/.test(spec.mask)) {
+        const op = entry.op === '==' ? '===' : '!==';
+        lines.push(`  assign ${entry.msgWire} = (${port.name} ${op} ${literal(port.width, spec.bits)}) ? "PASS" : "FAIL";`);
+      } else {
+        const maskLiteral = literal(port.width, spec.mask);
+        const bitsLiteral = literal(port.width, spec.bits);
+        const equality = `((${port.name} & ${maskLiteral}) === (${bitsLiteral} & ${maskLiteral}))`;
+        const condition = entry.op === '==' ? equality : `!${equality}`;
+        lines.push(`  assign ${entry.msgWire} = ${condition} ? "PASS" : "FAIL";`);
+      }
+    }
+  }
+
   for (const port of clockPorts) {
     const signal = stimulus.signals[port.name];
     if (!signal || signal.kind !== 'clock') continue;
@@ -1007,6 +1535,27 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
     lines.push('  end');
   });
 
+  // Sequence stimulus: cycle explicit values every `step` ns.
+  for (const port of sequencePorts) {
+    const signal = stimulus.signals[port.name];
+    if (!signal || signal.kind !== 'sequence') continue;
+    const step = roundTime(signal.step);
+    const values = signal.values.map(value => value.toLowerCase());
+    lines.push('');
+    lines.push(`  // 序列信号 ${port.name}：步长 ${formatNs(step)} ns，${values.length} 个值循环`);
+    lines.push('  initial begin');
+    lines.push(`    ${port.name} = ${literal(port.width, values[0])};`);
+    if (values.length > 1) {
+      lines.push('    forever begin');
+      for (let i = 1; i < values.length; i += 1) {
+        lines.push(`      #${formatNs(step)} ${port.name} = ${literal(port.width, values[i])};`);
+      }
+      lines.push(`      #${formatNs(step)} ${port.name} = ${literal(port.width, values[0])};`);
+      lines.push('    end');
+    }
+    lines.push('  end');
+  }
+
   // Timeline events: initial value at time 0, then grouped by time.
   const initialAssignments: string[] = [];
   const eventsAt = new Map<number, { port: PortInfo; value: string }[]>();
@@ -1033,8 +1582,14 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
     list.push(entry);
     checksAt.set(entry.time, list);
   }
-  // Merge timeline stimulus events and output checkpoints chronologically.
-  const mergedTimes = [...new Set<number>([...eventsAt.keys(), ...checksAt.keys()])]
+  const assertsAt = new Map<number, AssertEntry[]>();
+  for (const entry of assertionEntries) {
+    const list = assertsAt.get(entry.time) ?? [];
+    list.push(entry);
+    assertsAt.set(entry.time, list);
+  }
+  // Merge timeline stimulus events, output checkpoints and assertions chronologically.
+  const mergedTimes = [...new Set<number>([...eventsAt.keys(), ...checksAt.keys(), ...assertsAt.keys()])]
     .filter(time => time > 0)
     .sort((a, b) => a - b);
   let lastTime = 0;
@@ -1046,7 +1601,11 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
   const emitCheckStrobe = (time: number, entry: CheckEntry) => {
     lines.push(`    $strobe("@@STIMCHK %0s ${formatNs(time)} ${entry.port.name} ${entry.spec.bits} %b", ${entry.msgWire}, ${entry.port.name});`);
   };
+  const emitAssertStrobe = (time: number, entry: AssertEntry) => {
+    lines.push(`    $strobe("@@STIMASSERT %0s ${formatNs(time)} ${entry.port.name} ${entry.op} ${entry.spec.bits} %b", ${entry.msgWire}, ${entry.port.name});`);
+  };
   for (const entry of checksAt.get(0) ?? []) emitCheckStrobe(0, entry);
+  for (const entry of assertsAt.get(0) ?? []) emitAssertStrobe(0, entry);
   for (const time of mergedTimes) {
     const delta = roundTime(time - lastTime);
     lines.push(`    #${formatNs(Math.max(delta, 0.001))};`);
@@ -1054,6 +1613,7 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
       lines.push(`    ${port.name} = ${literal(port.width, value)};`);
     }
     for (const entry of checksAt.get(time) ?? []) emitCheckStrobe(time, entry);
+    for (const entry of assertsAt.get(time) ?? []) emitAssertStrobe(time, entry);
     lastTime = time;
   }
   const remaining = roundTime(stop - lastTime);

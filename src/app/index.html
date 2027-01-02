@@ -165,6 +165,7 @@
             <button id="stim-auto" class="btn small" title="按端口名重新生成时钟、复位和默认输入">默认激励</button>
             <button id="stim-params" class="btn small" title="覆盖顶层模块的 parameter 参数" disabled>参数…</button>
             <button id="stim-checkpoints" class="btn small" title="在指定仿真时刻检查多个输出端口的期望值" disabled>检查点…</button>
+            <button id="stim-assertions" class="btn small" title="在指定仿真时刻对顶层输入/输出信号做 == / != 断言" disabled>断言…</button>
             <button id="stim-regression" class="btn small" title="批量运行 stimulus/*.ivstim 并汇总输出比较结果" disabled>批量回归</button>
             <span class="stim-sep"></span>
             <label for="stim-stop">结束时间</label>
@@ -426,6 +427,25 @@
     </form>
   </dialog>
 
+  <dialog id="assertion-dialog" class="dialog assertion-dialog">
+    <form id="assertion-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>激励断言</h2>
+        <button type="button" class="icon-btn" id="assertion-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-note">在指定仿真时刻对任意顶层输入或输出信号做轻量断言（== 或 !=，期望值复用 HEX/BIN 与 x/z/? 通配规则）。生成的 testbench 会在该时刻用 $strobe 输出 @@STIMASSERT PASS|FAIL；失败或缺失结果会影响运行状态与批量回归。输入断言可检查生成的激励，输出断言可检查任意时刻的响应。</div>
+        <div id="assertion-list" class="checkpoint-list assertion-list"></div>
+        <button type="button" class="btn small" id="assertion-add">＋ 添加断言</button>
+        <div class="dialog-error" id="assertion-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="assertion-cancel">取消</button>
+        <button type="submit" class="btn primary">保存断言</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="regression-dialog" class="dialog regression-dialog">
     <div class="dialog-form">
       <div class="dialog-header">
@@ -435,7 +455,7 @@
       <div class="dialog-body">
         <div id="regression-summary" class="ref-summary"></div>
         <div id="regression-list" class="regression-list"></div>
-        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口（含参数覆盖）、生成 testbench、仿真并检查结束时期望值与全部输出检查点；失败的激励会显示差异与日志尾部。</div>
+        <div class="dialog-note">按文件名顺序运行项目 stimulus/ 目录下所有 .ivstim 激励：自动读取端口（含参数覆盖）、生成 testbench、仿真并检查结束时期望值、全部输出检查点与激励断言；失败的激励会显示差异与日志尾部。</div>
       </div>
       <div class="dialog-footer">
         <button type="button" class="btn" id="regression-copy" disabled>复制报告</button>

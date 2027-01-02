@@ -9,10 +9,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  coerceStimulus, defaultRandomSignal, defaultStimulus, defaultTbModuleName, formatNs, generateTestbench,
+  coerceStimulus, defaultRandomSignal, defaultSequenceSignal, defaultStimulus, defaultTbModuleName,
+  findFreeTimelineTime, findSimSignalName, formatNs, generateTestbench,
   formatStimulusBits, isClockPort, parseExpectedBits, parseExpectedSpec, parseStimulusBits,
   parseStimulusMarker, renderStimulusTimelineSvg, resetPolarity, sanitizeParameterOverrides,
-  uniqueTbModuleName, validateStimulus, type Stimulus,
+  simTicksToNs, snapTimelineTime, stimulusValueAtTime, timelineDragTargetTime, timelineNewEventValue,
+  timelineSvgTimeFromClientX, timelineSvgXForTime, uniqueTbModuleName, validateStimulus, type Stimulus,
 } from '../src/app/stimulus';
 import { extractTopPorts } from '../src/app/ports';
 import { runStimulusRegression } from '../src/app/regression';
@@ -803,6 +805,382 @@ endmodule
       assert.ok(bad.summary.length > 0);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('timeline editing helpers: snapping, drag mapping, collisions and click insertion', () => {
+    assert.equal(snapTimelineTime(12.36, 100), 12.4);
+    assert.equal(snapTimelineTime(12.34, 100), 12.3);
+    assert.equal(snapTimelineTime(-5, 100), 0);
+    assert.equal(snapTimelineTime(200, 100), 100);
+    assert.equal(snapTimelineTime(7.3, 100, 0.5), 7.5);
+    assert.equal(snapTimelineTime(Number.NaN, 100), 0);
+    assert.equal(timelineSvgXForTime(0, 100), 26);
+    assert.equal(timelineSvgXForTime(100, 100), 708);
+    assert.equal(timelineSvgTimeFromClientX(timelineSvgXForTime(20, 80), 0, 720, 80), 20);
+    assert.equal(timelineSvgTimeFromClientX(-100, 0, 720, 80), 0);
+    assert.equal(timelineSvgTimeFromClientX(9999, 0, 720, 80), 80);
+
+    const startX = timelineSvgXForTime(10, 100);
+    const endX = timelineSvgXForTime(23.44, 100);
+    assert.equal(timelineDragTargetTime(10, startX, endX, 0, 720, 100), 23.4);
+    assert.equal(timelineDragTargetTime(10, startX, startX - 1000, 0, 720, 100), 0);
+    assert.equal(timelineDragTargetTime(95, startX, endX + 1000, 0, 720, 100), 100);
+
+    const events = [{ time: 0 }, { time: 10 }, { time: 10.1 }];
+    assert.equal(findFreeTimelineTime(events, 10, 100, 0.1, -1), 9.9);
+    assert.equal(findFreeTimelineTime(events, 10, 100, 0.1, 1), 10);
+    assert.equal(findFreeTimelineTime(events, 10.06, 100, 0.1, -1), 10.2);
+    assert.equal(findFreeTimelineTime(events, 0, 100, 0.1, -1), 0.1);
+
+    const timeline = {
+      kind: 'timeline' as const,
+      events: [{ time: 0, value: '0' }, { time: 20, value: '1' }],
+    };
+    assert.equal(timelineNewEventValue(timeline.events, 1, 5), '1');
+    assert.equal(timelineNewEventValue(timeline.events, 1, 25), '0');
+    const busEvents = [{ time: 0, value: '00000001' }, { time: 20, value: '00000010' }];
+    assert.equal(timelineNewEventValue(busEvents, 8, 25), '00000010');
+    assert.equal(timelineNewEventValue(busEvents, 8, 5), '00000001');
+
+    const tlSvg = renderStimulusTimelineSvg(timeline, PORTS[0], 80);
+    assert.match(tlSvg, /class="stim-timeline-svg" data-interactive="1"/);
+    assert.match(tlSvg, /class="stim-event-marker" data-stim-event-index="0"/);
+    assert.match(tlSvg, /class="stim-event-marker" data-stim-event-index="1"/);
+    assert.match(tlSvg, /tabindex="0" role="button"/);
+  });
+
+  await test('sequence stimulus: model, validation, SVG preview and generated TB cycles values', async () => {
+    assert.deepEqual(defaultSequenceSignal(1), { kind: 'sequence', step: 10, values: ['0', '1'] });
+    assert.deepEqual(defaultSequenceSignal(8), { kind: 'sequence', step: 10, values: ['00000000'] });
+    const seqPorts: PortInfo[] = [
+      { name: 'd', direction: 'input', width: 4, msb: 3, lsb: 0 },
+      { name: 'v', direction: 'input', width: 1, msb: 0, lsb: 0 },
+      { name: 'y', direction: 'output', width: 4, msb: 3, lsb: 0 },
+      { name: 'vo', direction: 'output', width: 1, msb: 0, lsb: 0 },
+    ];
+    const merged = coerceStimulus({
+      stopTime: 20,
+      signals: {
+        d: { kind: 'sequence', step: 5, values: ['0001', '1010', '001x'] },
+        v: { kind: 'sequence', step: 3, values: [] },
+      },
+    }, 'seqpass', seqPorts);
+    assert.deepEqual(merged.signals.d, { kind: 'sequence', step: 5, values: ['0001', '1010', '001x'] });
+    assert.deepEqual(merged.signals.v, { kind: 'sequence', step: 3, values: ['0'] });
+    assert.deepEqual(validateStimulus(merged, seqPorts), []);
+
+    const bad = defaultStimulus('seqpass', seqPorts);
+    bad.signals.d = { kind: 'sequence', step: 0.0001, values: [] };
+    bad.signals.v = { kind: 'sequence', step: 10, values: ['00'] };
+    const errors = validateStimulus(bad, seqPorts);
+    assert.ok(errors.some(error => error.includes('序列「d」步长')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('序列「d」至少需要一个值')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('序列「v」第 1 个值必须是 1 位')), errors.join('\n'));
+    const xz = defaultStimulus('seqpass', seqPorts);
+    xz.signals.d = { kind: 'sequence', step: 2, values: ['001x', 'z010'] };
+    assert.deepEqual(validateStimulus(xz, seqPorts), []);
+
+    const svg = renderStimulusTimelineSvg({ kind: 'sequence', step: 5, values: ['00', '01', '10', '11'] }, { ...seqPorts[0], width: 2, msb: 1, lsb: 0 }, 20);
+    assert.match(svg, /序列/);
+    assert.match(svg, /步长 5 ns/);
+    assert.match(svg, /4 个值循环/);
+    assert.match(svg, /fill="rgba\(243,185,102,0.12\)"/);
+    assert.match(svg, />00</);
+    assert.match(svg, />11</);
+    const seq1Svg = renderStimulusTimelineSvg({ kind: 'sequence', step: 5, values: ['0', '1'] }, seqPorts[1], 20);
+    assert.match(seq1Svg, /<path /);
+
+    const stimulus = defaultStimulus('seqpass', seqPorts);
+    stimulus.signals.d = { kind: 'sequence', step: 5, values: ['0001', '0010', '0100'] };
+    stimulus.signals.v = { kind: 'sequence', step: 3, values: ['0', '1'] };
+    stimulus.stopTime = 16;
+    assert.deepEqual(validateStimulus(stimulus, seqPorts), []);
+    const tb = generateTestbench(stimulus, seqPorts);
+    assert.match(tb.source, /序列信号 d：步长 5 ns，3 个值循环/);
+    assert.match(tb.source, /d = 4'b0001;/);
+    assert.match(tb.source, /#5 d = 4'b0010;/);
+    assert.match(tb.source, /#5 d = 4'b0100;/);
+    assert.match(tb.source, /#5 d = 4'b0001;/);
+    assert.match(tb.source, /v = 1'b0;/);
+    assert.match(tb.source, /#3 v = 1'b1;/);
+    assert.match(tb.source, /#3 v = 1'b0;/);
+    assert.equal((tb.source.match(/\$finish/g) ?? []).length, 1);
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-seq-'));
+    try {
+      await writeFile(path.join(dir, 'seqpass.v'), `module seqpass (
+  input  wire [3:0] d,
+  input  wire       v,
+  output wire [3:0] y,
+  output wire       vo
+);
+  assign y = d;
+  assign vo = v;
+endmodule
+`);
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_seqpass', '-o', 'sim.vvp', 'seqpass.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+      const run = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      const vcdText = await readFile(path.join(dir, 'iv_tb_seqpass.vcd'), 'utf8');
+      const parser = new VcdParser();
+      parser.append(vcdText);
+      parser.finish();
+      const ticksAt = (ns: number) => (ns * 1000) / parser.data.timescalePs;
+      const pick = (pathName: string, ns: number) => {
+        const variable = parser.data.varByPath.get(pathName);
+        assert.ok(variable, [...parser.data.varByPath.keys()].join(','));
+        return valueAtTime(parser.data, variable!, ticksAt(ns));
+      };
+      assert.equal(pick('iv_tb_seqpass.d', 0.1), '0001');
+      assert.equal(pick('iv_tb_seqpass.d', 4.9), '0001');
+      assert.equal(pick('iv_tb_seqpass.d', 5.1), '0010');
+      assert.equal(pick('iv_tb_seqpass.d', 10.1), '0100');
+      assert.equal(pick('iv_tb_seqpass.d', 15.1), '0001');
+      assert.equal(pick('iv_tb_seqpass.v', 0.1), '0');
+      assert.equal(pick('iv_tb_seqpass.v', 3.1), '1');
+      assert.equal(pick('iv_tb_seqpass.v', 6.1), '0');
+      assert.equal(pick('iv_tb_seqpass.v', 9.1), '1');
+      assert.equal(pick('iv_tb_seqpass.v', 12.1), '0');
+      assert.equal(pick('iv_tb_seqpass.v', 15.1), '1');
+      assert.equal(stimulusValueAtTime(stimulus.signals.d, seqPorts[0], 10.1), '0100');
+      assert.equal(stimulusValueAtTime(stimulus.signals.d, seqPorts[0], 15.1), '0001');
+      assert.equal(stimulusValueAtTime(stimulus.signals.v, seqPorts[1], 6.1), '0');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('stimulusValueAtTime matches clock, timeline, sequence and random generated TB', async () => {
+    const clock = { kind: 'clock' as const, period: 10, duty: 50, phase: 2, initial: '0' as const };
+    assert.equal(stimulusValueAtTime(clock, PORTS[0], 0), '0');
+    assert.equal(stimulusValueAtTime(clock, PORTS[0], 6.9), '0');
+    assert.equal(stimulusValueAtTime(clock, PORTS[0], 7), '1');
+    assert.equal(stimulusValueAtTime(clock, PORTS[0], 11.9), '1');
+    assert.equal(stimulusValueAtTime(clock, PORTS[0], 12), '0');
+    assert.equal(stimulusValueAtTime({ ...clock, initial: '1' }, PORTS[0], 6.9), '1');
+    assert.equal(stimulusValueAtTime({ ...clock, initial: '1' }, PORTS[0], 7), '0');
+    assert.equal(stimulusValueAtTime({ ...clock, initial: '1' }, PORTS[0], 12), '1');
+    assert.equal(stimulusValueAtTime({ kind: 'timeline', events: [{ time: 0, value: '01' }, { time: 10, value: '10' }] }, { ...PORTS[2], width: 2, msb: 1, lsb: 0 }, 9.9), '01');
+    assert.equal(stimulusValueAtTime({ kind: 'timeline', events: [{ time: 0, value: '01' }, { time: 10, value: '10' }] }, { ...PORTS[2], width: 2, msb: 1, lsb: 0 }, 10), '10');
+
+    assert.equal(simTicksToNs(12500), 12.5);
+    assert.equal(simTicksToNs(0), 0);
+    assert.equal(findSimSignalName('iv_tb_adder', 'a', ['iv_tb_adder.clk', 'iv_tb_adder.a', 'iv_tb_adder.dut.a']), 'iv_tb_adder.a');
+    assert.equal(findSimSignalName('iv_tb_adder', 'a', ['iv_tb_adder.dut.a']), null);
+    assert.equal(findSimSignalName('iv_tb_adder', 'a', ['a']), 'a');
+    assert.equal(findSimSignalName('', 'a', ['a']), 'a');
+
+    const randPorts: PortInfo[] = [
+      { name: 'a', direction: 'input', width: 8, msb: 7, lsb: 0 },
+      { name: 'b', direction: 'input', width: 40, msb: 39, lsb: 0 },
+      { name: 'c', direction: 'input', width: 1, msb: 0, lsb: 0 },
+      { name: 'y', direction: 'output', width: 8, msb: 7, lsb: 0 },
+    ];
+    const stimulus = defaultStimulus('rm', randPorts);
+    stimulus.signals.a = { kind: 'random', seed: 42, interval: 5, mode: 'uniform' };
+    stimulus.signals.b = { kind: 'random', seed: 7, interval: 4, mode: 'toggle' };
+    stimulus.signals.c = { kind: 'random', seed: 0, interval: 3, mode: 'uniform' };
+    stimulus.stopTime = 23;
+    const tb = generateTestbench(stimulus, randPorts);
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-valueat-'));
+    try {
+      await writeFile(path.join(dir, 'rm.v'), 'module rm(input wire [7:0] a, input wire [39:0] b, input wire c, output wire [7:0] y);\n  assign y = a;\nendmodule\n');
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_rm', '-o', 'sim.vvp', 'rm.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+      const run = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      const vcdText = await readFile(path.join(dir, 'iv_tb_rm.vcd'), 'utf8');
+      const parser = new VcdParser();
+      parser.append(vcdText);
+      parser.finish();
+      const ticksAt = (ns: number) => (ns * 1000) / parser.data.timescalePs;
+      for (const ns of [0.1, 2.5, 3.5, 4.5, 5.5, 7.5, 10.5, 15.5, 20.5, 22.5]) {
+        for (const [name, signal] of [['a', stimulus.signals.a], ['b', stimulus.signals.b], ['c', stimulus.signals.c]] as const) {
+          const variable = parser.data.varByPath.get(`iv_tb_rm.${name}`);
+          assert.ok(variable);
+          const actual = valueAtTime(parser.data, variable!, ticksAt(ns));
+          const expected = stimulusValueAtTime(signal, randPorts.find(port => port.name === name)!, ns);
+          assert.equal(expected, actual, `${name} @ ${ns} ns`);
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('assertions: coercion, validation, markers, generated TB and regression failures', async () => {
+    const base = defaultStimulus('adder', PORTS);
+    const valid: Stimulus = JSON.parse(JSON.stringify(base));
+    valid.assertions = [
+      { time: 0, signal: 'a', op: '==', value: '0x00' },
+      { time: 10, signal: 'sum', op: '!=', value: '0b00000000x' },
+      { time: 20, signal: 'clk', op: '==', value: '1' },
+    ];
+    assert.deepEqual(validateStimulus(valid, PORTS), []);
+
+    const withInout: PortInfo[] = [...PORTS, { name: 'io', direction: 'inout', width: 1, msb: 0, lsb: 0 }];
+    const badArray = defaultStimulus('adder', PORTS);
+    (badArray as unknown as Record<string, unknown>).assertions = 'bad';
+    assert.ok(validateStimulus(badArray, PORTS).some(error => error.includes('断言配置必须为数组')));
+    const bad = defaultStimulus('adder', PORTS);
+    bad.assertions = [
+      { time: -1, signal: 'a', op: '==', value: '0' },
+      { time: 5, signal: 'missing', op: '==', value: '0' },
+      { time: 6, signal: 'sum', op: '==', value: '0xgg' },
+      { time: 7, signal: 'sum', op: '==', value: '' },
+      { time: 8, signal: 'sum', op: '~~' as '==', value: '0' },
+      { time: 9, signal: 'sum', op: '==', value: '0x0' },
+      { time: 9, signal: 'sum', op: '==', value: '0x0' },
+      { time: Number.NaN, signal: 'sum', op: '==', value: '0' },
+      { time: 10, signal: 'io', op: '==', value: '0' },
+    ];
+    const errors = validateStimulus(bad, withInout);
+    assert.ok(errors.some(error => error.includes('断言时间') && error.includes('超出范围')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('信号「missing」无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('期望值无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('期望值为空')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('比较操作符无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('重复')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('断言时间无效')), errors.join('\n'));
+    assert.ok(errors.some(error => error.includes('信号「io」无效')), errors.join('\n'));
+
+    const merged = coerceStimulus({
+      stopTime: 50,
+      signals: {},
+      assertions: [
+        { time: 5, signal: 'a', op: '==', value: ' 0x01 ' },
+        { time: 6, signal: 'clk', op: '!=', value: '1' },
+        { time: 7, signal: 'sum', op: '==', value: '0x1' },
+        { time: 8, signal: 'a', op: '~', value: '0' },
+        { time: 9, signal: 'missing', op: '==', value: '0' },
+        { time: 10, signal: 'a', op: '==', value: '' },
+      ],
+    }, 'adder', PORTS);
+    assert.deepEqual(merged.assertions, [
+      { time: 5, signal: 'a', op: '==', value: '0x01' },
+      { time: 6, signal: 'clk', op: '!=', value: '1' },
+      { time: 7, signal: 'sum', op: '==', value: '0x1' },
+    ]);
+
+    assert.deepEqual(parseStimulusMarker('@@STIMASSERT PASS 10 a == 00000001 00000001'), {
+      kind: 'assert', status: 'PASS', time: 10, port: 'a', op: '==', expected: '00000001', actual: '00000001',
+    });
+    assert.deepEqual(parseStimulusMarker('@@STIMASSERT FAIL 12.5 y != 00 01'), {
+      kind: 'assert', status: 'FAIL', time: 12.5, port: 'y', op: '!=', expected: '00', actual: '01',
+    });
+    assert.equal(parseStimulusMarker('@@STIMASSERT PASS bad a == 0 0'), null);
+
+    const mirrorV = `module mirror (
+  input  wire [1:0] a,
+  output wire [1:0] y
+);
+  assign y = ~a;
+endmodule
+`;
+    const mirrorPorts: PortInfo[] = [
+      { name: 'a', direction: 'input', width: 2, msb: 1, lsb: 0 },
+      { name: 'y', direction: 'output', width: 2, msb: 1, lsb: 0 },
+    ];
+    const stimulus = defaultStimulus('mirror', mirrorPorts);
+    stimulus.signals.a = { kind: 'timeline', events: [{ time: 0, value: '00' }, { time: 20, value: '01' }, { time: 40, value: '10' }] };
+    stimulus.stopTime = 60;
+    stimulus.assertions = [
+      { time: 0, signal: 'a', op: '==', value: '0b00' },
+      { time: 10, signal: 'y', op: '==', value: '0b11' },
+      { time: 20, signal: 'a', op: '==', value: '0b01' },
+      { time: 30, signal: 'y', op: '!=', value: '0b0?' },
+      { time: 40, signal: 'a', op: '==', value: '0b1?' },
+      { time: 60, signal: 'y', op: '==', value: '0b01' },
+    ];
+    assert.deepEqual(validateStimulus(stimulus, mirrorPorts), []);
+    const tb = generateTestbench(stimulus, mirrorPorts);
+    assert.match(tb.source, /@@STIMASSERT %0s 0 a == 00/);
+    assert.match(tb.source, /@@STIMASSERT %0s 30 y != 00/);
+    assert.match(tb.source, /assign __stim_assert_msg_3 = !\(\(y & 2'b10\) === \(2'b00 & 2'b10\)\) \? "PASS" : "FAIL";/);
+    assert.equal((tb.source.match(/\$finish/g) ?? []).length, 1);
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'ivstudio-assert-'));
+    try {
+      await writeFile(path.join(dir, 'mirror.v'), mirrorV);
+      await writeFile(path.join(dir, 'tb.v'), tb.source);
+      const compiled = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_mirror', '-o', 'sim.vvp', 'mirror.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
+      const pass = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+      assert.match(pass.stdout, /@@STIMASSERT PASS 0 a == 00 00/);
+      assert.match(pass.stdout, /@@STIMASSERT PASS 10 y == 11 11/);
+      assert.match(pass.stdout, /@@STIMASSERT PASS 20 a == 01 01/);
+      assert.match(pass.stdout, /@@STIMASSERT PASS 30 y != 00 10/);
+      assert.match(pass.stdout, /@@STIMASSERT PASS 40 a == 10 10/);
+      assert.match(pass.stdout, /@@STIMASSERT PASS 60 y == 01 01/);
+      assert.doesNotMatch(pass.stdout, /@@STIMASSERT FAIL/);
+
+      const failing: Stimulus = JSON.parse(JSON.stringify(stimulus));
+      failing.assertions!.push({ time: 50, signal: 'y', op: '==', value: '0b00' });
+      failing.assertions!.push({ time: 55, signal: 'a', op: '==', value: '0b00' });
+      const tbFail = generateTestbench(failing, mirrorPorts);
+      await writeFile(path.join(dir, 'tb.v'), tbFail.source);
+      const compiledFail = spawnSync(iverilogPath, ['-g2005', '-s', 'iv_tb_mirror', '-o', 'sim.vvp', 'mirror.v', 'tb.v'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(compiledFail.status, 0, compiledFail.stdout + compiledFail.stderr);
+      const runFail = spawnSync(vvpPath, ['sim.vvp'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(runFail.status, 0, runFail.stdout + runFail.stderr);
+      assert.match(runFail.stdout, /@@STIMASSERT FAIL 50 y == 00 01/);
+      assert.match(runFail.stdout, /@@STIMASSERT FAIL 55 a == 00 10/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // Regression: assertion failures and missing assertion results fail the run.
+    const inv = 'module inv(input wire a, output wire y);\n  assign y = ~a;\nendmodule\n';
+    const early = '`timescale 1ns/1ps\nmodule early(input wire a, output wire y);\n  assign y = a;\n  initial #1 $finish;\nendmodule\n';
+    const { dir: regDir, project } = await makeProject({ 'inv.v': inv, 'early.v': early });
+    try {
+      await import('node:fs/promises').then(fs => fs.mkdir(path.join(regDir, 'stimulus'), { recursive: true }));
+      const baseStim = {
+        version: 1, top: 'inv', stopTime: 20,
+        signals: { a: { kind: 'timeline', events: [{ time: 0, value: '0' }, { time: 10, value: '1' }] } },
+      };
+      await writeFile(path.join(regDir, 'stimulus', 'a_assert_pass.ivstim'), JSON.stringify({
+        ...baseStim,
+        expect: { y: '0' },
+        assertions: [
+          { time: 5, signal: 'y', op: '==', value: '1' },
+          { time: 15, signal: 'a', op: '==', value: '1' },
+        ],
+      }));
+      await writeFile(path.join(regDir, 'stimulus', 'b_assert_fail.ivstim'), JSON.stringify({
+        ...baseStim,
+        assertions: [
+          { time: 5, signal: 'y', op: '==', value: '0' },
+          { time: 10, signal: 'a', op: '!=', value: '1' },
+        ],
+      }));
+      await writeFile(path.join(regDir, 'stimulus', 'c_assert_missing.ivstim'), JSON.stringify({
+        version: 1, top: 'early', stopTime: 20,
+        signals: { a: { kind: 'timeline', events: [{ time: 0, value: '0' }] } },
+        assertions: [{ time: 5, signal: 'y', op: '==', value: '0' }],
+      }));
+      const result = await runStimulusRegression(project, iverilogPath, vvpPath);
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.passed, 1, JSON.stringify(result));
+      assert.equal(result.failed, 2, JSON.stringify(result));
+      const pass = result.items.find(item => item.file.endsWith('a_assert_pass.ivstim'))!;
+      assert.equal(pass.ok, true, JSON.stringify(pass));
+      assert.match(pass.summary, /1 个输出全部匹配（含 2 个断言）/);
+      const fail = result.items.find(item => item.file.endsWith('b_assert_fail.ivstim'))!;
+      assert.equal(fail.ok, false);
+      assert.match(fail.summary, /断言 y @ 5 ns（==）：断言失败/);
+      assert.match(fail.summary, /断言 a @ 10 ns（!=）：断言失败/);
+      assert.match(fail.output ?? '', /@@STIMASSERT FAIL 5 y/);
+      const missing = result.items.find(item => item.file.endsWith('c_assert_missing.ivstim'))!;
+      assert.equal(missing.ok, false);
+      assert.match(missing.summary, /断言 y @ 5 ns：未输出比较结果/);
+    } finally {
+      await rm(regDir, { recursive: true, force: true });
     }
   });
 

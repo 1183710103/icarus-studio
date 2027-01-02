@@ -50,6 +50,11 @@ import {
 import {
   LARGE_SCOPE_RENDER_LIMIT, QIS_MAX_BITS, QIS_MAX_PARTS, qisInteractivePolicy, shouldDeferScopeRender,
 } from '../src/app/netlist-scale';
+import type { PortInfo } from '../src/app/protocol';
+import {
+  findFreeTimelineTime, findSimSignalName, simTicksToNs, snapTimelineTime, stimulusValueAtTime,
+  timelineNewEventValue, timelineSvgTimeFromClientX, timelineSvgXForTime,
+} from '../src/app/stimulus';
 
 let passed = 0;
 const failures: string[] = [];
@@ -1102,6 +1107,32 @@ b11111111 "
     } finally {
       await rm(parent, { recursive: true, force: true });
     }
+  });
+
+  await test('stimulus timeline mapping and paused-simulation value helpers', () => {
+    assert.equal(snapTimelineTime(12.36, 100), 12.4);
+    assert.equal(snapTimelineTime(12.34, 100), 12.3);
+    assert.equal(snapTimelineTime(120, 100), 100);
+    assert.equal(snapTimelineTime(7.3, 100, 0.5), 7.5);
+    assert.equal(timelineSvgXForTime(0, 100), 26);
+    assert.equal(timelineSvgXForTime(100, 100), 708);
+    assert.equal(timelineSvgTimeFromClientX(timelineSvgXForTime(25, 100), 0, 720, 100), 25);
+    assert.equal(findFreeTimelineTime([{ time: 0 }, { time: 10 }], 10, 100, 0.1, -1), 10.1);
+    assert.equal(findFreeTimelineTime([{ time: 0 }, { time: 10 }], 10, 100, 0.1, 1), 10);
+    assert.equal(timelineNewEventValue([{ time: 0, value: '0' }], 1, 5), '1');
+    assert.equal(timelineNewEventValue([{ time: 0, value: '00000001' }], 8, 5), '00000001');
+
+    const clockPort: PortInfo = { name: 'clk', direction: 'input', width: 1, msb: 0, lsb: 0 };
+    const busPort: PortInfo = { name: 'a', direction: 'input', width: 4, msb: 3, lsb: 0 };
+    assert.equal(stimulusValueAtTime({ kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' }, clockPort, 5), '1');
+    assert.equal(stimulusValueAtTime({ kind: 'clock', period: 10, duty: 50, phase: 0, initial: '0' }, clockPort, 10), '0');
+    assert.equal(stimulusValueAtTime({ kind: 'timeline', events: [{ time: 0, value: '0000' }, { time: 10, value: '1010' }] }, busPort, 10), '1010');
+    assert.equal(stimulusValueAtTime({ kind: 'sequence', step: 5, values: ['0001', '0010'] }, busPort, 4.9), '0001');
+    assert.equal(stimulusValueAtTime({ kind: 'sequence', step: 5, values: ['0001', '0010'] }, busPort, 5), '0010');
+    assert.equal(stimulusValueAtTime({ kind: 'sequence', step: 5, values: ['0001', '0010'] }, busPort, 10.1), '0001');
+    assert.equal(simTicksToNs(12500), 12.5);
+    assert.equal(findSimSignalName('iv_tb_top', 'a', new Set(['iv_tb_top.a', 'iv_tb_top.clk'])), 'iv_tb_top.a');
+    assert.equal(findSimSignalName('iv_tb_top', 'a', ['iv_tb_top.clk']), null);
   });
 
   await test('VCD worker delta streaming equals full parse across chunk boundaries', () => {

@@ -21,12 +21,16 @@ interface StimulusMarkerResults {
   exp: Map<string, 'PASS' | 'FAIL'>;
   chk: Map<string, 'PASS' | 'FAIL'>;
   chkFailures: { key: string; time: number; port: string }[];
+  assert: Map<string, 'PASS' | 'FAIL'>;
+  assertFailures: { key: string; time: number; port: string; op?: string }[];
 }
 
 function parseStimulusMarkers(output: string): StimulusMarkerResults {
   const exp = new Map<string, 'PASS' | 'FAIL'>();
   const chk = new Map<string, 'PASS' | 'FAIL'>();
   const chkFailures: { key: string; time: number; port: string }[] = [];
+  const assertion = new Map<string, 'PASS' | 'FAIL'>();
+  const assertFailures: { key: string; time: number; port: string; op?: string }[] = [];
   for (const rawLine of output.split(/\r?\n/)) {
     const marker = parseStimulusMarker(rawLine);
     if (!marker) continue;
@@ -38,12 +42,19 @@ function parseStimulusMarkers(output: string): StimulusMarkerResults {
     }
     const time = roundTime(marker.time ?? 0);
     const key = `${formatNs(time)}:${marker.port}`;
+    if (marker.kind === 'assert') {
+      const previous = assertion.get(key);
+      if (previous === 'FAIL' || marker.status === 'FAIL') assertion.set(key, 'FAIL');
+      else assertion.set(key, 'PASS');
+      if (marker.status === 'FAIL') assertFailures.push({ key, time, port: marker.port, op: marker.op });
+      continue;
+    }
     const previous = chk.get(key);
     if (previous === 'FAIL' || marker.status === 'FAIL') chk.set(key, 'FAIL');
     else chk.set(key, 'PASS');
     if (marker.status === 'FAIL') chkFailures.push({ key, time, port: marker.port });
   }
-  return { exp, chk, chkFailures };
+  return { exp, chk, chkFailures, assert: assertion, assertFailures };
 }
 
 export async function runStimulusRegression(
@@ -99,6 +110,11 @@ export async function runStimulusRegression(
           }
         }
       }
+      const assertionChecks = (stimulus.assertions ?? []).map(assertion => ({
+        time: roundTime(assertion.time),
+        signal: assertion.signal,
+        op: assertion.op,
+      }));
       let output = '';
       let session: SimSession | undefined;
       try {
@@ -168,6 +184,22 @@ export async function runStimulusRegression(
           const message = `检查点 ${fail.port} @ ${formatNs(fail.time)} ns：输出不匹配`;
           if (!failures.includes(message)) failures.push(message);
         }
+        const expectedAssertKeys = new Set<string>();
+        for (const check of assertionChecks) {
+          const key = `${formatNs(check.time)}:${check.signal}`;
+          expectedAssertKeys.add(key);
+          const state = markers.assert.get(key);
+          if (!state) {
+            failures.push(`断言 ${check.signal} @ ${formatNs(check.time)} ns：未输出比较结果`);
+          } else if (state === 'FAIL') {
+            failures.push(`断言 ${check.signal} @ ${formatNs(check.time)} ns（${check.op}）：断言失败`);
+          }
+        }
+        for (const fail of markers.assertFailures) {
+          if (expectedAssertKeys.has(fail.key)) continue;
+          const message = `断言 ${fail.port} @ ${formatNs(fail.time)} ns${fail.op ? `（${fail.op}）` : ''}：断言失败`;
+          if (!failures.includes(message)) failures.push(message);
+        }
         if (failures.length) {
           items.push({
             file, top, ok: false, status: 'failed',
@@ -177,10 +209,17 @@ export async function runStimulusRegression(
         } else {
           const finalCount = expectedPorts.length;
           const checkCount = checkpointChecks.length;
+          const assertCount = assertionChecks.length;
           let summary: string;
-          if (finalCount && checkCount) summary = `${finalCount} 个输出全部匹配（含 ${checkCount} 个检查点）`;
-          else if (finalCount) summary = `${finalCount} 个输出全部匹配`;
+          if (finalCount && (checkCount || assertCount)) {
+            const parts: string[] = [];
+            if (checkCount) parts.push(`${checkCount} 个检查点`);
+            if (assertCount) parts.push(`${assertCount} 个断言`);
+            summary = `${finalCount} 个输出全部匹配（含 ${parts.join('、')}）`;
+          } else if (finalCount) summary = `${finalCount} 个输出全部匹配`;
+          else if (checkCount && assertCount) summary = `${checkCount} 个检查点、${assertCount} 个断言全部匹配`;
           else if (checkCount) summary = `${checkCount} 个检查点全部匹配`;
+          else if (assertCount) summary = `${assertCount} 个断言全部通过`;
           else summary = '运行完成（未设置期望值）';
           items.push({
             file, top, ok: true, status: 'passed',
