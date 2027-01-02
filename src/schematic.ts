@@ -212,6 +212,8 @@ export class Schematic {
   private portWidths = new Map<string, number>();
   private portRadices = new Map<Signal, Radix>();
   private groups: { shape: SVGGElement; part: Part }[] = [];
+  private focusPartIds = new Set<string>();
+  private focusCenterPending = false;
 
   constructor(
     private host: HTMLElement,
@@ -369,6 +371,10 @@ export class Schematic {
       if (this.critical) this.setCriticalPath(this.critical);
       this.layer.replaceChildren(drawing);
       this.host.replaceChildren(this.layer);
+      this.paintFocusParts();
+      if (this.focusPartIds.size && this.focusCenterPending) {
+        requestAnimationFrame(() => { if (this.focusCenterPending) this.centerOnFocus(); });
+      }
     };
     layout.postMessage({ boxes: nodes.map(node => node.box), kinds: nodes.map(node => node.kind), nodes: elkNodes, edges, groups: ends, labelLengths } satisfies LayoutRequest);
   }
@@ -436,6 +442,7 @@ export class Schematic {
     const height = px(box.height);
     const group = svg('g', { class: 'part', 'data-name': part.name, transform: `translate(${px(box.x)},${px(box.y)})` });
     if (part.type === this.highlights) group.classList.add('highlight');
+    if (this.focusPartIds.has(part.id)) group.classList.add('cross-probe');
     if (isAdapter(part)) group.classList.add('bus-adapter');
     const signal = part.signal ? signals.get(part.signal) : undefined;
     const active = part.child || signal?.editable;
@@ -725,6 +732,77 @@ export class Schematic {
         }
       }
     }
+  }
+
+  /** Remove the schematic and stop any pending layout worker. */
+  clear() {
+    this.layout?.terminate();
+    this.layout = undefined;
+    this.cancelZoom();
+    this.drawing = undefined;
+    this.current = undefined;
+    this.wires = []; this.labels = []; this.groups = [];
+    this.overlay = undefined;
+    this.traces.clear();
+    this.focusPartIds.clear();
+    this.focusCenterPending = false;
+    this.pinnedNet = undefined;
+    this.layer.replaceChildren();
+    this.host.replaceChildren();
+  }
+
+  private paintFocusParts() {
+    for (const { shape, part } of this.groups) {
+      shape.classList.toggle('cross-probe', this.focusPartIds.has(part.id));
+    }
+  }
+
+  clearFocusParts() {
+    if (!this.focusPartIds.size) return;
+    this.focusPartIds.clear();
+    this.focusCenterPending = false;
+    this.paintFocusParts();
+  }
+
+  /** Highlight matching parts and pan them into the center of the view. */
+  focusParts(partIds: string[]) {
+    this.focusPartIds = new Set(partIds);
+    this.focusCenterPending = true;
+    this.paintFocusParts();
+    if (this.drawing) {
+      requestAnimationFrame(() => { if (this.focusCenterPending) this.centerOnFocus(); });
+    }
+  }
+
+  private centerOnFocus() {
+    if (!this.drawing || !this.focusPartIds.size) {
+      this.focusCenterPending = false;
+      return;
+    }
+    const hostRect = this.host.getBoundingClientRect();
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const { shape, part } of this.groups) {
+      if (!this.focusPartIds.has(part.id)) continue;
+      const rect = shape.getBoundingClientRect();
+      if (!rect.width && !rect.height) continue;
+      left = Math.min(left, rect.left);
+      top = Math.min(top, rect.top);
+      right = Math.max(right, rect.right);
+      bottom = Math.max(bottom, rect.bottom);
+    }
+    if (!Number.isFinite(left)) {
+      this.focusCenterPending = false;
+      return;
+    }
+    const hostWidth = hostRect.width || this.host.clientWidth || 600;
+    const hostHeight = hostRect.height || this.host.clientHeight || 400;
+    const centerX = (left + right) / 2 - hostRect.left;
+    const centerY = (top + bottom) / 2 - hostRect.top;
+    this.shift.x += hostWidth / 2 - centerX;
+    this.shift.y += hostHeight / 2 - centerY;
+    this.manualView = true;
+    this.focusCenterPending = false;
+    this.resize();
   }
 
   fit() {

@@ -38,6 +38,7 @@ const api: IpcApi = {
   extractPorts: (req) => ipcRenderer.invoke('stimulus:ports', req),
   runStimulusRegression: () => ipcRenderer.invoke('stimulus:regression'),
   saveFile: (req) => ipcRenderer.invoke('dialog:saveFile', req),
+  openTextFile: (req) => ipcRenderer.invoke('dialog:openTextFile', req),
   openReferenceVcd: () => ipcRenderer.invoke('dialog:openReferenceVcd'),
   readReferenceVcd: (filePath) => ipcRenderer.invoke('reference:readVcd', filePath),
   onSimEvent: (callback: (event: SimEvent) => void) => {

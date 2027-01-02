@@ -35,6 +35,26 @@ export interface DebugSettings {
   watches: string[];
 }
 
+/** Configurable netlist schematic / QIS palette. All colors are #rrggbb. */
+export interface NetlistPalette {
+  logic0: string;
+  logic1: string;
+  logicX: string;
+  logicZ: string;
+  cellStroke: string;
+  cellFill: string;
+  inputStroke: string;
+  inputFill: string;
+  outputStroke: string;
+  outputFill: string;
+  inoutStroke: string;
+  inoutFill: string;
+  busOutline: string;
+  background: string;
+  critical: string;
+  waveBackground: string;
+}
+
 export interface ProjectConfig {
   name: string;
   standard: Standard;
@@ -54,6 +74,8 @@ export interface ProjectConfig {
   lint: LintSettings;
   timing: TimingSettings;
   debug: DebugSettings;
+  /** Netlist schematic and QIS waveform color palette. */
+  netlistPalette: NetlistPalette;
   /** Absolute path of the last selected reference/golden VCD, or empty. */
   referenceVcd: string;
 }
@@ -250,6 +272,17 @@ export interface ReferenceVcdFile {
   text: string;
 }
 
+export interface OpenTextFileRequest {
+  title?: string;
+  filters?: { name: string; extensions: string[] }[];
+}
+
+export interface TextFile {
+  path: string;
+  name: string;
+  text: string;
+}
+
 export interface SaveFileRequest {
   title?: string;
   defaultPath?: string;
@@ -316,6 +349,7 @@ export interface IpcApi {
   extractPorts(req: { buffers: BufferInput[]; top: string }): Promise<PortInfo[]>;
   runStimulusRegression(): Promise<RegressionResult>;
   saveFile(req: SaveFileRequest): Promise<string | null>;
+  openTextFile(req?: OpenTextFileRequest): Promise<TextFile | null>;
   openReferenceVcd(): Promise<ReferenceVcdFile | null>;
   readReferenceVcd(filePath: string): Promise<ReferenceVcdFile>;
   onSimEvent(callback: (event: SimEvent) => void): () => void;

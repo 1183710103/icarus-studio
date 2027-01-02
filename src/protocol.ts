@@ -33,6 +33,7 @@ export interface Port {
   offset?: number;
   upto?: number;
   signed?: number;
+  attributes?: Record<string, string>;
 }
 export interface Net {
   bits: Bit[];
@@ -47,6 +48,7 @@ export interface Cell {
   parameters: Record<string, string>;
   connections: Record<string, Bit[]>;
   port_directions: Record<string, Direction>;
+  attributes?: Record<string, string>;
 }
 export interface Module {
   memories?: Record<string, { width: number; size: number; start_offset: number; hide_name: number }>;

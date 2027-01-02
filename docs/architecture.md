@@ -39,8 +39,9 @@
 6. **波形查看器**：新写（参考项目 `wave.ts` 不直接复用），VCD 流式解析 + 实时追加；
    Icarus 与 QIS 数据源统一成同一波形模型。
 7. **网表/原理图**：直接改造复用参考项目的 `design/cells/simulation/native-memory/schematic/symbols/
-   routing/optimize-layout/critical-path/memory*/palette-editor` 等模块，补充：
-   分层懒加载与 20 万 LUT 规模的降级渲染、资源统计、交叉探测、中文单语、Verilog-2005 约束。
+   routing/optimize-layout/critical-path/memory*` 等模块，补充：配色预设/自定义持久化（`netlist-palette.ts`）、
+   存储器文本映像导入导出（`memory-image.ts`）、大层级按需渲染占位与 QIS 阈值策略（`netlist-scale.ts`）、
+   双向交叉探测（`cross-probe.ts`）、资源统计、中文单语、Verilog-2005 约束。
 8. **界面汉化与离线**：M1 清理参考项目的双语切换与 SystemVerilog 入口；打包时内置补丁版
    Icarus、Yosys、slang 及数据文件，禁用 Electron 远程内容。
 
@@ -74,7 +75,7 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
 | 参考项目模块 | 处理 |
 | --- | --- |
 | `design.ts`, `protocol.ts`, `cells.ts`, `simulation.ts`, `sim-worker.ts`, `native-memory.ts` | 已原样移植，M2 改造（Verilog-2005、资源统计、Stimulus 接入） |
-| `schematic.ts`, `symbols.ts`, `routing.ts`, `schematic-nets.ts`, `optimize-layout.ts`, `layout-worker.ts`, `critical-path.ts`, `memory*.ts`, `palette-editor.ts` | 已原样移植，M2 增强（层次导航、搜索、导出、LOD、交叉探测） |
+| `schematic.ts`, `symbols.ts`, `routing.ts`, `schematic-nets.ts`, `optimize-layout.ts`, `layout-worker.ts`, `critical-path.ts`, `memory*.ts` | 已移植并持续增强（层次导航、搜索、导出、LOD、双向交叉探测、配色、存储器映像、按需渲染） |
 | `lint-rules.ts`, `diagnostic-zh.ts`, `lint-config.ts` | 已移植，M4 接入自研语言服务 |
 | `backend.ts`, `main.ts`, `preload.ts`, `workspace.ts`, `i18n.ts`, `style.css`, `index.html`, `tabs.ts`, `source-editor.ts` | 作为骨架参考，M1 重写为中文单语项目制工作台 |
 | `wave.ts` | 已被 `src/app/vcd.ts` + `src/app/waveform.ts` 新波形引擎取代（旧文件仅保留不参与构建） |
@@ -125,15 +126,27 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
   - QIS 快速交互仿真（Worker）：实时值着色、点击输入翻转、时间滑块/播放、当前值详情、关键路径高亮与延时——已完成；
     时序设置对话框（单元延时覆盖、时钟周期、结束时间、余量/级数统计，保存到 `ivstudio.json` 并同步 QIS 与关键路径）——已完成；
   - 资源统计（单元/类型分布/FF/LUT/线网位/最长逻辑级数/图元数）——已完成；
-  - 大规模保护：图元总数 > 20000 关闭 QIS，原理图仍可用——已完成基础降级；
-  - 源码交叉探测（网表 → RTL 文件行）——已完成；
+  - 大规模保护与惰性渲染（已完成）：`netlist-scale.ts` 明确 QIS 上限为图元 ≤ 50000 且位宽 ≤ 400000，
+    超出时在状态栏/资源面板显示原因并关闭 QIS；单个作用域超过 1200 个图元时原理图先显示按需渲染占位页
+    （支持筛选、直接进入子模块、点击渲染完整层级），布局完成后再适配视图；统计/存储器侧栏截断或分页并跳过
+    隐藏面板刷新。已知限制：Design 编译仍预先展开层次，超大层级完整 SVG 渲染仍受布局/绘制性能限制；
+  - 源码交叉探测（已完成）：正向网表 → RTL 文件行沿用 `resolvePartSourceLocation`；反向源码 → 原理图通过
+    `cross-probe.ts` 按 `src` 属性（支持范围与多位置、子模块作用域、线网/模块回退）定位，顶栏「定位网表」或
+    编辑器右键「在网表中定位当前源码」触发，自动切到网表、进入作用域并高亮/居中元件，多处匹配在「选中项」
+    列出并可切换；
   - 存储器查看/编辑器（已完成）：`rtl-mem` 模板保留 `$mem` 单元并输出 `.ivstudio_source.json` 恢复存储器元数据；
-    网表侧栏「存储器」页显示并编辑 RAM/ROM 字值，支持分页、进制切换、光标时刻 deposit 写入——已完成；
+    网表侧栏「存储器」页显示并编辑 RAM/ROM 字值，支持分页、进制切换、光标时刻 deposit 写入；支持
+    `$readmemh/$readmemb` 风格文本映像导入（主进程 `dialog:openTextFile`，支持注释/@地址/X-Z/位宽与范围校验，
+    可选择写入当前光标时刻或初始 0 ns，拒绝 ROM/只读/展开存储器及不可写地址）与导出（`dialog:saveFile`，
+    按当前光标时刻或初始值输出 HEX/BIN，非零起始地址写 @ 标记）——已完成；
   - QIS 波形面板（已完成）：Worker 输出被观察信号波形，侧栏「QIS 波形」页内置轻量 Canvas 波形，支持添加/移除
-    信号、点击移动时间光标、读取当前值并与写入/播放联动——已完成；
+    信号、点击移动时间光标、读取当前值并与写入/播放联动；新增放大/缩小/适应按钮、滚轮锚点缩放、拖动平移、
+    可见时间范围与网格标签，缩放/平移纯函数位于 `src/app/qis-wave-view.ts`——已完成；
   - QIS 载入激励（已完成）：网表工具栏「载入激励」读取 `stimulus/<顶层>.ivstim`，通过 Worker 原子 mutation
     重置仿真时钟/输入时间线并同步 QIS 时间轴——已完成；
-  - 未包含：配色编辑、波形/源码 → 原理图反向探测（见 M2 报告）。
+  - 配色编辑（已完成）：`netlist-palette.ts` 提供默认/高对比度/经典蓝调/暖色琥珀预设与自定义颜色规范化，
+    `ProjectConfig.netlistPalette` 保存到 `ivstudio.json`；网表工具栏「配色…」中文对话框支持实时预览、
+    取消还原与应用持久化，同时作用于 Schematic 与 QIS 波形——已完成。
 - **M3 无 TB 激励 + 导出 TB（核心已交付，见 `docs/m3-report.md`）**：
   - Stimulus 模型（时钟/时间线，JSON 保存为 `stimulus/<top>.ivstim`）——已完成；
   - 顶部输入端口提取（编译 + vvp 调试协议 READY/TREE，无需解析 Verilog）——已完成；
@@ -149,8 +162,8 @@ Web Workers：布局布线、QIS 网表仿真、波形解析、语言索引
   - 批量激励回归（已完成）：`src/app/regression.ts` 顺序读取 `stimulus/*.ivstim`，执行端口提取、TB 生成/仿真与
     `@@STIMEXP` 结果检查，汇总通过/失败、日志并支持复制报告——已完成；
   - 未包含：图形化拖拽时间线、随机/握手序列/断言检查、暂停时实时改激励（见 M3 报告）。
-- **M2/M3 后续打磨**：可配置快速仿真配色、波形与源码到原理图的反向交叉探测、综合参数覆盖、
-  大网表按需加载与性能验证、激励图形化时间线与断言。
+- **M2/M3 后续打磨**：配色与源码→原理图反向探测、大层级按需渲染、存储器映像导入导出与 QIS 波形缩放已交付；
+  仍待完善：综合参数覆盖、更彻底的层次惰性编译/虚拟化渲染、超大存储器导入导出性能、激励图形化时间线与断言。
 - **M4 完善与打包（部分已交付，见 `docs/m4-report.md`）**：
   - 语言服务（已交付）：轻量项目符号索引（模块/端口/参数/信号/实例/函数/命名端口标签、跨文件解析、容错解析）；
     支持项目宏定义与文件内 `` `define``/`` `ifdef`` 等条件编译预处理（保持行列偏移），并索引 function/task

@@ -48,6 +48,9 @@
       <button id="btn-view-code" class="seg-btn active">代码</button>
       <button id="btn-view-netlist" class="seg-btn" disabled>网表</button>
     </div>
+    <div class="toolbar-group">
+      <button id="btn-locate-netlist" class="btn" title="在网表原理图中定位当前源码行或选区（也可在编辑器右键菜单使用）" disabled>定位网表</button>
+    </div>
   </header>
 
   <div class="main-grid">
@@ -106,6 +109,7 @@
           <button id="netlist-critical" class="btn small netlist-toggle" aria-pressed="false" title="高亮最长组合路径（按单元延时估算，跨层级，已含寄存器时钟到输出延时）" disabled>关键路径</button>
           <span id="netlist-critical-label" class="netlist-status"></span>
           <button id="netlist-timing" class="btn small" title="配置单元延时、时钟周期和仿真结束时间" disabled>时序…</button>
+          <button id="netlist-palette" class="btn small" title="配置网表原理图与 QIS 波形配色" disabled>配色…</button>
           <button id="netlist-stimulus" class="btn small" title="将 stimulus/&lt;顶层&gt;.ivstim 的时钟和输入时间线载入快速仿真" disabled>载入激励</button>
           <button id="netlist-fit" class="btn small" title="适应视图" disabled>适应</button>
           <button id="netlist-zoom-in" class="btn small" title="放大" disabled>＋</button>
@@ -529,6 +533,93 @@
         <button type="button" class="btn" id="timing-reset" title="将时钟周期、结束时间和所有单元延时恢复默认">恢复默认</button>
         <span class="dialog-spacer"></span>
         <button type="button" class="btn" id="timing-cancel">取消</button>
+        <button type="submit" class="btn primary">应用</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="memory-import-dialog" class="dialog small-dialog">
+    <form id="memory-import-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>导入存储器映像</h2>
+        <button type="button" class="icon-btn" id="memory-import-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="memory-import-target" class="dialog-note"></div>
+        <div class="field-row two">
+          <label class="field">
+            <span class="field-label">文件格式</span>
+            <select id="memory-import-format" class="select">
+              <option value="hex">十六进制（HEX / $readmemh 风格）</option>
+              <option value="bin">二进制（BIN / $readmemb 风格）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">写入时刻</span>
+            <select id="memory-import-time" class="select">
+              <option value="cursor">当前光标时刻</option>
+              <option value="initial">初始时刻（0 ns）</option>
+            </select>
+          </label>
+        </div>
+        <div class="memory-import-file-row">
+          <button type="button" id="memory-import-choose" class="btn small">选择文件…</button>
+          <span id="memory-import-file" class="dialog-note">尚未选择文件</span>
+        </div>
+        <div class="dialog-note">支持 $readmemh/$readmemb 风格文本：空白/逗号/分号分隔，// 与 /* */ 注释，@十六进制地址（按存储器显示地址），允许 X/Z；位宽不足高位补零，超出位宽或地址范围会报错。仅写入可写地址，只读/已展开存储器及 ROM 不可导入。</div>
+        <div id="memory-import-error" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="memory-import-cancel">取消</button>
+        <button type="submit" class="btn primary" id="memory-import-apply">导入并写入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="memory-export-dialog" class="dialog small-dialog">
+    <form id="memory-export-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>导出存储器映像</h2>
+        <button type="button" class="icon-btn" id="memory-export-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <div id="memory-export-target" class="dialog-note"></div>
+        <label class="field">
+          <span class="field-label">导出格式</span>
+          <select id="memory-export-format" class="select">
+            <option value="hex">十六进制（HEX / $readmemh 风格）</option>
+            <option value="bin">二进制（BIN / $readmemb 风格）</option>
+          </select>
+        </label>
+        <div class="dialog-note">按当前光标时刻的存储器内容导出为一行一个存储字的文本文件；非零起始地址会写出 @地址 标记；含 X/Z 混合位时请使用二进制格式。</div>
+        <div id="memory-export-error" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="memory-export-cancel">取消</button>
+        <button type="submit" class="btn primary">导出…</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="palette-dialog" class="dialog">
+    <form id="palette-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2>网表配色</h2>
+        <button type="button" class="icon-btn" id="palette-close" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field">
+          <span class="field-label">配色预设</span>
+          <select id="palette-preset" class="select"></select>
+        </label>
+        <div class="dialog-note">修改颜色会立即预览到原理图与 QIS 波形；点击「应用」后保存到项目 <code>ivstudio.json</code>。</div>
+        <div id="palette-fields" class="palette-grid"></div>
+        <div id="palette-error" class="dialog-error"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn" id="palette-reset">恢复默认</button>
+        <span class="dialog-spacer"></span>
+        <button type="button" class="btn" id="palette-cancel">取消</button>
         <button type="submit" class="btn primary">应用</button>
       </div>
     </form>

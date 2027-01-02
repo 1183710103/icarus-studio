@@ -5,6 +5,8 @@ import { diagnosticZh } from '../src/diagnostic-zh';
 import { moduleRanges, fileKind } from '../src/source-editor';
 import { checkStorage, type Memory } from '../src/memory';
 import { parseWords, importWords, exportWords } from '../src/memory-file';
+import { createMemoryImageDeposits, formatMemoryAddress, parseMemoryImage, serializeMemoryImage } from '../src/memory-image';
+import { findSourceProbeMatches, normalizeProbePath, parseSourceAttribute, resolvePartSourceLocation } from '../src/app/cross-probe';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -101,6 +103,138 @@ await test('memory file round trips, addresses, unknowns and byte order', () => 
   assert.throws(() => exportWords([['x','0','1','z']],'hex','hex'));
   assert.throws(() => exportWords([['x','0','1','z']],'be','hex'));
   assert.deepEqual([...parseWords('/* data */ @12 01xz // last',4,'bin',0,16)], [[2,['z','x','1','0']]]);
+});
+
+await test('memory images: hex/bin parsing, @address, x/z, serialization and deposit errors', () => {
+  const hex = parseMemoryImage('/* header */\n@10 DE_AD // row 0\n01xz, 0XFF ;\n', { width: 16, format: 'hex', start: 0x10, size: 4 });
+  assert.equal(hex.count, 3);
+  assert.deepEqual([...hex.words.keys()], [0, 1, 2]);
+  assert.equal(hex.minOffset, 0);
+  assert.equal(hex.maxOffset, 2);
+  assert.deepEqual(hex.words.get(0), parseValue('DEAD', 16, 'hex'));
+  assert.deepEqual(hex.words.get(1), parseValue('01xz', 16, 'hex'));
+  assert.deepEqual(hex.words.get(2), parseValue('0xFF', 16, 'hex'));
+
+  const bin = parseMemoryImage('1010_0101\nx // all unknown bits', { width: 8, format: 'bin', start: 3, size: 2 });
+  assert.deepEqual([...bin.words.keys()], [0, 1]);
+  assert.equal(formatValue(bin.words.get(0)!, 'bin'), '10100101');
+  assert.equal(formatValue(bin.words.get(1)!, 'bin'), 'XXXXXXXX');
+
+  const words = [
+    parseValue('A5', 8, 'hex'),
+    parseValue('00', 8, 'hex'),
+    parseValue('5A', 8, 'hex'),
+  ];
+  const serialized = serializeMemoryImage(words, 'hex', 0x20);
+  assert.match(serialized, /^@20\nA5\n00\n5A\n$/);
+  const reparsed = parseMemoryImage(serialized, { width: 8, format: 'hex', start: 0x20, size: 4 });
+  assert.deepEqual([...reparsed.words.values()], words);
+  const binWords = [parseValue('1010x1z0', 8, 'bin'), parseValue('00001111', 8, 'bin')];
+  const binText = serializeMemoryImage(binWords, 'bin', 0);
+  assert.deepEqual([...parseMemoryImage(binText, { width: 8, format: 'bin', start: 0, size: 2 }).words.values()], binWords);
+  const unknownNibbles = [parseValue('0XZ1', 8, 'hex')];
+  assert.deepEqual([...parseMemoryImage(serializeMemoryImage(unknownNibbles, 'hex'), { width: 8, format: 'hex', start: 0, size: 1 }).words.values()], unknownNibbles);
+  assert.throws(() => serializeMemoryImage([['1', '0', '0', 'x']], 'hex'), /无法用十六进制无损表示/);
+  assert.equal(serializeMemoryImage([['1', '0', '0', 'x']], 'bin'), 'X001\n');
+
+  assert.throws(() => parseMemoryImage('', { width: 8, format: 'hex' }), /存储器映像为空/);
+  assert.throws(() => parseMemoryImage('// only comments\n', { width: 8, format: 'hex' }), /存储器映像为空/);
+  assert.throws(() => parseMemoryImage('GG', { width: 8, format: 'hex' }), /无法解析十六进制存储字/);
+  assert.throws(() => parseMemoryImage('1234', { width: 8, format: 'bin' }), /无法解析二进制存储字|超出/);
+  assert.throws(() => parseMemoryImage('@xyz 00', { width: 8, format: 'hex' }), /无效的地址标记/);
+  assert.throws(() => parseMemoryImage('@20 00', { width: 8, format: 'hex', start: 0x10, size: 4 }), /超出存储器地址范围/);
+  assert.throws(() => parseMemoryImage('00\n@11 11\n@12 22\n@13 33\n@14 44', { width: 8, format: 'hex', start: 0x10, size: 4 }), /超出存储器地址范围/);
+  assert.throws(() => parseMemoryImage('x', { width: 4, format: 'bin', allowUnknown: false }), /不允许 X\/Z/);
+  assert.equal(formatMemoryAddress(0x1f), '0x1F');
+  assert.equal(formatMemoryAddress(-2), '-2');
+
+  const value = parseValue('0A', 8, 'hex');
+  const target = { id: 'm', width: 8, start: 0x20, rom: false, writable: [true, false] };
+  const deposits = createMemoryImageDeposits(target, new Map([[0, value]]), 25);
+  assert.deepEqual(deposits, [{ id: 'm', index: 0, time: 25, value }]);
+  assert.throws(() => createMemoryImageDeposits({ ...target, rom: true }, new Map([[0, value]]), 0), /只读/);
+  assert.throws(() => createMemoryImageDeposits(target, new Map([[1, value]]), 0), /不可写/);
+  assert.throws(() => createMemoryImageDeposits(target, new Map([[2, value]]), 0), /超出存储器范围/);
+  assert.throws(() => createMemoryImageDeposits(target, new Map([[0, parseValue('0A', 16, 'hex')]]), 0), /位宽/);
+  assert.throws(() => createMemoryImageDeposits(target, new Map(), 0), /为空/);
+  assert.throws(() => createMemoryImageDeposits(target, new Map([[0, value]]), -1), /写入时刻/);
+});
+
+await test('reverse cross-probe: src attributes map source lines/scopes to schematic parts', () => {
+  const parsed = parseSourceAttribute('C:\\proj\\rtl\\a.v:10.1-12.3|b.v:4');
+  assert.deepEqual(parsed, [
+    { file: 'C:/proj/rtl/a.v', startLine: 10, endLine: 12 },
+    { file: 'b.v', startLine: 4, endLine: 4 },
+  ]);
+  assert.equal(normalizeProbePath('/workspace/proj/./rtl/a.v', '/workspace/proj/'), 'rtl/a.v');
+  assert.equal(normalizeProbePath('rtl\\a.v'), 'rtl/a.v');
+
+  const netlist: any = {
+    modules: {
+      top: {
+        attributes: { src: 'rtl/top.v:1.1-6.9' },
+        ports: { a: { direction: 'input', bits: [0] }, y: { direction: 'output', bits: [1] } },
+        netnames: {
+          a: { bits: [0], attributes: { src: 'rtl/top.v:2' } },
+          y: { bits: [1] },
+          mid: { bits: [2], attributes: { src: 'rtl/top.v:4.1-4.9' } },
+        },
+        cells: {
+          u1: {
+            type: '$not', parameters: {}, port_directions: { A: 'input', Y: 'output' },
+            connections: { A: [0], Y: [2] }, attributes: { src: 'rtl/top.v:3.1-3.8' },
+          },
+          u2: {
+            type: 'sub', parameters: {}, port_directions: { i: 'input', o: 'output' },
+            connections: { i: [2], o: [1] }, attributes: { src: 'rtl/top.v:5' },
+          },
+        },
+      },
+      sub: {
+        ports: { i: { direction: 'input', bits: [0] }, o: { direction: 'output', bits: [1] } },
+        netnames: { i: { bits: [0] }, o: { bits: [1] } },
+        cells: {
+          g: {
+            type: '$not', parameters: {}, port_directions: { A: 'input', Y: 'output' },
+            connections: { A: [0], Y: [1] }, attributes: { src: 'rtl/sub.v:7.1-7.8' },
+          },
+        },
+      },
+    },
+  };
+  const design = compile(netlist, 'top');
+  const rootScopeId = design.root;
+  const childScopeId = JSON.stringify(['top', 'u2']);
+  const line3 = findSourceProbeMatches(netlist, design, { file: 'rtl/top.v', startLine: 3 });
+  assert.equal(line3.length, 1);
+  assert.equal(line3[0].kind, 'cell');
+  assert.equal(line3[0].partName, 'u1');
+  assert.equal(line3[0].scopeId, rootScopeId);
+  assert.equal(line3[0].partId, JSON.stringify(['top', '@u1']));
+
+  const line4 = findSourceProbeMatches(netlist, design, { file: './rtl/top.v', startLine: 4 });
+  assert.equal(line4.length, 1);
+  assert.equal(line4[0].kind, 'net');
+  assert.equal(line4[0].partName, 'mid');
+  assert.equal(line4[0].signalId, JSON.stringify(['top', 'mid']));
+
+  const child = findSourceProbeMatches(netlist, design, { file: 'rtl/sub.v', startLine: 7 });
+  assert.equal(child.length, 1);
+  assert.equal(child[0].scopeId, childScopeId);
+  assert.equal(child[0].partName, 'g');
+  assert.equal(child[0].partId, JSON.stringify(['top', 'u2', '@g']));
+
+  const range = findSourceProbeMatches(netlist, design, { file: 'rtl/top.v', startLine: 3, endLine: 4 });
+  assert.deepEqual(range.map(match => match.partName).sort(), ['mid', 'u1']);
+  assert.equal(findSourceProbeMatches(netlist, design, { file: 'rtl/top.v', startLine: 99 }).length, 0);
+  assert.equal(findSourceProbeMatches(netlist, design, { file: 'other.v', startLine: 3 }).length, 0);
+  const moduleOnly = findSourceProbeMatches(netlist, design, { file: 'rtl/top.v', startLine: 1 });
+  assert.equal(moduleOnly.length, 1);
+  assert.equal(moduleOnly[0].kind, 'module');
+
+  const source = resolvePartSourceLocation(netlist, rootScopeId, 'u1');
+  assert.deepEqual(source, { file: 'rtl/top.v', startLine: 3, endLine: 3 });
+  assert.equal(resolvePartSourceLocation(netlist, rootScopeId, 'y', true), undefined);
 });
 
 await test('unsafe shared and partial storage is read-only', () => {
