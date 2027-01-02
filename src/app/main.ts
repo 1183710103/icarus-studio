@@ -1,5 +1,5 @@
 /*
- * Icarus Studio — Electron main process.
+ * 织芯 VeriLoom (VeriLoom) — Electron main process.
  * Owns the project model, toolchain discovery, compile checks and the
  * simulation/debug session. Renderer talks to it through typed IPC.
  */
@@ -114,7 +114,7 @@ async function openProjectPath(target: string): Promise<ProjectData> {
   settings.recentProjects = [project.root, ...(settings.recentProjects ?? []).filter(item => item !== project.root)].slice(0, 10);
   writeSettings(settings);
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setTitle(`Icarus Studio — ${project.name}`);
+    mainWindow.setTitle(`织芯 VeriLoom — ${project.name}`);
   }
   return project;
 }
@@ -588,6 +588,9 @@ function registerIpc(): void {
   });
 }
 
+app.setName('VeriLoom');
+if (process.platform === 'win32') app.setAppUserModelId('com.veriloom.studio');
+
 function openWorkbench(): void {
   Menu.setApplicationMenu(null);
   protocol.handle('ivstudio', (request) => {
@@ -604,13 +607,15 @@ function openWorkbench(): void {
     }
   });
 
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
   const window = new BrowserWindow({
     width: 1500,
     height: 960,
     minWidth: 1100,
     minHeight: 680,
     backgroundColor: '#0e131a',
-    title: 'Icarus Studio',
+    title: '织芯 VeriLoom',
+    icon: path.join(__dirname, iconFile),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,

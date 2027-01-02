@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="VeriLoom 织芯">
+  <defs>
+    <linearGradient id="bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#123052"/>
+      <stop offset="0.52" stop-color="#0A182B"/>
+      <stop offset="1" stop-color="#060E1A"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(256 224) rotate(90) scale(250)">
+      <stop offset="0" stop-color="#2ED8C4" stop-opacity="0.22"/>
+      <stop offset="0.58" stop-color="#3D7EF0" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#3D7EF0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="trace" x1="92" y1="190" x2="420" y2="332" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6AF5D9"/>
+      <stop offset="0.48" stop-color="#39D9C7"/>
+      <stop offset="1" stop-color="#5C92FF"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="32" y1="28" x2="480" y2="484" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7CF7E0" stop-opacity="0.72"/>
+      <stop offset="0.5" stop-color="#4D8EFF" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#4D8EFF" stop-opacity="0.6"/>
+    </linearGradient>
+    <linearGradient id="topshine" x1="256" y1="22" x2="256" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" x="-80" y="-80" width="672" height="672" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+    <clipPath id="clip"><rect x="16" y="16" width="480" height="480" rx="112"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ambient)"/>
+    <path d="M 16 148 C 128 34 340 20 496 162 L 496 16 L 16 16 Z" fill="url(#topshine)"/>
+    <!-- Loom warp threads -->
+    <g fill="none" stroke-linecap="round" stroke-width="18" opacity="0.3">
+      <path d="M 158 114 V 398" stroke="#45E5CE"/>
+      <path d="M 256 92 V 420" stroke="#67A1FF"/>
+      <path d="M 354 114 V 398" stroke="#45E5CE"/>
+    </g>
+    <g fill="none" stroke-linecap="round" stroke-width="18" opacity="0.16">
+      <path d="M 104 154 H 408" stroke="#9BD9FF"/>
+      <path d="M 104 360 H 408" stroke="#9BD9FF"/>
+    </g>
+  </g>
+  <!-- Woven waveform -->
+  <path d="M 92 306 H 168 V 190 H 248 V 332 H 330 V 226 H 420" fill="none" stroke="#35E7CC" stroke-width="40" stroke-linecap="round" stroke-linejoin="round" opacity="0.58" filter="url(#glow)"/>
+  <path d="M 92 306 H 168 V 190 H 248 V 332 H 330 V 226 H 420" fill="none" stroke="url(#trace)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="92" cy="306" r="17" fill="#7AF7E2"/>
+  <circle cx="420" cy="226" r="17" fill="#77A7FF"/>
+  <rect x="22" y="22" width="468" height="468" rx="106" fill="none" stroke="url(#edge)" stroke-width="4"/>
+</svg>

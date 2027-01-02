@@ -1,9 +1,9 @@
 /*
- * Offline distribution packager for Icarus Studio.
+ * Offline distribution packager for VeriLoom.
  *
  * Layout of the packaged application:
  *   <release>/<name>/
- *     icarus-studio (or "Icarus Studio.exe")
+ *     veriloom (or "VeriLoom.exe")
  *     resources/app/{package.json,dist/...}
  *     resources/toolchain/iverilog/{bin,lib,...}   patched Icarus Verilog
  *     resources/toolchain/{bin,lib,libexec,share,license}  Yosys + slang + ABC + waveform converters
@@ -180,7 +180,7 @@ if (await exists(checksumsPath)) {
 }
 
 // ---------------------------------------------------------------- staging
-const name = `Icarus-Studio-${pkg.version}-${platform}-x64`;
+const name = `VeriLoom-${pkg.version}-${platform}-x64`;
 const output = path.join(releaseDir, name);
 await mkdir(releaseDir, { recursive: true });
 await rm(output, { recursive: true, force: true });
@@ -195,7 +195,7 @@ if (windows) {
 }
 
 const electronExe = windows ? 'electron.exe' : 'electron';
-const appExe = windows ? 'Icarus Studio.exe' : 'icarus-studio';
+const appExe = windows ? 'VeriLoom.exe' : 'veriloom';
 await rename(path.join(output, electronExe), path.join(output, appExe));
 if (!windows) await chmod(path.join(output, appExe), 0o755);
 const resources = path.join(output, 'resources');

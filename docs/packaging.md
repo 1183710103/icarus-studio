@@ -50,18 +50,18 @@ node scripts/package.mjs --platform win32 --toolchain <OSS CAD Suite 解压目�
 
 产物位于 `release/`（已加入 `.gitignore`）：
 
-- `release/Icarus-Studio-<version>-linux-x64/`：可运行目录（约 494 MB）
-- `release/Icarus-Studio-<version>-linux-x64.tar.gz`：压缩包（约 187 MB；GitHub Actions 实测 186.7 MB）
-- `release/Icarus-Studio-<version>-linux-x64.tar.gz.sha256`：SHA-256 校验文件
-- `release/Icarus-Studio-<version>-win32-x64/`：Windows 可运行目录
-- `release/Icarus-Studio-<version>-win32-x64.zip`：Windows 压缩包（GitHub Actions 实测 224.6 MB）
-- `release/Icarus-Studio-<version>-win32-x64.zip.sha256`：SHA-256 校验文件
+- `release/VeriLoom-<version>-linux-x64/`：可运行目录（约 494 MB）
+- `release/VeriLoom-<version>-linux-x64.tar.gz`：压缩包（约 187 MB；GitHub Actions 实测 186.7 MB）
+- `release/VeriLoom-<version>-linux-x64.tar.gz.sha256`：SHA-256 校验文件
+- `release/VeriLoom-<version>-win32-x64/`：Windows 可运行目录
+- `release/VeriLoom-<version>-win32-x64.zip`：Windows 压缩包（GitHub Actions 实测 224.6 MB）
+- `release/VeriLoom-<version>-win32-x64.zip.sha256`：SHA-256 校验文件
 
 ## 发行目录结构
 
 ```
-Icarus-Studio-0.1.0-linux-x64/
-  icarus-studio                       Electron 可执行文件（重命名）
+VeriLoom-0.1.0-linux-x64/
+  veriloom                            Electron 可执行文件（重命名）
   README.md  LICENSE  THIRD_PARTY_NOTICES.md  LICENSE.Verilog-IDE-MIT
   docs/                               设计/验证/打包文档
   resources/
@@ -139,7 +139,7 @@ Icarus-Studio-0.1.0-linux-x64/
 
 ## 验证结果（Linux x64）
 
-对打包后的 `release/Icarus-Studio-0.1.0-linux-x64/`：
+对打包后的 `release/VeriLoom-0.1.0-linux-x64/`：
 
 1. **工具链来源**：在清除 `IVSTUDIO_IVL_PREFIX` / `IVSTUDIO_YOSYS` / `IVSTUDIO_SLANG` 且
    `PATH=/usr/bin:/bin` 的干净环境中启动打包应用，`window.ivstudio.appInfo()` 报告：
@@ -210,7 +210,7 @@ Icarus-Studio-0.1.0-linux-x64/
   → 在干净环境中冒烟测试打包后的 `iverilog`、`vvp -d`、`yosys`、`slang`、`fst2vcd`/`lxt2vcd`/`vzt2vcd`
   （包括用套件 `vcd2fst` 生成小 FST 后由打包 `fst2vcd` 转回 VCD）、`verible-verilog-format`/`verible-verilog-lint`
   版本与格式化/风格检查，并实际编译运行 smoke TB、用 Yosys 做一次 `synth` 生成 JSON
-  → 上传 `Icarus-Studio-*-linux-x64.tar.gz(.sha256)` 工件。
+  → 上传 `VeriLoom-*-linux-x64.tar.gz(.sha256)` 工件。
 - **Windows x64（windows-latest）**：`msys2/setup-msys2` 安装 MinGW64 GCC、make、flex、bison、gperf、
   diffutils、patch、zlib、bzip2 → 在 MSYS2 中运行 `vendor/iverilog/build.sh` 构建补丁版 Icarus，
   收集 `.exe/.vpi/.vpl/.dll` 的 MinGW 运行库 DLL 到 `bin` 与 `lib/ivl` → `npm ci` / `typecheck` / `build`
@@ -219,7 +219,7 @@ Icarus-Studio-0.1.0-linux-x64/
   → 冒烟测试打包后的 `iverilog.exe`、`vvp.exe -h`（含 `-d port`）、`yosys.exe`、`slang.exe`、
   `fst2vcd.exe`/`lxt2vcd.exe`/`vzt2vcd.exe`、`verible-verilog-format.exe`/`verible-verilog-lint.exe` 版本及
   格式化/风格检查，实际编译运行 Windows smoke TB（输出 `SMOKE_OK 2`），用打包 Yosys 完成一次 `synth` 并生成 JSON
-  → 上传 `Icarus-Studio-*-win32-x64.zip(.sha256)` 工件。
+  → 上传 `VeriLoom-*-win32-x64.zip(.sha256)` 工件。
 - **Release**：推送 `v*` 标签时，release job 下载两个平台的工件并通过 `softprops/action-gh-release`
   生成 GitHub Release（含自动发布说明、两个平台压缩包及 `.sha256`）。
 - 工具链版本通过 workflow 顶部环境变量固定：`OSS_CAD_SUITE_VERSION=2027-01-01`（Yosys/ABC/slang 与波形转换工具）、
@@ -228,9 +228,9 @@ Icarus-Studio-0.1.0-linux-x64/
 
 ### 已验证结果（Actions run 53151438060，提交 54f9703）
 
-- Linux x64 job 成功：`npm run test:all` 全部通过；打包产物 `Icarus-Studio-linux-x64` 工件
+- Linux x64 job 成功：`npm run test:all` 全部通过；打包产物 `VeriLoom-linux-x64` 工件
   186.7 MB；打包后工具链冒烟测试通过。
-- Windows x64 job 成功：MSYS2 构建补丁版 Icarus 成功；打包产物 `Icarus-Studio-windows-x64` 工件
+- Windows x64 job 成功：MSYS2 构建补丁版 Icarus 成功；打包产物 `VeriLoom-windows-x64` 工件
   224.6 MB；打包后 `iverilog.exe -V`、`vvp.exe -h`（含 `-d port`）、`yosys.exe -V`、`slang.exe --version`、
   smoke TB 编译运行（`SMOKE_OK 2`）、Yosys `synth` 写 JSON 全部通过。
 - 推送 `v0.1.0` 标签后 Release job 使用上述两个平台工件生成 GitHub Release。

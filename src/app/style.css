@@ -100,15 +100,12 @@ code {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  background: linear-gradient(135deg, #2fbfa0, #3d7ef0);
-  color: #071019;
-  font-weight: 800;
-  font-size: 11px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  letter-spacing: 0.5px;
+  overflow: hidden;
+  flex: none;
+  display: block;
+  box-shadow: 0 0 0 1px rgba(104, 232, 213, 0.18), 0 2px 8px rgba(13, 24, 42, 0.45);
 }
+.brand-logo { display: block; width: 100%; height: 100%; }
 .brand-name { font-weight: 650; font-size: 14px; letter-spacing: 0.2px; white-space: nowrap; }
 .project-name {
   color: var(--muted);
@@ -333,19 +330,15 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 }
 .welcome-card { text-align: center; max-width: 480px; padding: 24px; }
 .welcome-mark {
-  width: 56px;
-  height: 56px;
-  margin: 0 auto 14px;
-  border-radius: 14px;
-  background: linear-gradient(135deg, #2fbfa0, #3d7ef0);
-  color: #071019;
-  font-weight: 800;
-  font-size: 22px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 10px 35px rgba(47, 191, 160, 0.22);
+  width: 68px;
+  height: 68px;
+  margin: 0 auto 16px;
+  border-radius: 17px;
+  overflow: hidden;
+  display: block;
+  box-shadow: 0 14px 38px rgba(45, 215, 197, 0.24), 0 0 0 1px rgba(104, 232, 213, 0.18);
 }
+.welcome-mark img { display: block; width: 100%; height: 100%; }
 .welcome h1 { margin: 0 0 6px; font-size: 26px; font-weight: 650; letter-spacing: 0.3px; }
 .welcome-sub { margin: 0 0 22px; color: var(--muted); }
 .welcome-actions { margin-bottom: 22px; display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
@@ -1866,7 +1859,8 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 @media (max-width: 1520px) {
   .topbar { gap: 5px; padding: 0 6px; }
   .brand { padding-right: 2px; }
-  .project-name { max-width: 170px; padding: 2px 6px; }
+  /* Keep the toolbar readable at 1500px; the project path remains visible in the sidebar. */
+  .project-name { display: none; }
   .toolbar-group { gap: 4px; }
   .toolbar-sep { margin: 0 1px; }
   .topbar .btn { padding: 0 8px; }
@@ -1879,6 +1873,8 @@ textarea.text-input { height: auto; padding: 6px 8px; resize: vertical; line-hei
 @media (max-width: 1400px) {
   .brand-name { display: none; }
   .brand { gap: 4px; padding-right: 0; }
+  /* With the brand text hidden there is room to show the active project again. */
+  .project-name { display: block; max-width: 150px; padding: 2px 6px; }
   .wave-btn { padding: 0 5px; font-size: 11px; }
   .wave-cursor-label, .wave-delta-label { font-size: 10.5px; }
   .wave-toolbar { padding-right: 6px; }

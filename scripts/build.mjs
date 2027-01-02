@@ -25,4 +25,7 @@ await Promise.all([
   }),
   cp('src/app/index.html', 'dist/index.html'),
   cp('node_modules/elkjs/lib/elk-worker.min.js', 'dist/elk-worker.js'),
+  cp('build/icon.svg', 'dist/icon.svg'),
+  cp('build/icon.png', 'dist/icon.png'),
+  cp('build/icon.ico', 'dist/icon.ico'),
 ]);

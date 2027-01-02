@@ -1513,7 +1513,7 @@ export function generateTestbench(stimulus: Stimulus, ports: PortInfo[], options
   const sequencePorts = inputPorts.filter(p => stimulus.signals[p.name]?.kind === 'sequence');
   const lines: string[] = [];
   lines.push('`timescale 1ns/1ps');
-  lines.push(`// 由 Icarus Studio 根据激励配置自动生成（顶层模块 ${top}）`);
+  lines.push(`// 由织芯 VeriLoom 根据激励配置自动生成（顶层模块 ${top}）`);
   lines.push(`module ${moduleName};`);
 
   for (const port of ports) {

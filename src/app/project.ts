@@ -1,5 +1,5 @@
 /*
- * Project model for Icarus Studio (main process / Node).
+ * Project model for VeriLoom (main process / Node).
  * A project is a directory with an optional ivstudio.json file.
  */
 import { constants as fsConstants } from 'node:fs';

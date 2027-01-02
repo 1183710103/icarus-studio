@@ -1,5 +1,5 @@
 /*
- * Icarus Studio renderer: project workbench, Monaco editor, simulation
+ * VeriLoom renderer: project workbench, Monaco editor, simulation
  * control, waveform viewer, signal debug panel. Chinese-only UI.
  */
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.main.js';

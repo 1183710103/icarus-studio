@@ -91,10 +91,10 @@ jobs:
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
           ROOT="$(pwd)"
-          TC="release/Icarus-Studio-${VERSION}-linux-x64/resources/toolchain"
+          TC="release/VeriLoom-${VERSION}-linux-x64/resources/toolchain"
           TC_ABS="$ROOT/$TC"
-          test -x "release/Icarus-Studio-${VERSION}-linux-x64/icarus-studio"
-          test -f "release/Icarus-Studio-${VERSION}-linux-x64/resources/app/dist/main.cjs"
+          test -x "release/VeriLoom-${VERSION}-linux-x64/veriloom"
+          test -f "release/VeriLoom-${VERSION}-linux-x64/resources/app/dist/main.cjs"
           env -i PATH=/usr/bin:/bin "$TC/iverilog/bin/iverilog" -V
           env -i PATH=/usr/bin:/bin "$TC/iverilog/bin/vvp" -h 2>&1 | grep -F -- "-d port"
           env -i PATH=/usr/bin:/bin "$TC/bin/yosys" -V
@@ -176,10 +176,10 @@ jobs:
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Icarus-Studio-linux-x64
+          name: VeriLoom-linux-x64
           path: |
-            release/Icarus-Studio-*.tar.gz
-            release/Icarus-Studio-*.tar.gz.sha256
+            release/VeriLoom-*.tar.gz
+            release/VeriLoom-*.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -288,10 +288,10 @@ jobs:
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
           ROOT="$(pwd)"
-          TC="release/Icarus-Studio-${VERSION}-win32-x64/resources/toolchain"
+          TC="release/VeriLoom-${VERSION}-win32-x64/resources/toolchain"
           TC_ABS="$ROOT/$TC"
-          test -f "release/Icarus-Studio-${VERSION}-win32-x64/Icarus Studio.exe"
-          test -f "release/Icarus-Studio-${VERSION}-win32-x64/resources/app/dist/main.cjs"
+          test -f "release/VeriLoom-${VERSION}-win32-x64/VeriLoom.exe"
+          test -f "release/VeriLoom-${VERSION}-win32-x64/resources/app/dist/main.cjs"
           "$TC/iverilog/bin/iverilog.exe" -V
           "$TC/iverilog/bin/vvp.exe" -h 2>&1 | grep -F -- "-d port"
           "$TC/bin/yosys.exe" -V
@@ -374,10 +374,10 @@ jobs:
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Icarus-Studio-windows-x64
+          name: VeriLoom-windows-x64
           path: |
-            release/Icarus-Studio-*.zip
-            release/Icarus-Studio-*.zip.sha256
+            release/VeriLoom-*.zip
+            release/VeriLoom-*.zip.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -393,7 +393,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: Icarus-Studio-*
+          pattern: VeriLoom-*
           merge-multiple: true
 
       - name: List release files
